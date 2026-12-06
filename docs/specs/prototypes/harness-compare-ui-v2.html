@@ -1,0 +1,1960 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>模型对比台 UI v2 静态原型</title>
+  <style>
+/* === BEGIN verbatim copy of packages/web/src/styles/tokens.css === */
+/* Authentic DeepSeek Harness (DSH) Monochrome Neutral Design Tokens */
+:root {
+  --dsw-font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC',
+    'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
+  --dsw-font-mono: 'JetBrains Mono', 'Fira Code', 'Cascadia Code', ui-monospace, SFMono-Regular,
+    Menlo, Monaco, Consolas, monospace;
+  --dsw-code-font-size: 12px;
+
+  --dsw-radius-xs: 4px;
+  --dsw-radius-sm: 6px;
+  --dsw-radius-md: 8px;
+  --dsw-radius-lg: 10px;
+  --dsw-radius-pill: 9999px;
+
+  --dsw-transition-fast: 140ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  --dsw-transition-normal: 200ms cubic-bezier(0.2, 0.8, 0.2, 1);
+
+  /* Light Theme — Authentic DSH Neutral */
+  --dsw-alias-bg-canvas: #ffffff;
+  --dsw-alias-bg-sidebar: #f8f8fa;
+  --dsw-alias-bg-surface: #ffffff;
+  --dsw-alias-bg-elevated: #f4f4f6;
+  --dsw-alias-bg-hover: rgba(0, 0, 0, 0.04);
+  --dsw-alias-bg-active: rgba(0, 0, 0, 0.065);
+  --dsw-alias-bg-terminal: #f7f7f9;
+  --dsw-alias-text-terminal: #27272a;
+  --dsw-alias-text-terminal-muted: #8a8f98;
+
+  --dsw-alias-border-subtle: #e8e8ec;
+  --dsw-alias-border-strong: #d4d4dc;
+
+  --dsw-alias-text-primary: #141417;
+  --dsw-alias-text-secondary: #5a5d66;
+  --dsw-alias-text-muted: #8e929c;
+  --dsw-alias-text-inverse: #ffffff;
+
+  --dsw-alias-accent-solid: #18181b;
+  --dsw-alias-accent-solid-hover: #2c2c32;
+  --dsw-alias-accent-solid-text: #ffffff;
+
+  --dsw-alias-brand: #18181b;
+  --dsw-alias-brand-hover: #2c2c32;
+  --dsw-alias-brand-subtle: rgba(0, 0, 0, 0.06);
+
+  /* Semantic Status & Telemetry Tokens */
+  --dsw-alias-info: #3b82f6;
+  --dsw-alias-info-subtle: rgba(59, 130, 246, 0.1);
+  --dsw-alias-scope: #6366f1;
+  --dsw-alias-success: #16a34a;
+  --dsw-alias-success-subtle: rgba(22, 163, 74, 0.1);
+  --dsw-alias-warn: #d97706;
+  --dsw-alias-warn-subtle: rgba(217, 119, 6, 0.11);
+  --dsw-alias-danger: #dc2626;
+  --dsw-alias-danger-subtle: rgba(220, 38, 38, 0.1);
+
+  --dsw-alias-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.03);
+  --dsw-alias-shadow-md: 0 6px 20px rgba(0, 0, 0, 0.08);
+  --dsw-alias-shadow-lg: 0 18px 48px rgba(0, 0, 0, 0.14);
+
+  --dsw-alias-scrollbar-track: transparent;
+  --dsw-alias-scrollbar-thumb: rgba(0, 0, 0, 0.14);
+  --dsw-alias-scrollbar-thumb-hover: rgba(0, 0, 0, 0.26);
+}
+
+body[data-ds-dark-theme] {
+  /* Dark Theme — Authentic DSH Charcoal */
+  --dsw-alias-bg-canvas: #141417;
+  --dsw-alias-bg-sidebar: #0f1013;
+  --dsw-alias-bg-surface: #1a1b20;
+  --dsw-alias-bg-elevated: #22232a;
+  --dsw-alias-bg-hover: rgba(255, 255, 255, 0.055);
+  --dsw-alias-bg-active: rgba(255, 255, 255, 0.09);
+  --dsw-alias-bg-terminal: #0e0f12;
+  --dsw-alias-text-terminal: #e4e4e7;
+  --dsw-alias-text-terminal-muted: #71717a;
+
+  --dsw-alias-border-subtle: rgba(255, 255, 255, 0.08);
+  --dsw-alias-border-strong: rgba(255, 255, 255, 0.15);
+
+  --dsw-alias-text-primary: #f1f1f4;
+  --dsw-alias-text-secondary: #a1a1aa;
+  --dsw-alias-text-muted: #71717a;
+  --dsw-alias-text-inverse: #141417;
+
+  --dsw-alias-accent-solid: #f4f4f6;
+  --dsw-alias-accent-solid-hover: #e4e4e7;
+  --dsw-alias-accent-solid-text: #141417;
+
+  --dsw-alias-brand: #f1f1f4;
+  --dsw-alias-brand-hover: #ffffff;
+  --dsw-alias-brand-subtle: rgba(255, 255, 255, 0.09);
+
+  --dsw-alias-info: #60a5fa;
+  --dsw-alias-info-subtle: rgba(96, 165, 250, 0.14);
+  --dsw-alias-scope: #a78bfa;
+  --dsw-alias-success: #22c55e;
+  --dsw-alias-success-subtle: rgba(34, 197, 94, 0.14);
+  --dsw-alias-warn: #f59e0b;
+  --dsw-alias-warn-subtle: rgba(245, 158, 11, 0.14);
+  --dsw-alias-danger: #ef4444;
+  --dsw-alias-danger-subtle: rgba(239, 68, 68, 0.15);
+
+  --dsw-alias-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.25);
+  --dsw-alias-shadow-md: 0 8px 24px rgba(0, 0, 0, 0.45);
+  --dsw-alias-shadow-lg: 0 20px 56px rgba(0, 0, 0, 0.65);
+
+  --dsw-alias-scrollbar-track: transparent;
+  --dsw-alias-scrollbar-thumb: rgba(255, 255, 255, 0.14);
+  --dsw-alias-scrollbar-thumb-hover: rgba(255, 255, 255, 0.26);
+}
+/* === END verbatim copy of packages/web/src/styles/tokens.css === */
+
+/* === BEGIN verbatim copy of packages/web/src/styles/base.css === */
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#app {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  width: 100%;
+  font-family: var(--dsw-font-sans);
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--dsw-alias-text-primary);
+  background: var(--dsw-alias-bg-canvas);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+a {
+  color: inherit;
+  text-decoration: none;
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
+:focus-visible {
+  outline: 1.5px solid var(--dsw-alias-accent-solid);
+  outline-offset: 1px;
+}
+
+/* DSH Custom Scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: var(--dsw-alias-scrollbar-track);
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--dsw-alias-scrollbar-thumb);
+  border-radius: var(--dsw-radius-pill);
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--dsw-alias-scrollbar-thumb-hover);
+}
+
+/* Shared DSH Primitives */
+.dsh-card {
+  background: var(--dsw-alias-bg-surface);
+  border: 1px solid var(--dsw-alias-border-subtle);
+  border-radius: var(--dsw-radius-lg);
+}
+
+.dsh-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 12px;
+  border-radius: var(--dsw-radius-md);
+  border: 1px solid var(--dsw-alias-border-subtle);
+  background: var(--dsw-alias-bg-surface);
+  color: var(--dsw-alias-text-primary);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background var(--dsw-transition-fast), border-color var(--dsw-transition-fast),
+    opacity var(--dsw-transition-fast);
+  white-space: nowrap;
+}
+
+.dsh-btn:hover:not(:disabled) {
+  background: var(--dsw-alias-bg-hover);
+  border-color: var(--dsw-alias-border-strong);
+}
+
+.dsh-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.dsh-btn-primary {
+  background: var(--dsw-alias-accent-solid);
+  border-color: var(--dsw-alias-accent-solid);
+  color: var(--dsw-alias-accent-solid-text);
+}
+
+.dsh-btn-primary:hover:not(:disabled) {
+  background: var(--dsw-alias-accent-solid-hover);
+  border-color: var(--dsw-alias-accent-solid-hover);
+}
+
+.dsh-btn-danger {
+  color: var(--dsw-alias-danger);
+  border-color: var(--dsw-alias-border-subtle);
+}
+
+.dsh-btn-danger:hover:not(:disabled) {
+  background: var(--dsw-alias-danger-subtle);
+  border-color: var(--dsw-alias-danger);
+}
+
+.dsh-btn-sm {
+  height: 26px;
+  padding: 0 9px;
+  font-size: 12px;
+  border-radius: var(--dsw-radius-sm);
+}
+
+.dsh-input,
+.dsh-select,
+.dsh-textarea {
+  width: 100%;
+  background: var(--dsw-alias-bg-canvas);
+  border: 1px solid var(--dsw-alias-border-subtle);
+  border-radius: var(--dsw-radius-md);
+  padding: 6px 10px;
+  font-size: 12.5px;
+  color: var(--dsw-alias-text-primary);
+  transition: border-color var(--dsw-transition-fast), box-shadow var(--dsw-transition-fast);
+}
+
+.dsh-input:focus,
+.dsh-select:focus,
+.dsh-textarea:focus {
+  outline: none;
+  border-color: var(--dsw-alias-border-strong);
+  box-shadow: 0 0 0 2px var(--dsw-alias-brand-subtle);
+}
+
+.dsh-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: var(--dsw-radius-pill);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.4;
+  background: var(--dsw-alias-bg-elevated);
+  color: var(--dsw-alias-text-secondary);
+}
+
+.dsh-badge-success {
+  background: var(--dsw-alias-success-subtle);
+  color: var(--dsw-alias-success);
+}
+
+.dsh-badge-warn {
+  background: var(--dsw-alias-warn-subtle);
+  color: var(--dsw-alias-warn);
+}
+
+.dsh-badge-danger {
+  background: var(--dsw-alias-danger-subtle);
+  color: var(--dsw-alias-danger);
+}
+
+.dsh-badge-brand {
+  background: var(--dsw-alias-brand-subtle);
+  color: var(--dsw-alias-text-primary);
+}
+
+.dsh-mono {
+  font-family: var(--dsw-font-mono);
+  font-size: var(--dsw-code-font-size);
+}
+
+.dsh-kbd {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 5px;
+  font-family: var(--dsw-font-mono);
+  font-size: 10.5px;
+  border-radius: var(--dsw-radius-xs);
+  border: 1px solid var(--dsw-alias-border-subtle);
+  background: var(--dsw-alias-bg-elevated);
+  color: var(--dsw-alias-text-muted);
+}
+
+.dsh-switch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 34px;
+  height: 19px;
+  border-radius: var(--dsw-radius-pill);
+  background: var(--dsw-alias-border-strong);
+  border: none;
+  padding: 2px;
+  cursor: pointer;
+  transition: background var(--dsw-transition-fast);
+  flex-shrink: 0;
+}
+
+.dsh-switch:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.dsh-switch[data-checked='true'] {
+  background: var(--dsw-alias-accent-solid);
+}
+
+.dsh-switch-thumb {
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  background: var(--dsw-alias-accent-solid-text);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.22);
+  transition: transform var(--dsw-transition-fast);
+}
+
+.dsh-switch[data-checked='false'] .dsh-switch-thumb {
+  background: #ffffff;
+}
+
+.dsh-switch[data-checked='true'] .dsh-switch-thumb {
+  transform: translateX(15px);
+}
+/* === END verbatim copy of packages/web/src/styles/base.css === */
+
+    html, body {
+      overflow: hidden;
+    }
+
+    /* Prototype Controls Bar (MOCK-ONLY) */
+    .proto-bar {
+      height: 44px;
+      background: #111827;
+      color: #f3f4f6;
+      padding: 0 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      font-size: 12px;
+      border-bottom: 1px solid #374151;
+    }
+    .proto-group {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .proto-tag {
+      background: #2563eb;
+      color: #fff;
+      font-weight: 600;
+      padding: 2px 7px;
+      border-radius: 999px;
+      font-size: 11px;
+    }
+    .proto-btn {
+      background: #1f2937;
+      color: #d1d5db;
+      border: 1px solid #374151;
+      border-radius: 6px;
+      padding: 4px 9px;
+      font-size: 11.5px;
+      cursor: pointer;
+    }
+    .proto-btn:hover { background: #374151; color: #fff; }
+    .proto-btn.active { background: #3b82f6; border-color: #60a5fa; color: #fff; font-weight: 600; }
+
+    /* Viewport Simulator Stage */
+    .stage-wrap {
+      height: calc(100% - 44px);
+      background: var(--dsw-alias-bg-elevated);
+      display: flex;
+      justify-content: center;
+      align-items: stretch;
+      padding: 12px;
+      overflow: auto;
+    }
+    .viewport-frame {
+      width: 100%;
+      max-width: 780px;
+      height: 100%;
+      background: var(--dsw-alias-bg-canvas);
+      color: var(--dsw-alias-text-primary);
+      border: 1px solid var(--dsw-alias-border-strong);
+      border-radius: var(--dsw-radius-lg);
+      box-shadow: var(--dsw-alias-shadow-lg);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      position: relative;
+      transition: max-width var(--dsw-transition-normal);
+    }
+    .viewport-frame.wide { max-width: 1240px; }
+
+    /* Host Embedded Topbar (AppShell - Narrow Embed) */
+    .host-bar {
+      height: 40px;
+      padding: 0 10px;
+      background: var(--dsw-alias-bg-canvas);
+      color: var(--dsw-alias-text-primary);
+      border-bottom: 1px solid var(--dsw-alias-border-subtle);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+    .viewport-frame.wide .host-bar { display: none; }
+    .host-tabs {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      overflow-x: auto;
+      scrollbar-width: none;
+    }
+    .host-tab {
+      border: none;
+      background: transparent;
+      color: var(--dsw-alias-text-secondary);
+      font-size: 12px;
+      padding: 4px 9px;
+      border-radius: var(--dsw-radius-sm);
+      white-space: nowrap;
+      cursor: pointer;
+    }
+    .host-tab.active {
+      background: var(--dsw-alias-bg-active);
+      color: var(--dsw-alias-text-primary);
+      font-weight: 600;
+    }
+    .host-actions {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      flex-shrink: 0;
+    }
+
+    /* Standalone Wide Shell (RT-38: Sidebar + Topbar + Statusbar) */
+    .shell-body {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      overflow: hidden;
+    }
+    .standalone-sidebar {
+      display: none;
+      width: 200px;
+      flex-shrink: 0;
+      background: var(--dsw-alias-bg-sidebar);
+      color: var(--dsw-alias-text-primary);
+      border-right: 1px solid var(--dsw-alias-border-subtle);
+      flex-direction: column;
+      padding: 12px 10px;
+      gap: 10px;
+    }
+    .viewport-frame.wide .standalone-sidebar { display: flex; }
+    .sb-brand {
+      display: flex;
+      flex-direction: column;
+      padding: 4px 6px 8px;
+      border-bottom: 1px solid var(--dsw-alias-border-subtle);
+    }
+    .sb-title { font-size: 13px; font-weight: 600; color: var(--dsw-alias-text-primary); }
+    .sb-sub { font-size: 11px; color: var(--dsw-alias-text-secondary); }
+    .sb-nav {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+    .sb-item {
+      width: 100%;
+      border: none;
+      background: transparent;
+      color: var(--dsw-alias-text-secondary);
+      text-align: left;
+      padding: 6px 8px;
+      border-radius: var(--dsw-radius-sm);
+      font-size: 12.5px;
+      cursor: pointer;
+    }
+    .sb-item:hover { background: var(--dsw-alias-bg-hover); color: var(--dsw-alias-text-primary); }
+    .sb-item.active { background: var(--dsw-alias-bg-active); color: var(--dsw-alias-text-primary); font-weight: 600; }
+
+    .shell-main {
+      flex: 1;
+      min-width: 0;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    .standalone-topbar {
+      display: none;
+      height: 42px;
+      padding: 0 16px;
+      border-bottom: 1px solid var(--dsw-alias-border-subtle);
+      background: var(--dsw-alias-bg-canvas);
+      color: var(--dsw-alias-text-primary);
+      align-items: center;
+      justify-content: space-between;
+      flex-shrink: 0;
+    }
+    .viewport-frame.wide .standalone-topbar { display: flex; }
+    .standalone-statusbar {
+      display: none;
+      height: 24px;
+      padding: 0 14px;
+      border-top: 1px solid var(--dsw-alias-border-subtle);
+      background: var(--dsw-alias-bg-sidebar);
+      color: var(--dsw-alias-text-secondary);
+      font-size: 11px;
+      align-items: center;
+      justify-content: space-between;
+      flex-shrink: 0;
+    }
+    .viewport-frame.wide .standalone-statusbar { display: flex; }
+
+    .dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--dsw-alias-success);
+      display: inline-block;
+    }
+    .dot.offline { background: var(--dsw-alias-danger); }
+    .dsh-input, .dsh-select, .dsh-textarea {
+      min-width: 0;
+    }
+    .dsh-textarea {
+      resize: vertical;
+      line-height: 1.45;
+    }
+
+    /* Ultra-Slim Compare TopBar (v3: 6 primary entries per RT-30 decision) */
+    .arena-topbar {
+      height: 40px;
+      padding: 0 10px;
+      background: var(--dsw-alias-bg-sidebar);
+      color: var(--dsw-alias-text-primary);
+      border-bottom: 1px solid var(--dsw-alias-border-subtle);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      flex-shrink: 0;
+      position: relative;
+      z-index: 20;
+    }
+    .arena-left, .arena-right {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      min-width: 0;
+    }
+    .exp-summary {
+      font-size: 11px;
+      color: var(--dsw-alias-text-secondary);
+      margin-left: 2px;
+    }
+    .viewport-frame:not(.wide) .exp-summary { display: none; }
+
+    /* More Popover */
+    .more-wrap { position: relative; }
+    .more-popover {
+      position: absolute;
+      top: calc(100% + 6px);
+      right: 0;
+      width: 256px;
+      background: var(--dsw-alias-bg-elevated);
+      color: var(--dsw-alias-text-primary);
+      border: 1px solid var(--dsw-alias-border-subtle);
+      border-radius: var(--dsw-radius-md);
+      box-shadow: var(--dsw-alias-shadow-md);
+      padding: 8px;
+      display: none;
+      flex-direction: column;
+      gap: 6px;
+      z-index: 35;
+    }
+    .more-popover.open { display: flex; }
+    .pop-item {
+      width: 100%;
+      justify-content: space-between;
+    }
+    .pop-sep { height: 1px; background: var(--dsw-alias-border-subtle); margin: 2px 0; }
+    .pop-field {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      font-size: 11px;
+      color: var(--dsw-alias-text-secondary);
+    }
+
+    /* Columns Area (RT-28: Horizontal Flex Scroll for 2-4 Columns) */
+    .arena-body {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      position: relative;
+      overflow: hidden;
+    }
+    .columns-grid {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      flex-direction: row;
+      flex-wrap: nowrap;
+      overflow-x: auto;
+      overflow-y: hidden;
+    }
+    .col {
+      flex: 1 0 340px;
+      min-width: 340px;
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      border-right: 1px solid var(--dsw-alias-border-subtle);
+    }
+    .col:last-child { border-right: none; }
+    .col-head {
+      min-height: 40px;
+      padding: 4px 10px;
+      border-bottom: 1px solid var(--dsw-alias-border-subtle);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      flex-shrink: 0;
+      background: var(--dsw-alias-bg-canvas);
+      color: var(--dsw-alias-text-primary);
+    }
+    .col-head-left {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+      flex: 1;
+    }
+    .col-model {
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--dsw-alias-text-primary);
+      background: var(--dsw-alias-bg-canvas);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .col-model-select {
+      height: 26px;
+      padding: 2px 6px;
+      font-size: 12px;
+      font-weight: 600;
+      max-width: 210px;
+    }
+    .col-head-right {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex-shrink: 0;
+    }
+    .col-metrics {
+      font-size: 11px;
+      color: var(--dsw-alias-text-secondary);
+      white-space: nowrap;
+    }
+    .col-override-box {
+      padding: 8px 10px;
+      border-bottom: 1px solid var(--dsw-alias-border-subtle);
+      background: var(--dsw-alias-bg-sidebar);
+      color: var(--dsw-alias-text-primary);
+      display: none;
+      flex-direction: column;
+      gap: 6px;
+      font-size: 11.5px;
+    }
+    .col-override-box.open { display: flex; }
+    .col-scroll {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 14px 14px 104px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    /* Empty State */
+    .empty-box {
+      margin: auto;
+      text-align: center;
+      max-width: 300px;
+      color: var(--dsw-alias-text-secondary);
+      font-size: 12.5px;
+      line-height: 1.6;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      align-items: center;
+    }
+
+    /* Message & Collapsible Tool / Thoughts Capsules */
+    .user-bubble {
+      align-self: flex-end;
+      background: var(--dsw-alias-bg-elevated);
+      border: 1px solid var(--dsw-alias-border-subtle);
+      border-radius: var(--dsw-radius-md);
+      color: var(--dsw-alias-text-primary);
+      padding: 8px 11px;
+      font-size: 12.5px;
+      line-height: 1.5;
+      max-width: 92%;
+    }
+    .tool-capsule {
+      border: 1px solid var(--dsw-alias-border-subtle);
+      border-radius: var(--dsw-radius-sm);
+      background: var(--dsw-alias-bg-elevated);
+      overflow: hidden;
+    }
+    .tool-capsule-head {
+      width: 100%;
+      border: none;
+      background: transparent;
+      color: var(--dsw-alias-text-secondary);
+      padding: 6px 10px;
+      font-size: 11.5px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      cursor: pointer;
+    }
+    .tool-capsule-head:hover { background: var(--dsw-alias-bg-hover); }
+    .tool-capsule-body {
+      display: none;
+      padding: 8px 10px;
+      border-top: 1px solid var(--dsw-alias-border-subtle);
+      font-family: var(--dsw-font-mono);
+      font-size: 11px;
+      color: var(--dsw-alias-text-secondary);
+      background: var(--dsw-alias-bg-surface);
+      line-height: 1.5;
+    }
+    .tool-capsule.expanded .tool-capsule-body { display: block; }
+    .reply-text {
+      font-size: 13px;
+      line-height: 1.65;
+      color: var(--dsw-alias-text-primary);
+    }
+    .reply-text p { margin: 0 0 8px; }
+    .reply-text code {
+      background: var(--dsw-alias-bg-elevated);
+      color: var(--dsw-alias-text-primary);
+      font-family: var(--dsw-font-mono);
+      padding: 1px 5px;
+      border-radius: var(--dsw-radius-xs);
+      font-size: 11.5px;
+    }
+    .reply-foot {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+      margin-top: 2px;
+    }
+    .error-card {
+      border: 1px solid var(--dsw-alias-danger);
+      background: var(--dsw-alias-danger-subtle);
+      color: var(--dsw-alias-text-primary);
+      border-radius: var(--dsw-radius-md);
+      padding: 10px 12px;
+      font-size: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .streaming-cursor {
+      display: inline-block;
+      width: 6px;
+      height: 13px;
+      background: var(--dsw-alias-text-primary);
+      vertical-align: middle;
+      margin-left: 3px;
+      animation: blink 1s step-end infinite;
+    }
+    @keyframes blink { 50% { opacity: 0; } }
+
+    /* Floating Composer */
+    .composer-dock {
+      position: absolute;
+      left: 14px;
+      right: 14px;
+      bottom: 12px;
+      display: flex;
+      justify-content: center;
+      pointer-events: none;
+    }
+    .composer-box {
+      pointer-events: auto;
+      width: min(620px, 100%);
+      background: var(--dsw-alias-bg-surface);
+      color: var(--dsw-alias-text-primary);
+      border: 1px solid var(--dsw-alias-border-strong);
+      border-radius: var(--dsw-radius-lg);
+      box-shadow: var(--dsw-alias-shadow-md);
+      padding: 8px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .composer-input {
+      width: 100%;
+      border: none;
+      outline: none;
+      background: transparent;
+      color: var(--dsw-alias-text-primary);
+      font-size: 13px;
+      resize: none;
+      font-family: inherit;
+    }
+    .composer-input::placeholder {
+      color: var(--dsw-alias-text-secondary);
+    }
+    .composer-foot {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    /* Full-Viewport Slide-Over Drawers (RT-28 & RT-29: Zero Topbar Click-Through) */
+    .drawer-backdrop {
+      position: absolute;
+      inset: 0;
+      background: rgba(15, 23, 42, 0.38);
+      display: none;
+      justify-content: flex-end;
+      z-index: 60;
+    }
+    .drawer-backdrop.open { display: flex; }
+    .drawer {
+      width: min(420px, 92%);
+      height: 100%;
+      background: var(--dsw-alias-bg-canvas);
+      color: var(--dsw-alias-text-primary);
+      border-left: 1px solid var(--dsw-alias-border-subtle);
+      box-shadow: var(--dsw-alias-shadow-lg);
+      display: flex;
+      flex-direction: column;
+    }
+    .drawer-head {
+      height: 44px;
+      padding: 0 14px;
+      border-bottom: 1px solid var(--dsw-alias-border-subtle);
+      color: var(--dsw-alias-text-primary);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 13px;
+      font-weight: 600;
+      flex-shrink: 0;
+    }
+    .drawer-head-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+    .drawer-body {
+      flex: 1;
+      overflow-y: auto;
+      padding: 12px 14px 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .section-card {
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+    }
+    .section-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--dsw-alias-text-primary);
+    }
+    /* Single-column in drawer below wide or always clean 1-col for long options (RT-30) */
+    .field-grid {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 8px;
+    }
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      font-size: 11.5px;
+      color: var(--dsw-alias-text-secondary);
+      min-width: 0;
+    }
+    .chip-wrap {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+    }
+    .chip {
+      border: 1px solid var(--dsw-alias-border-subtle);
+      background: var(--dsw-alias-bg-surface);
+      color: var(--dsw-alias-text-secondary);
+      border-radius: var(--dsw-radius-pill);
+      padding: 3px 9px;
+      font-size: 11.5px;
+      cursor: pointer;
+    }
+    .chip.on {
+      border-color: var(--dsw-alias-border-strong);
+      background: var(--dsw-alias-bg-active);
+      color: var(--dsw-alias-text-primary);
+      font-weight: 500;
+    }
+    .chip:disabled { opacity: 0.45; cursor: not-allowed; }
+    .preset-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+    }
+
+    /* Stats Drawer Tabs & Table */
+    .tab-row {
+      display: flex;
+      gap: 4px;
+      padding: 8px 14px 0;
+      border-bottom: 1px solid var(--dsw-alias-border-subtle);
+      background: var(--dsw-alias-bg-sidebar);
+      flex-shrink: 0;
+    }
+    .drawer-tab {
+      border: none;
+      background: transparent;
+      color: var(--dsw-alias-text-secondary);
+      font-size: 12px;
+      padding: 6px 10px;
+      border-bottom: 2px solid transparent;
+      cursor: pointer;
+    }
+    .drawer-tab.active {
+      color: var(--dsw-alias-text-primary);
+      border-bottom-color: var(--dsw-alias-accent-solid);
+      font-weight: 600;
+    }
+    .dsh-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 11.5px;
+      color: var(--dsw-alias-text-primary);
+    }
+    .dsh-table th, .dsh-table td {
+      text-align: left;
+      padding: 6px 8px;
+      border-bottom: 1px solid var(--dsw-alias-border-subtle);
+    }
+    .dsh-table th {
+      color: var(--dsw-alias-text-secondary);
+      font-weight: 500;
+    }
+
+    /* Confirm Apply Modal (Full-Viewport Backdrop z-index 70) */
+    .modal-backdrop {
+      position: absolute;
+      inset: 0;
+      background: rgba(15, 23, 42, 0.45);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+      z-index: 70;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal-card {
+      width: min(400px, 100%);
+      border-radius: var(--dsw-radius-md);
+      padding: 16px;
+      box-shadow: var(--dsw-alias-shadow-lg);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      font-size: 12.5px;
+      color: var(--dsw-alias-text-primary);
+    }
+
+    /* Lightweight Proto Status Toast */
+    .proto-toast {
+      position: absolute;
+      bottom: 18px;
+      right: 18px;
+      z-index: 80;
+      padding: 7px 12px;
+      font-size: 12px;
+      color: var(--dsw-alias-text-primary);
+      box-shadow: var(--dsw-alias-shadow-md);
+      display: none;
+    }
+    .proto-toast.open { display: block; }
+  </style>
+</head>
+<body>
+  <!-- MOCK-ONLY: STATE-SWITCHER -->
+  <div class="proto-bar">
+    <div class="proto-group">
+      <span class="proto-tag">UI v2 原型</span>
+      <button class="proto-btn active" id="vw-narrow">780px 嵌入窄屏</button>
+      <button class="proto-btn" id="vw-wide">1240px 独立宽屏</button>
+      <button class="proto-btn" id="btn-theme">切换暗色</button>
+    </div>
+    <div class="proto-group">
+      <span>状态预览：</span>
+      <button class="proto-btn active" data-state="normal">正常完成</button>
+      <button class="proto-btn" data-state="empty">空态</button>
+      <button class="proto-btn" data-state="running">运行中</button>
+      <button class="proto-btn" data-state="error">单栏报错</button>
+      <button class="proto-btn" data-state="blind">盲测模式</button>
+      <button class="proto-btn" id="btn-open-confirm">人工确认弹层</button>
+    </div>
+  </div>
+  <!-- /MOCK-ONLY: STATE-SWITCHER -->
+
+  <div class="stage-wrap">
+    <div class="viewport-frame" id="viewport">
+      <!-- Host AppShell Embedded Header (Shown on 780px Narrow Embed) -->
+      <header class="host-bar">
+        <nav class="host-tabs">
+          <button class="host-tab">协作台</button>
+          <button class="host-tab">概览</button>
+          <button class="host-tab">插件</button>
+          <button class="host-tab active">模型对比台</button>
+        </nav>
+        <div class="host-actions">
+          <span class="dsh-badge"><span class="dot"></span> 3/3</span>
+          <button class="dsh-btn dsh-btn-sm" title="向 dsh-bridge 发送重启内核指令">↻ 重启</button>
+          <button class="dsh-btn dsh-btn-sm" title="在真实内核端口独立窗口打开">↗ 新窗口</button>
+        </div>
+      </header>
+
+      <div class="shell-body">
+        <!-- Standalone Sidebar (Shown on 1240px Wide Standalone per RT-38) -->
+        <aside class="standalone-sidebar" aria-label="工作台侧边栏">
+          <div class="sb-brand">
+            <span class="sb-title">工作台基座</span>
+            <span class="sb-sub">Cordis v4</span>
+          </div>
+          <nav class="sb-nav">
+            <button class="sb-item">项目协作台</button>
+            <button class="sb-item">基座运维概览</button>
+            <button class="sb-item">插件管理</button>
+            <button class="sb-item">运行日志</button>
+            <button class="sb-item active">模型对比台</button>
+          </nav>
+        </aside>
+
+        <div class="shell-main">
+          <!-- Standalone Topbar (Shown on 1240px Wide Standalone per RT-38) -->
+          <header class="standalone-topbar">
+            <div style="display:flex;align-items:center;gap:8px;">
+              <strong style="font-size:14px;">模型对比台</strong>
+              <span class="dsh-badge dsh-mono">PROD :3090</span>
+            </div>
+            <button class="dsh-btn dsh-btn-sm">命令 <span class="dsh-kbd">Ctrl K</span></button>
+          </header>
+
+          <!-- Slim Compare TopBar (v3: 6 primary entries per RT-30 decision) -->
+          <header class="arena-topbar">
+            <div class="arena-left">
+              <button class="dsh-btn dsh-btn-sm" data-testid="hc-btn-history">历史</button>
+              <button class="dsh-btn dsh-btn-sm" id="btn-new-session" data-testid="hc-btn-new-session">+ 新对比</button>
+              <span class="dsh-badge" id="temp-pill" style="display:none">无痕中</span>
+              <span class="dsh-badge" id="blind-pill" style="display:none">盲测中 · 已隐藏模型名</span>
+            </div>
+            <div class="arena-right">
+              <button
+                class="dsh-btn dsh-btn-sm"
+                id="btn-exp-drawer"
+                aria-expanded="false"
+                aria-controls="exp-backdrop"
+                data-testid="hc-btn-experiment"
+              >
+                ⚖ 实验设置
+                <span class="exp-summary" id="exp-summary">DSH · 只读 · 工具开 · 公平锁</span>
+              </button>
+              <button class="dsh-btn dsh-btn-sm" id="btn-add-col" data-testid="hc-btn-add-col">+ 栏 (2)</button>
+              <button
+                class="dsh-btn dsh-btn-sm"
+                id="btn-stats-drawer"
+                aria-expanded="false"
+                aria-controls="stats-backdrop"
+                data-testid="hc-btn-stats"
+              >
+                📊 统计
+              </button>
+              <div class="more-wrap">
+                <button
+                  class="dsh-btn dsh-btn-sm"
+                  id="btn-more"
+                  aria-expanded="false"
+                  aria-controls="more-popover"
+                  data-testid="hc-btn-more"
+                >
+                  更多 ▾
+                </button>
+                <div class="more-popover" id="more-popover" data-testid="hc-more-popover">
+                  <button class="dsh-btn dsh-btn-sm pop-item" id="pop-blind">
+                    <span>盲测模式</span><span id="pop-blind-val">关</span>
+                  </button>
+                  <button class="dsh-btn dsh-btn-sm pop-item" id="pop-providers">
+                    <span>渠道与密钥管理</span><span class="dsh-badge">3 渠道</span>
+                  </button>
+                  <div class="pop-sep"></div>
+                  <button class="dsh-btn dsh-btn-sm pop-item" id="pop-temp">
+                    <span>开启无痕对比</span><span id="pop-temp-val">关</span>
+                  </button>
+                  <button class="dsh-btn dsh-btn-sm pop-item" id="pop-memory">
+                    <span>记忆挂载 (lan-memory)</span>
+                    <span style="display:inline-flex;align-items:center;gap:4px;">
+                      <span id="pop-memory-val">开</span>
+                      <span class="dot" id="pop-memory-dot"></span>
+                    </span>
+                  </button>
+                  <button class="dsh-btn dsh-btn-sm pop-item" id="pop-sync">
+                    <span>多栏同步滚动</span><span id="pop-sync-val">开</span>
+                  </button>
+                  <label class="pop-field">
+                    <span>时间线步骤过滤</span>
+                    <select class="dsh-select" id="sel-step-filter">
+                      <option value="all">全部步骤</option>
+                      <option value="tools-errors">工具与报错</option>
+                      <option value="output-only">仅最终输出</option>
+                    </select>
+                  </label>
+                  <div class="pop-sep"></div>
+                  <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;">
+                    <button class="dsh-btn dsh-btn-sm" id="btn-export-md" style="justify-content:center">导出 MD</button>
+                    <button class="dsh-btn dsh-btn-sm" id="btn-export-json" style="justify-content:center">导出 JSON</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </header>
+
+          <!-- Main Compare Stage -->
+          <div class="arena-body">
+            <div class="columns-grid" id="columns-grid"></div>
+
+            <!-- Floating Composer -->
+            <div class="composer-dock">
+              <div class="composer-box">
+                <textarea class="composer-input" rows="2" placeholder="输入评测任务或追问（Enter 发送全部栏，Shift+Enter 换行）..."></textarea>
+                <div class="composer-foot">
+                  <div style="display:flex;gap:6px;align-items:center;">
+                    <button class="dsh-btn dsh-btn-sm" id="btn-send-scope">群发全部 2 栏 ▾</button>
+                    <button class="dsh-btn dsh-btn-sm">+ 附件 / 模板</button>
+                  </div>
+                  <button class="dsh-btn dsh-btn-sm dsh-btn-primary" id="btn-send">并发评测</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Standalone Statusbar (Shown on 1240px Wide Standalone per RT-38) -->
+          <footer class="standalone-statusbar">
+            <span><span class="dot"></span> Cordis 内核已连接 · 插件 3/3 运行中</span>
+            <span class="dsh-mono">Node v22.x</span>
+          </footer>
+        </div>
+      </div>
+
+      <!-- Full-Viewport Slide-Over Experiment Settings Drawer (RT-27 / RT-29 / RT-30) -->
+      <div class="drawer-backdrop" id="exp-backdrop" data-testid="hc-exp-backdrop">
+        <aside class="drawer" role="dialog" aria-modal="true" aria-labelledby="exp-drawer-title" data-testid="hc-experiment-drawer">
+          <div class="drawer-head">
+            <div class="drawer-head-left">
+              <span id="exp-drawer-title">⚖ 实验设置与公平控制</span>
+              <span class="dsh-badge dsh-badge-warn" id="exp-running-lock-badge" style="display:none">运行中只读锁定</span>
+            </div>
+            <button class="dsh-btn dsh-btn-sm" id="btn-close-drawer" data-testid="hc-exp-close">完成</button>
+          </div>
+          <div class="drawer-body">
+            <div class="dsh-card section-card">
+              <div class="section-head"><span>执行环境与隔离</span><span class="dsh-badge">即时同步</span></div>
+              <div class="field-grid">
+                <label class="field">
+                  <span>执行引擎</span>
+                  <select class="dsh-select" id="sel-engine" data-testid="hc-select-engine">
+                    <option value="DSH">DSH Headless</option>
+                    <option value="API">内置 API Harness</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>目录隔离</span>
+                  <select class="dsh-select" id="sel-iso" data-testid="hc-select-isolation">
+                    <option value="只读">只读沙箱（默认）</option>
+                    <option value="隔离">独立 Worktree 隔离</option>
+                    <option value="共享">共享目录</option>
+                  </select>
+                </label>
+              </div>
+              <label class="field">
+                <span>工作目录 (cwd)</span>
+                <input class="dsh-input" id="input-cwd" data-testid="hc-input-cwd" value="d:\项目文件\antigravity\工作台\工作台基座" />
+              </label>
+            </div>
+
+            <div class="dsh-card section-card">
+              <div class="section-head">
+                <span>工具层开关</span>
+                <div style="display:flex;align-items:center;gap:6px;font-weight:400;font-size:12px;color:var(--dsw-alias-text-secondary);">
+                  <span>启用工具</span>
+                  <button type="button" class="dsh-switch" id="chk-tools" data-checked="true" aria-label="启用工具" data-testid="hc-switch-tools"><span class="dsh-switch-thumb"></span></button>
+                </div>
+              </div>
+              <div class="preset-row" id="tool-presets">
+                <button type="button" class="dsh-btn dsh-btn-sm" data-tool-preset="none">纯对话无工具</button>
+                <button type="button" class="dsh-btn dsh-btn-sm" data-tool-preset="readonly">只读代码探索</button>
+                <button type="button" class="dsh-btn dsh-btn-sm" data-tool-preset="full">全能编码</button>
+              </div>
+              <div class="chip-wrap" id="tool-chips">
+                <button type="button" class="chip on" data-tool-key="fs">文件读写 fs</button>
+                <button type="button" class="chip on" data-tool-key="search">代码搜索 search</button>
+                <button type="button" class="chip on" data-tool-key="shell">终端 shell</button>
+                <button type="button" class="chip on" data-tool-key="web">联网 web</button>
+                <button type="button" class="chip on" data-tool-key="subagent">子代理</button>
+                <button type="button" class="chip on" data-tool-key="planning">规划 todo/skill</button>
+                <button type="button" class="chip on" data-tool-key="mcp">MCP / 记忆</button>
+              </div>
+            </div>
+
+            <div class="dsh-card section-card">
+              <div class="section-head">
+                <span>结构化输出控制</span>
+                <div style="display:flex;align-items:center;gap:6px;font-weight:400;font-size:12px;color:var(--dsw-alias-text-secondary);">
+                  <span>启用约束</span>
+                  <button type="button" class="dsh-switch" id="chk-so" data-checked="false" aria-label="启用约束" data-testid="hc-switch-structured"><span class="dsh-switch-thumb"></span></button>
+                </div>
+              </div>
+              <div class="field-grid">
+                <label class="field">
+                  <span>输出格式</span>
+                  <select class="dsh-select" id="sel-so-mode">
+                    <option value="json-schema">JSON Schema（严格校验）</option>
+                    <option value="json-object">JSON Object（仅合法 JSON）</option>
+                    <option value="markdown-template">固定分段 Markdown 模板</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>模板预设</span>
+                  <select class="dsh-select" id="sel-so-preset">
+                    <option value="generic">通用任务结论 JSON</option>
+                    <option value="review">代码评审结构化报告</option>
+                    <option value="custom">自定义</option>
+                  </select>
+                </label>
+              </div>
+              <div id="so-editor-wrap" style="display:none;flex-direction:column;gap:8px;">
+                <label class="field" id="so-schema-field">
+                  <span>JSON Schema 定义</span>
+                  <textarea class="dsh-textarea dsh-mono" id="ta-so-schema" rows="3">{"type":"object","required":["conclusion","steps"]}</textarea>
+                </label>
+                <label class="field" id="so-md-field" style="display:none;">
+                  <span>Markdown 必需分段模板</span>
+                  <textarea class="dsh-textarea dsh-mono" id="ta-so-md" rows="3">## 核心结论&#10;## 修复方案</textarea>
+                </label>
+                <label style="font-size:12px;color:var(--dsw-alias-text-secondary);display:flex;gap:6px;align-items:center;">
+                  <input type="checkbox" id="chk-so-validate" checked /> 运行完成后自动校验输出结构并统计合规率
+                </label>
+              </div>
+            </div>
+
+            <div class="dsh-card section-card">
+              <div class="section-head">
+                <span>实验公平性锁定</span>
+                <div style="display:flex;align-items:center;gap:6px;font-weight:400;font-size:12px;color:var(--dsw-alias-text-secondary);">
+                  <span>锁定全栏一致</span>
+                  <button type="button" class="dsh-switch" id="chk-fair" data-checked="true" aria-label="锁定全栏一致" data-testid="hc-switch-fairness"><span class="dsh-switch-thumb"></span></button>
+                </div>
+              </div>
+              <label style="font-size:12px;color:var(--dsw-alias-text-secondary);display:flex;gap:6px;align-items:center;">
+                <input type="checkbox" id="chk-neutral" checked /> 中性化人设（隐藏模型名消除自我暗示）
+              </label>
+              <div class="field-grid">
+                <label class="field">
+                  <span>统一 Temperature</span>
+                  <select class="dsh-select" id="sel-temp">
+                    <option value="default">模型默认</option>
+                    <option value="0">0（最确定）</option>
+                    <option value="0.2">0.2</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>统一 Reasoning Effort</span>
+                  <select class="dsh-select" id="sel-effort">
+                    <option value="default">模型默认</option>
+                    <option value="off">off（关闭思考）</option>
+                    <option value="low">low</option>
+                    <option value="medium">medium</option>
+                    <option value="high">high</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>最大工具步数</span>
+                  <input class="dsh-input" id="input-max-steps" type="number" value="10" min="1" max="25" />
+                </label>
+              </div>
+              <label class="field">
+                <span>全栏共享 System Prompt</span>
+                <textarea class="dsh-textarea" id="ta-shared-sys" rows="2" placeholder="留空则采用各引擎标准基础人设..."></textarea>
+              </label>
+            </div>
+          </div>
+        </aside>
+      </div>
+
+      <!-- Full-Viewport Slide-Over Stats & Verdict Drawer (RT-28 / RT-29 / RT-30) -->
+      <div class="drawer-backdrop" id="stats-backdrop">
+        <aside class="drawer" role="dialog" aria-modal="true" aria-labelledby="stats-drawer-title" data-testid="hc-stats-drawer">
+          <div class="drawer-head">
+            <span id="stats-drawer-title">📊 统计与裁决抽屉</span>
+            <button class="dsh-btn dsh-btn-sm" id="btn-close-stats">关闭</button>
+          </div>
+          <div class="tab-row" role="tablist">
+            <button type="button" class="drawer-tab active" data-stats-tab="telemetry">本次遥测</button>
+            <button type="button" class="drawer-tab" data-stats-tab="leaderboard">历史排行</button>
+            <button type="button" class="drawer-tab" data-stats-tab="verdict">裁决与记忆</button>
+          </div>
+          <div class="drawer-body" id="stats-drawer-body"></div>
+        </aside>
+      </div>
+
+      <!-- Human-in-the-loop Isolation Apply Confirm Modal (Full-Viewport Backdrop) -->
+      <div class="modal-backdrop" id="confirm-backdrop">
+        <div class="dsh-card modal-card" role="dialog" aria-modal="true" aria-labelledby="confirm-modal-title">
+          <div id="confirm-modal-title" style="font-weight:600;font-size:13.5px;">⚠ 确认将隔离改动应用回原目录？</div>
+          <div style="color:var(--dsw-alias-text-secondary);line-height:1.5;">
+            即将把 <strong id="confirm-target-label">所选栏</strong> 的 <strong>2</strong> 个文件变更写回原项目目录：
+          </div>
+          <div class="dsh-badge dsh-mono" style="border-radius:var(--dsw-radius-sm);padding:6px 8px;">
+            d:\项目文件\antigravity\工作台\工作台基座
+          </div>
+          <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:4px;">
+            <button class="dsh-btn dsh-btn-sm" id="btn-cancel-confirm">取消</button>
+            <button class="dsh-btn dsh-btn-sm dsh-btn-primary" id="btn-ok-confirm">确认覆盖原目录</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="dsh-card proto-toast" id="proto-toast" role="status" aria-live="polite"></div>
+    </div>
+  </div>
+
+  <script>
+    const MODEL_OPTIONS = [
+      'DeepSeek-V4.1-Flash · DSH',
+      'DeepSeek-V4-Pro · DSH',
+      'Claude-Sonnet · API',
+      'Gemini-Pro · API',
+    ];
+    let columns = [
+      { id: 'col-a', blindName: '候选 A', model: MODEL_OPTIONS[0], metrics: '1.8s · 412 tok', steps: 1, stepTime: '0.4s' },
+      { id: 'col-b', blindName: '候选 B', model: MODEL_OPTIONS[1], metrics: '2.4s · 528 tok', steps: 3, stepTime: '0.9s' },
+    ];
+    let currentState = 'normal';
+    let temporaryMode = false;
+    let memoryEnabled = true;
+    let syncScroll = true;
+    let stepFilter = 'all';
+    let statsTab = 'telemetry';
+    let lastTriggerEl = null;
+
+    const viewport = document.getElementById('viewport');
+    const columnsGrid = document.getElementById('columns-grid');
+    const blindPill = document.getElementById('blind-pill');
+    const tempPill = document.getElementById('temp-pill');
+    const popBlindVal = document.getElementById('pop-blind-val');
+    const popTempVal = document.getElementById('pop-temp-val');
+    const popMemoryVal = document.getElementById('pop-memory-val');
+    const popMemoryDot = document.getElementById('pop-memory-dot');
+    const popSyncVal = document.getElementById('pop-sync-val');
+    const btnSend = document.getElementById('btn-send');
+    const btnAddCol = document.getElementById('btn-add-col');
+    const btnSendScope = document.getElementById('btn-send-scope');
+    const expBackdrop = document.getElementById('exp-backdrop');
+    const statsBackdrop = document.getElementById('stats-backdrop');
+    const confirmBackdrop = document.getElementById('confirm-backdrop');
+    const morePop = document.getElementById('more-popover');
+    const btnExpDrawer = document.getElementById('btn-exp-drawer');
+    const btnStatsDrawer = document.getElementById('btn-stats-drawer');
+    const btnMore = document.getElementById('btn-more');
+    const confirmTargetLabel = document.getElementById('confirm-target-label');
+    const toastEl = document.getElementById('proto-toast');
+    let toastTimer = null;
+
+    function showToast(msg) {
+      toastEl.textContent = msg;
+      toastEl.classList.add('open');
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => toastEl.classList.remove('open'), 2200);
+    }
+
+    function getSummaryText() {
+      const eng = document.getElementById('sel-engine').value;
+      const iso = document.getElementById('sel-iso').value;
+      const tools = document.getElementById('chk-tools').dataset.checked === 'true' ? '工具开' : '纯对话';
+      const so = document.getElementById('chk-so').dataset.checked === 'true' ? ' · 结构化' : '';
+      const fair = document.getElementById('chk-fair').dataset.checked === 'true' ? ' · 公平锁' : '';
+      return `${eng} · ${iso} · ${tools}${so}${fair}`;
+    }
+
+    function updateSummary() {
+      const text = getSummaryText();
+      document.getElementById('exp-summary').textContent = text;
+      const emptyEcho = document.getElementById('empty-constraint-echo');
+      if (emptyEcho) emptyEcho.textContent = `当前约束：${text}`;
+    }
+
+    function updateConfirmTargetLabel() {
+      if (confirmTargetLabel) {
+        const col = columns[1] || columns[0];
+        confirmTargetLabel.textContent = currentState === 'blind' ? col.blindName : col.model.split(' · ')[0];
+      }
+    }
+
+    function syncRunningReadonlyLock() {
+      const isRunning = currentState === 'running';
+      document.getElementById('exp-running-lock-badge').style.display = isRunning ? 'inline-flex' : 'none';
+      btnAddCol.disabled = isRunning || columns.length >= 4;
+      document.querySelectorAll('#exp-backdrop select, #exp-backdrop input, #exp-backdrop textarea, #exp-backdrop .dsh-switch, #tool-presets button, #tool-chips button').forEach(el => {
+        el.disabled = isRunning;
+      });
+    }
+
+    function setDarkTheme(isDark) {
+      document.documentElement.style.colorScheme = isDark ? 'dark' : 'light';
+      if (isDark) {
+        document.body.setAttribute('data-ds-dark-theme', '');
+      } else {
+        document.body.removeAttribute('data-ds-dark-theme');
+      }
+      const themeBtn = document.getElementById('btn-theme');
+      if (themeBtn) themeBtn.textContent = isDark ? '切换亮色' : '切换暗色';
+    }
+
+    function bindCapsules() {
+      document.querySelectorAll('.tool-capsule-head').forEach(btn => {
+        btn.onclick = () => btn.closest('.tool-capsule').classList.toggle('expanded');
+      });
+    }
+
+    function buildColumnHead(col, idx, isBlind, isRunning) {
+      const fairLocked = document.getElementById('chk-fair').dataset.checked === 'true';
+      const headerHtml = isBlind
+        ? `<span class="col-model" data-testid="hc-col-name-${idx}">${col.blindName}</span>`
+        : `<select class="dsh-select col-model-select col-model" data-col-select="${idx}" ${isRunning ? 'disabled' : ''}>
+            ${MODEL_OPTIONS.map(m => `<option value="${m}" ${m === col.model ? 'selected' : ''}>${m}</option>`).join('')}
+           </select>`;
+
+      const metricText = currentState === 'empty'
+        ? '待命'
+        : isRunning
+          ? `运行中 · ${(0.8 + idx * 0.2).toFixed(1)}s`
+          : (currentState === 'error' && idx === 1 ? '执行失败' : col.metrics);
+
+      const actionBtn = isRunning
+        ? `<button type="button" class="dsh-btn dsh-btn-sm dsh-btn-danger" data-abort-col="${idx}">中止</button>`
+        : `
+          <button
+            type="button"
+            class="dsh-btn dsh-btn-sm"
+            data-override-btn="${idx}"
+            title="${isBlind ? '盲测模式下已禁用单栏参数覆写' : '单栏参数覆写'}"
+            ${isBlind ? 'disabled' : ''}
+          >⚙</button>
+          <button
+            type="button"
+            class="dsh-btn dsh-btn-sm"
+            data-remove-col="${idx}"
+            title="删除此栏（最少保留 2 栏）"
+            ${columns.length <= 2 ? 'disabled' : ''}
+          >×</button>
+        `;
+
+      const overrideBox = !isBlind && !isRunning
+        ? `<div class="col-override-box" data-override-box="${idx}">
+            ${fairLocked
+              ? '<div style="color:var(--dsw-alias-text-secondary);">当前已开启「实验公平性锁定」，单栏温度与推理参数由实验设置统一控制。</div>'
+              : `<div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;">
+                   <label class="field"><span>Temperature</span><select class="dsh-select"><option>跟随默认</option><option>0</option><option>0.2</option></select></label>
+                   <label class="field"><span>Reasoning</span><select class="dsh-select"><option>跟随默认</option><option>low</option><option>high</option></select></label>
+                 </div>`}
+          </div>`
+        : '';
+
+      return `
+        <div class="col-head">
+          <div class="col-head-left">${headerHtml}</div>
+          <div class="col-head-right">
+            <span class="col-metrics">${metricText}</span>
+            ${actionBtn}
+          </div>
+        </div>
+        ${overrideBox}
+      `;
+    }
+
+    function buildColumnBody(col, idx, isBlind) {
+      const showTools = stepFilter !== 'output-only';
+      const soEnabled = document.getElementById('chk-so').dataset.checked === 'true';
+
+      if (currentState === 'empty') {
+        return `
+          <div class="empty-box">
+            <div>在下方输入评测任务，将在同一 Harness 公平约束下并发对比回答质量、工具步数与耗时。</div>
+            <div class="dsh-badge" id="${idx === 0 ? 'empty-constraint-echo' : ''}">当前约束：${getSummaryText()}</div>
+          </div>
+        `;
+      }
+
+      if (currentState === 'running') {
+        return `
+          <div class="user-bubble">分析 packages/kernel/src/cli.ts 的停机逻辑并给出改进要点</div>
+          ${showTools ? `
+            <div class="tool-capsule">
+              <button type="button" class="tool-capsule-head"><span>💭 Thoughts 思考过程 · 0.3s</span><span>展开详情 ▾</span></button>
+              <div class="tool-capsule-body">先确认 IPC 监听器注册位置与 fail-safe 定时器的退出码逻辑…</div>
+            </div>
+            <div class="tool-capsule">
+              <button type="button" class="tool-capsule-head"><span>⏳ 正在调用工具 read_file (${idx + 1}/10)</span><span>展开详情 ▾</span></button>
+              <div class="tool-capsule-body">read_file({ path: "packages/kernel/src/cli.ts" }) → running...</div>
+            </div>
+          ` : ''}
+          <div class="reply-text"><p>正在核对 Windows IPC 通道与 Cordis Fiber 回收时序<span class="streaming-cursor"></span></p></div>
+        `;
+      }
+
+      if (currentState === 'error' && idx === 1) {
+        return `
+          <div class="user-bubble">分析 packages/kernel/src/cli.ts 的停机逻辑并给出改进要点</div>
+          <div class="error-card">
+            <div><strong>执行失败</strong>：上游模型响应超时（30s），未污染其他栏结果。</div>
+            <div><button type="button" class="dsh-btn dsh-btn-sm" onclick="renderState('normal')">↻ 重试本栏</button></div>
+          </div>
+        `;
+      }
+
+      const summaryBody = idx === 0
+        ? '<p><strong>结论：</strong>通过父进程 IPC 消息触发 <code>shutdown()</code>，并配合 6 秒兜底定时器防止子进程挂死。</p>'
+        : '<p><strong>全链路分析：</strong><code>dsh-bridge</code> 先发 IPC <code>workbench:shutdown</code>，超时再升级 <code>taskkill /T /F</code>，确保孙进程零残留。</p>';
+
+      return `
+        <div class="user-bubble">分析 packages/kernel/src/cli.ts 的停机逻辑并给出改进要点</div>
+        ${showTools ? `
+          <div class="tool-capsule">
+            <button type="button" class="tool-capsule-head"><span>✓ 已完成 ${col.steps} 步工具调用 · ${col.stepTime}</span><span>展开详情 ▾</span></button>
+            <div class="tool-capsule-body">1. read_file("packages/kernel/src/cli.ts") → OK (84 lines)</div>
+          </div>
+        ` : ''}
+        <div class="reply-text">${summaryBody}</div>
+        <div class="reply-foot">
+          ${soEnabled ? '<span class="dsh-badge dsh-badge-success">✓ Schema 合规</span>' : ''}
+          <button type="button" class="dsh-btn dsh-btn-sm" data-pick-winner="${idx}">${isBlind ? `选${col.blindName}胜出` : '标记胜出'}</button>
+          ${idx === 1 ? '<button type="button" class="dsh-btn dsh-btn-sm" onclick="openConfirmModal(this)">应用改动</button>' : '<button type="button" class="dsh-btn dsh-btn-sm">查看 Diff</button>'}
+          ${isBlind ? '<button type="button" class="dsh-btn dsh-btn-sm" onclick="revealBlind()">揭晓并裁决</button>' : ''}
+          <button type="button" class="dsh-btn dsh-btn-sm">↻ 重试</button>
+        </div>
+      `;
+    }
+
+    function renderColumns() {
+      const isBlind = currentState === 'blind';
+      const isRunning = currentState === 'running';
+      btnAddCol.textContent = `+ 栏 (${columns.length})`;
+      btnSendScope.textContent = `群发全部 ${columns.length} 栏 ▾`;
+
+      columnsGrid.innerHTML = columns.map((col, idx) => `
+        <section class="col" data-testid="hc-col-${idx}">
+          ${buildColumnHead(col, idx, isBlind, isRunning)}
+          <div class="col-scroll">${buildColumnBody(col, idx, isBlind)}</div>
+        </section>
+      `).join('');
+
+      document.querySelectorAll('[data-col-select]').forEach(sel => {
+        sel.onchange = () => {
+          const i = Number(sel.dataset.colSelect);
+          columns[i].model = sel.value;
+          if (statsBackdrop.classList.contains('open')) renderStatsBody();
+        };
+      });
+      document.querySelectorAll('[data-override-btn]').forEach(btn => {
+        btn.onclick = () => {
+          const box = document.querySelector(`[data-override-box="${btn.dataset.overrideBtn}"]`);
+          if (box) box.classList.toggle('open');
+        };
+      });
+      document.querySelectorAll('[data-remove-col]').forEach(btn => {
+        btn.onclick = () => {
+          if (columns.length <= 2) return;
+          columns.splice(Number(btn.dataset.removeCol), 1);
+          renderColumns();
+          if (statsBackdrop.classList.contains('open')) renderStatsBody();
+        };
+      });
+      document.querySelectorAll('[data-abort-col]').forEach(btn => {
+        btn.onclick = () => {
+          showToast(`已中止栏 ${Number(btn.dataset.abortCol) + 1}`);
+          renderState('normal');
+        };
+      });
+      document.querySelectorAll('[data-pick-winner]').forEach(btn => {
+        btn.onclick = () => {
+          const col = columns[Number(btn.dataset.pickWinner)];
+          showToast(`已记录胜出：${isBlind ? col.blindName : col.model.split(' · ')[0]}`);
+        };
+      });
+      bindCapsules();
+    }
+
+    function renderStatsBody() {
+      const body = document.getElementById('stats-drawer-body');
+      const isBlind = currentState === 'blind';
+      const labelFor = (col) => isBlind ? col.blindName : col.model.split(' · ')[0];
+
+      if (statsTab === 'telemetry') {
+        body.innerHTML = `
+          <div class="dsh-card section-card">
+            <div class="section-head"><span>本轮栏位实时遥测</span><span class="dsh-badge">${isBlind ? '盲测已遮蔽' : '已揭示'}</span></div>
+            <table class="dsh-table">
+              <thead><tr><th>栏位 / 模型</th><th>耗时</th><th>工具步数</th></tr></thead>
+              <tbody>
+                ${columns.map(c => `<tr><td>${labelFor(c)}</td><td>${c.metrics}</td><td>${c.steps} 步</td></tr>`).join('')}
+              </tbody>
+            </table>
+          </div>
+        `;
+        return;
+      }
+
+      if (statsTab === 'leaderboard') {
+        body.innerHTML = `
+          <div class="dsh-card section-card">
+            <div class="section-head"><span>历史评测胜率排行</span><span class="dsh-badge">${isBlind ? '盲测隐藏' : '近 12 轮'}</span></div>
+            <table class="dsh-table">
+              <thead><tr><th>排名</th><th>模型</th><th>胜率</th></tr></thead>
+              <tbody>
+                ${columns.map((c, i) => `
+                  <tr>
+                    <td>#${i + 1}</td>
+                    <td>${isBlind ? `盲测隐藏（第 1 轮 #${i + 1}）` : c.model}</td>
+                    <td>${i === 0 ? '67%' : '33%'}</td>
+                  </tr>
+                `).join('')}
+              </tbody>
+            </table>
+          </div>
+        `;
+        return;
+      }
+
+      body.innerHTML = `
+        <div class="dsh-card section-card">
+          <div class="section-head"><span>人工裁决与隔离 Diff</span></div>
+          <div style="font-size:12px;color:var(--dsw-alias-text-secondary);line-height:1.5;">
+            当前隔离模式：<strong>${document.getElementById('sel-iso').value}</strong>。
+            ${isBlind ? '盲测进行中，揭晓后可查看各栏真实模型并归档至记忆。' : '可直接标记胜出模型或将隔离改动应用回原目录。'}
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            ${isBlind ? '<button type="button" class="dsh-btn dsh-btn-sm dsh-btn-primary" onclick="revealBlind()">一键揭晓并裁决</button>' : ''}
+            <button type="button" class="dsh-btn dsh-btn-sm" onclick="openConfirmModal(this)">应用隔离改动回原目录</button>
+          </div>
+        </div>
+      `;
+    }
+
+    function renderState(state) {
+      currentState = state;
+      document.querySelectorAll('[data-state]').forEach(b => b.classList.toggle('active', b.dataset.state === state));
+      const isBlind = state === 'blind';
+      blindPill.style.display = isBlind ? 'inline-flex' : 'none';
+      popBlindVal.textContent = isBlind ? '开' : '关';
+      btnSend.textContent = state === 'running' ? '中止全部' : '并发评测';
+      updateConfirmTargetLabel();
+      syncRunningReadonlyLock();
+      renderColumns();
+      if (statsBackdrop.classList.contains('open')) renderStatsBody();
+    }
+
+    function revealBlind() {
+      renderState('normal');
+      showToast('已揭晓真实模型并记录本轮裁决');
+    }
+
+    function openConfirmModal(triggerEl) {
+      lastTriggerEl = triggerEl || document.activeElement;
+      updateConfirmTargetLabel();
+      confirmBackdrop.classList.add('open');
+      document.getElementById('btn-cancel-confirm').focus();
+    }
+
+    function openExpDrawer() {
+      lastTriggerEl = btnExpDrawer;
+      expBackdrop.classList.add('open');
+      btnExpDrawer.setAttribute('aria-expanded', 'true');
+      document.getElementById('btn-close-drawer').focus();
+    }
+
+    function closeExpDrawer() {
+      expBackdrop.classList.remove('open');
+      btnExpDrawer.setAttribute('aria-expanded', 'false');
+      updateSummary();
+      if (lastTriggerEl && typeof lastTriggerEl.focus === 'function') lastTriggerEl.focus();
+    }
+
+    function openStatsDrawer() {
+      lastTriggerEl = btnStatsDrawer;
+      renderStatsBody();
+      statsBackdrop.classList.add('open');
+      btnStatsDrawer.setAttribute('aria-expanded', 'true');
+      document.getElementById('btn-close-stats').focus();
+    }
+
+    function closeStatsDrawer() {
+      statsBackdrop.classList.remove('open');
+      btnStatsDrawer.setAttribute('aria-expanded', 'false');
+      if (lastTriggerEl && typeof lastTriggerEl.focus === 'function') lastTriggerEl.focus();
+    }
+
+    function closeConfirmModal() {
+      confirmBackdrop.classList.remove('open');
+      if (lastTriggerEl && typeof lastTriggerEl.focus === 'function') lastTriggerEl.focus();
+    }
+
+    // Wire prototype controls
+    document.getElementById('vw-narrow').onclick = (e) => {
+      viewport.classList.remove('wide');
+      e.target.classList.add('active');
+      document.getElementById('vw-wide').classList.remove('active');
+    };
+    document.getElementById('vw-wide').onclick = (e) => {
+      viewport.classList.add('wide');
+      e.target.classList.add('active');
+      document.getElementById('vw-narrow').classList.remove('active');
+    };
+    document.getElementById('btn-theme').onclick = () => {
+      const dark = document.body.hasAttribute('data-ds-dark-theme');
+      setDarkTheme(!dark);
+    };
+    document.querySelectorAll('[data-state]').forEach(btn => {
+      btn.onclick = () => renderState(btn.dataset.state);
+    });
+
+    // TopBar actions
+    btnAddCol.onclick = () => {
+      if (columns.length >= 4 || currentState === 'running') return;
+      const letters = ['A', 'B', 'C', 'D'];
+      const nextIdx = columns.length;
+      columns.push({
+        id: `col-${nextIdx}`,
+        blindName: `候选 ${letters[nextIdx]}`,
+        model: MODEL_OPTIONS[nextIdx % MODEL_OPTIONS.length],
+        metrics: '2.1s · 460 tok',
+        steps: 2,
+        stepTime: '0.5s',
+      });
+      renderColumns();
+      if (statsBackdrop.classList.contains('open')) renderStatsBody();
+    };
+    document.getElementById('btn-new-session').onclick = () => renderState('empty');
+    btnSend.onclick = () => {
+      renderState(currentState === 'running' ? 'normal' : 'running');
+    };
+
+    // Drawer, Stats & Modal interactions
+    btnExpDrawer.onclick = openExpDrawer;
+    document.getElementById('btn-close-drawer').onclick = closeExpDrawer;
+    expBackdrop.onclick = (e) => { if (e.target === expBackdrop) closeExpDrawer(); };
+
+    btnStatsDrawer.onclick = openStatsDrawer;
+    document.getElementById('btn-close-stats').onclick = closeStatsDrawer;
+    statsBackdrop.onclick = (e) => { if (e.target === statsBackdrop) closeStatsDrawer(); };
+    document.querySelectorAll('[data-stats-tab]').forEach(tab => {
+      tab.onclick = () => {
+        statsTab = tab.dataset.statsTab;
+        document.querySelectorAll('[data-stats-tab]').forEach(t => t.classList.toggle('active', t === tab));
+        renderStatsBody();
+      };
+    });
+
+    btnMore.onclick = (e) => {
+      e.stopPropagation();
+      const willOpen = !morePop.classList.contains('open');
+      morePop.classList.toggle('open', willOpen);
+      btnMore.setAttribute('aria-expanded', String(willOpen));
+    };
+    document.addEventListener('click', (e) => {
+      if (!morePop.contains(e.target) && e.target.id !== 'btn-more') {
+        morePop.classList.remove('open');
+        btnMore.setAttribute('aria-expanded', 'false');
+      }
+    });
+    document.getElementById('pop-blind').onclick = () => {
+      renderState(currentState === 'blind' ? 'normal' : 'blind');
+      morePop.classList.remove('open');
+      btnMore.setAttribute('aria-expanded', 'false');
+    };
+    document.getElementById('pop-providers').onclick = () => {
+      morePop.classList.remove('open');
+      btnMore.setAttribute('aria-expanded', 'false');
+      showToast('已打开渠道与密钥管理（含明文存储提示）');
+    };
+    document.getElementById('pop-temp').onclick = () => {
+      temporaryMode = !temporaryMode;
+      tempPill.style.display = temporaryMode ? 'inline-flex' : 'none';
+      popTempVal.textContent = temporaryMode ? '转存' : '关';
+      morePop.classList.remove('open');
+      btnMore.setAttribute('aria-expanded', 'false');
+    };
+    document.getElementById('pop-memory').onclick = () => {
+      memoryEnabled = !memoryEnabled;
+      popMemoryVal.textContent = memoryEnabled ? '开' : '关';
+      popMemoryDot.classList.toggle('offline', !memoryEnabled);
+    };
+    document.getElementById('pop-sync').onclick = () => {
+      syncScroll = !syncScroll;
+      popSyncVal.textContent = syncScroll ? '开' : '关';
+    };
+    document.getElementById('sel-step-filter').onchange = (e) => {
+      stepFilter = e.target.value;
+      renderColumns();
+    };
+    document.getElementById('btn-export-md').onclick = () => {
+      morePop.classList.remove('open');
+      showToast('已导出 Markdown 评测报告 (.md)');
+    };
+    document.getElementById('btn-export-json').onclick = () => {
+      morePop.classList.remove('open');
+      showToast('已导出 JSON 评测数据 (.json)');
+    };
+
+    document.getElementById('btn-open-confirm').onclick = (e) => openConfirmModal(e.currentTarget);
+    document.getElementById('btn-cancel-confirm').onclick = closeConfirmModal;
+    document.getElementById('btn-ok-confirm').onclick = closeConfirmModal;
+    confirmBackdrop.onclick = (e) => { if (e.target === confirmBackdrop) closeConfirmModal(); };
+
+    // Global Escape closing (RT-29)
+    document.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape') return;
+      if (confirmBackdrop.classList.contains('open')) {
+        closeConfirmModal();
+      } else if (statsBackdrop.classList.contains('open')) {
+        closeStatsDrawer();
+      } else if (expBackdrop.classList.contains('open')) {
+        closeExpDrawer();
+      } else if (morePop.classList.contains('open')) {
+        morePop.classList.remove('open');
+        btnMore.setAttribute('aria-expanded', 'false');
+        btnMore.focus();
+      }
+    });
+
+    // Tool Presets & Structured Output Editor toggles
+    function syncStructuredEditor() {
+      const on = document.getElementById('chk-so').dataset.checked === 'true';
+      const mode = document.getElementById('sel-so-mode').value;
+      document.getElementById('so-editor-wrap').style.display = on ? 'flex' : 'none';
+      document.getElementById('so-schema-field').style.display = mode === 'json-schema' ? 'flex' : 'none';
+      document.getElementById('so-md-field').style.display = mode === 'markdown-template' ? 'flex' : 'none';
+    }
+    document.getElementById('sel-so-mode').onchange = syncStructuredEditor;
+
+    document.querySelectorAll('#tool-presets button').forEach(btn => {
+      btn.onclick = () => {
+        const preset = btn.dataset.toolPreset;
+        const toolsSw = document.getElementById('chk-tools');
+        const chips = document.querySelectorAll('#tool-chips .chip');
+        if (preset === 'none') {
+          toolsSw.dataset.checked = 'false';
+          chips.forEach(c => c.classList.remove('on'));
+        } else if (preset === 'readonly') {
+          toolsSw.dataset.checked = 'true';
+          chips.forEach(c => {
+            const k = c.dataset.toolKey;
+            c.classList.toggle('on', k === 'fs' || k === 'search' || k === 'mcp');
+          });
+        } else {
+          toolsSw.dataset.checked = 'true';
+          chips.forEach(c => c.classList.add('on'));
+        }
+        updateSummary();
+      };
+    });
+
+    document.querySelectorAll('#tool-chips .chip').forEach(c => {
+      c.onclick = () => c.classList.toggle('on');
+    });
+
+    ['sel-engine', 'sel-iso'].forEach(id => {
+      document.getElementById(id).onchange = updateSummary;
+    });
+    document.querySelectorAll('.dsh-switch').forEach(sw => {
+      sw.onclick = () => {
+        const next = sw.dataset.checked !== 'true';
+        sw.dataset.checked = String(next);
+        if (sw.id === 'chk-so') syncStructuredEditor();
+        if (sw.id === 'chk-fair') renderColumns();
+        updateSummary();
+      };
+    });
+
+    const urlParams = new URLSearchParams(window.location.search);
+    if (window.location.hash === '#dark' || urlParams.get('theme') === 'dark') {
+      setDarkTheme(true);
+    }
+    syncStructuredEditor();
+    updateSummary();
+    renderState('normal');
+  </script>
+</body>
+</html>

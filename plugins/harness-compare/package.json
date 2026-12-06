@@ -1,0 +1,46 @@
+{
+  "name": "@workbench/plugin-harness-compare",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/server/index.js",
+  "exports": {
+    ".": "./dist/server/index.js",
+    "./client": "./dist/client/index.js"
+  },
+  "workbench": {
+    "displayName": "多模型 Harness 对比台",
+    "description": "同 Harness 框架下多模型流式对比、思考过程与工具步骤追踪、失败率统计与 lan-memory 记忆闭环",
+    "category": "evaluation",
+    "icon": "cpu"
+  },
+  "scripts": {
+    "build": "vite build --config vite.server.config.ts && tsc -p tsconfig.server.json --emitDeclarationOnly && vite build",
+    "typecheck": "tsc -p tsconfig.server.json --noEmit && tsc -p tsconfig.client.json --noEmit"
+  },
+  "dependencies": {
+    "@workbench/client-sdk": "workspace:*",
+    "@workbench/shared": "workspace:*",
+    "js-yaml": "^4.1.0",
+    "lucide-vue-next": "^0.474.0"
+  },
+  "peerDependencies": {
+    "@workbench/kernel": "workspace:*",
+    "cordis": "*",
+    "schemastery": "*",
+    "vue": "^3.5.13",
+    "vue-router": "^4.5.0"
+  },
+  "devDependencies": {
+    "@types/js-yaml": "^4.0.9",
+    "@types/node": "^22.10.5",
+    "@vitejs/plugin-vue": "^5.2.1",
+    "@workbench/kernel": "workspace:*",
+    "cordis": "latest",
+    "schemastery": "^3.18.0",
+    "typescript": "^5.7.3",
+    "vite": "^6.0.11",
+    "vue": "^3.5.13",
+    "vue-router": "^4.5.0"
+  }
+}

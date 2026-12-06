@@ -1,0 +1,11 @@
+plugins:
+  - id: harness-compare
+    package: '@workbench/plugin-harness-compare'
+    enabled: true
+    config:
+      defaultEngine: dsh-headless
+      defaultIsolationMode: read-only
+      dshCommand: dsh
+      runTimeoutSec: 240
+      maxColumns: 4
+      autoCleanupTempWorktrees: true

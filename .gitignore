@@ -1,0 +1,16 @@
+node_modules/
+dist/
+.workbench-data/
+.worktrees/
+coverage/
+*.db
+*.db-wal
+*.db-shm
+.vite/
+*.log
+*.tsbuildinfo
+.env
+.env.*
+*.local
+.DS_Store
+Thumbs.db
