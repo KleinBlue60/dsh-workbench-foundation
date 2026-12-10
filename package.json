@@ -7,6 +7,7 @@
     "dev": "tsx packages/kernel/src/cli.ts --mode dev",
     "build": "pnpm --filter @workbench/shared build && pnpm --filter @workbench/client-sdk build && pnpm --filter @workbench/kernel build && pnpm --filter @workbench/web build && pnpm --filter \"./plugins/*\" build",
     "start": "node --no-warnings packages/kernel/dist/cli.js --mode prod",
+    "check:arch": "node scripts/check-arch.mjs",
     "typecheck": "pnpm -r typecheck",
     "test": "vitest run"
   },
