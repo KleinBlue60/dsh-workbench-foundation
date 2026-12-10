@@ -1,9 +1,10 @@
 # 模型对比台（`@workbench/plugin-harness-compare`）基线与 UI 精简 Spec（SSOT）
 
-> **文档状态**：基线定稿 + 红队校准修订 + UI v2 精简目标态（待原型拍板并解除阻断项后按切片实施）  
+> **文档状态**：基线定稿 + M5 Phase C（C1 UI v2 + C2 P1/P2 收尾 + `#7.6` 实证）已全部落地（按 [TODO.md](../../TODO.md)）  
+> **总规范与台账**：[SPEC.md](../SPEC.md) · [TODO.md](../../TODO.md)  
 > **插件位置**：`plugins/harness-compare/`（已注册于 `workbench.yml`）  
-> **可交互原型**：[harness-compare-ui-v2.html](./prototypes/harness-compare-ui-v2.html)  
-> **红队审查依据**：[redteam-review.md](./reviews/redteam-review.md)
+> **已归档原型**：[harness-compare-ui-v2.html](../archive/harness-compare-ui-v2.html)  
+> **历史红队快照**：[redteam-review-2026-12-03.md](../archive/redteam-review-2026-12-03.md)
 
 ---
 
@@ -18,13 +19,13 @@
 | 能力维度 | `dsh-headless`（DSH CLI + `file:///` Hook） | `api-harness`（内置多协议循环） | 差异说明与目标契约 |
 | :--- | :--- | :--- | :--- |
 | **基础工具：`fs` / `search` / `shell`** | 支持（映射为 `tool-fs`、`tool-fs-search`、`tool-bash`/`tool-pwsh`/`tool-jobs`，见 `dsh-headless.ts:64-66`） | 支持（`list_dir`/`read_file`/`write_file`、`search_text`、`run_command`，见 `api-harness.ts:317-384`） | 双引擎均已实现，`read-only` 策略下拦截写盘与命令执行 |
-| **扩展工具：`web` / `subagent` / `planning`** | 支持（映射为 `tool-web`、`tool-subagent*`/`tool-workflow`、`tool-todo`/`tool-goal`/`tool-skill` 等，见 `dsh-headless.ts:67-69`） | **未实现**（`buildToolDefinitions` 在 `api-harness.ts:313-414` 从未读取 `toolsCfg.web`/`subagent`/`planning`，UI 切换静默无效） | **RT-05**：仅 `dsh-headless` 生效。**目标契约（未实现，跟踪 RT-05）**：在 `api-harness` 补齐对应能力，或在 UI 禁用/显式标注仅 `dsh-headless` 支持 |
-| **`mcp` 工具开关** | 控制 `mcp-resources`、`lan-memory-dsh` 及用户配置 MCP/记忆插件（`dsh-headless.ts:70,327-331`） | **仅控制 `memory_search` / `memory_read_detail`**（`api-harness.ts:386-411`），不接入通用 MCP Server | **RT-05**：双引擎能力不对等，UI 需按引擎提示能力范围（**目标契约，未实现，跟踪 RT-05**） |
-| **结构化输出约束（`json-schema` / `json-object` / `markdown-template`）** | 通过 Hook `structuredOutputText` 拼入提示词文本约束（`dsh-headless.ts:389-391`），无原生 schema 约束 | **OpenAI Completions / OpenAI Responses / Gemini** 走原生参数（`response_format` / `text.format` / `responseMimeType` + `responseSchema`，遇 400/422 自动删字段降级，见 `api-harness.ts:800-858,1012-1064,1460-1506`）；**Anthropic Messages** 仅拼入 system prompt 文本（`api-harness.ts:1173-1301,1749-1752`） | **RT-06**：跨协议强制力不对等，且运行后统一校验统计合规率。**目标契约（未实现，跟踪 RT-06）**：为 Anthropic/Gemini 补齐对齐约束并在 `RunMetrics` 与界面记录实际约束方式与降级原因 |
-| **`reasoningEffort` 公平参数** | 通过 `normalizeReasoningEffortForRoute` 映射（`dsh-headless.ts:107-136`），`dsh-builtin` 会将 `medium->high`、`minimal->low`、`xhigh->max`，已发现 DSH 渠道会按 `supportedEfforts` 静默改写或丢弃 | **OpenAI Completions / Responses** 透传 `reasoning_effort` / `reasoning.effort`（400/422 含 `reasoning` 时删除重试）；**Anthropic Messages**（`callAnthropicMessages`）与 **Gemini**（`callGoogleGemini`）**完全未接入**（`off` 亦无效） | **RT-06**：**目标契约（未实现，跟踪 RT-06）**：为 Anthropic / Gemini 补齐思考预算接入，并在 `RunMetrics` 与界面徽标显式记录实际生效档位与静默改写/降级原因 |
-| **`temperature` 公平参数** | 通过 Hook `config.temperature` 传递（`dsh-headless.ts:374-376`） | 四协议均在请求体下发；若上游返回 HTTP `400` / `422` 且错误文本匹配 `/temperature/i`，**静默删除 `temperature` 后重试**（`api-harness.ts:841-844,1041-1044,1286-1287,1491-1494`），不在遥测/UI 提示 | **RT-06**：**目标契约（未实现，跟踪 RT-06）**：触发静默删除降级时必须在 `RunMetrics` 与界面徽标显式披露降级原因 |
-| **`AGENTS.md` 与运行时上下文注入** | 开启工具时启用 `agent-instructions`（加载仓库 `AGENTS.md`）并设置 `includeRuntimeContext: true`（`dsh-headless.ts:317,337-350`）；关闭工具时禁用 `agent-instructions` | **永不读取 `AGENTS.md`**；开启工具时仅注入 `Workspace cwd` 与 `Isolation mode` 两行上下文（`api-harness.ts:1742-1747`） | **RT-19**：双引擎上下文注入不对称。**目标契约（未实现，跟踪 RT-19）**：补充实验控制开关或显式对齐双引擎 `AGENTS.md` / 运行时上下文注入策略 |
-| **中性化人设（`neutralPersona`）** | 设置 `includeHarnessIdentity: !neutralPersona`、`personaPrefix: 'You are a coding agent.'`（`dsh-headless.ts:340-348`） | `neutralPersona` 开启时使用 `'You are a coding agent.'`（`api-harness.ts:1737-1739`） | **待实证疑点（`#7.6`）**：`dsh-headless` 在 `tools.enabled === true && neutralPersona === true` 时设 `includeRuntimeContext: true`（`dsh-headless.ts:342`），`@deepseek-ai/dsh-headless` 内部是否会在运行时上下文中注入模型/provider 名称尚未抓包实证，待真实 DSH 环境验证 |
+| **扩展工具：`web` / `subagent` / `planning`** | 支持（映射为 `tool-web`、`tool-subagent*`/`tool-workflow`、`tool-todo`/`tool-goal`/`tool-skill` 等，见 `dsh-headless-patch.ts`） | **已显式禁用**（`api-harness-tools.ts` 仅保留核心组并未知工具 fail-closed；活动列全为 `api-harness` 时在 `ExperimentControlPanel.vue` 禁用并标注仅 `dsh-headless` 支持） | **RT-05（已修 · D-02）**：不在 `api-harness` 重造平行工具链；UI 显式禁用上述开关并标注仅 `dsh-headless` 支持 |
+| **`mcp` 工具开关** | 控制 `mcp-resources`、`lan-memory-dsh` 及用户配置 MCP/记忆插件（`dsh-headless-patch.ts`） | **仅控制 `memory_search` / `memory_read_detail`**（`api-harness-tools.ts`），不接入通用 MCP Server | **RT-05（已修 · D-02）**：已在 UI 显式标注 `api-harness` 引擎下 `mcp` 开关仅控制记忆检索工具 |
+| **结构化输出约束（`json-schema` / `json-object` / `markdown-template`）** | 通过 Hook `structuredOutputText` 拼入提示词文本约束（`dsh-headless-patch.ts`），无原生 schema 约束；启用 `json-schema`/`json-object` 时记入 `RunMetrics.paramAdaptations` 降级为 `prompt-only` | **OpenAI Completions / Responses / Gemini** 走原生参数（遇 400/422 降级重试）；**Anthropic Messages** 接入原生 `output_config.format`（`json-schema`）并在 `json-object` 或 400/422 退回时显式记入 `prompt-only` 降级 | **RT-06（已修）**：跨协议原生约束与降级轨迹已写入 `RunMetrics.paramAdaptations` 并在 `CompareColumn.vue` / `ColumnTurnResponse.vue` / `StatsDrawer.vue` 显式披露（盲测安全） |
+| **`reasoningEffort` 公平参数** | 通过 `normalizeReasoningEffortForRoute` 映射（`dsh-headless-patch.ts`），`dsh-builtin`、`dsh:` 模型 `supportedEfforts` 及 `CUSTOM_PI_AI_REASONING_EFFORTS_MAP` 改写/移除与 Hook 运行时偏差均记入 `paramAdaptations` | **OpenAI Completions / Responses**、`Anthropic Messages`（`thinking` `enabled`/`disabled`）与 **Gemini**（`thinkingConfig` `thinkingLevel`/`thinkingBudget`）均已接入；400/422 删除或改写重试时记录 `paramAdaptations` | **RT-06（已修）**：实际生效挡位与静默改写/降级原因均写入 `RunMetrics.paramAdaptations` 并在 UI 显式披露 |
+| **`temperature` 公平参数** | 通过 Hook `config.temperature` 传递（`dsh-hook-plugin.ts` 回传实际请求参数以便比对改写） | 四协议均在请求体下发（Anthropic 启用 `thinking` 且 `temperature !== 1` 时按协议回避并在 `thinking` 被拒时恢复）；遇 400/422 静默删除或 DSH hook 改写均写入 `RunMetrics.paramAdaptations` | **RT-06（已修）**：触发静默删除/改写降级时已在 `RunMetrics.paramAdaptations` 与 UI 徽标/抽屉显式披露 |
+| **`AGENTS.md` 与运行时上下文注入** | 默认与 `FairnessConfig.injectWorkspaceInstructions`（加载 `AGENTS.md`）及 `FairnessConfig.injectRuntimeContext` 绑定；`tools.enabled === false` 时强制全部关闭（`dsh-headless-patch.ts`） | 与 `dsh-headless` 对齐：按 `injectWorkspaceInstructions`（`safeJoin` 读取 ≤64KB `AGENTS.md`）与 `injectRuntimeContext`（注入 `Workspace cwd` / `Isolation mode`）注入；`tools.enabled === false` 时强制关闭（`api-harness.ts`） | **RT-19 已修（C2）**：`FairnessConfig` 新增 `injectWorkspaceInstructions` 与 `injectRuntimeContext`（默认均 `true`），`ExperimentControlPanel.vue` 提供控制开关，双引擎对称注入 |
+| **中性化人设（`neutralPersona`）** | 设置 `includeHarnessIdentity: !neutralPersona`、`personaPrefix: 'You are a coding agent.'`（`dsh-headless-patch.ts`） | `neutralPersona` 开启时使用 `'You are a coding agent.'`（`api-harness.ts`） | **`#7.6` 已抓包实证**：真实 `dsh.cmd` 直连 mock 上游抓包确认，`tools.enabled && neutralPersona` + `includeRuntimeContext: true` 时上游请求 `messages` 仅注入 `AGENTS.md`、`Current working directory`、`Current DSH file policy`、`Approval prompts are disabled`、`You are the root agent...` 与 `<available_skills>`，**零模型名与 provider 名泄露**（另可通过 `injectRuntimeContext: false` 关闭运行时注入） |
 
 - **实验公平性控制现状**：支持统一引擎、中性化人设、统一 `Temperature` / `Reasoning Effort` / `maxToolSteps`、全栏共享 `System Prompt` 与统一记忆开关（上述跨协议/跨引擎未实现对齐项以 `RT-05` / `RT-06` / `RT-19` 跟踪）。
 
@@ -41,19 +42,19 @@
 
 | 编号 | 级别 | 所属模块 / 文件 | 问题描述 | 状态 |
 | :--- | :---: | :--- | :--- | :--- |
-| **RT-04** | **P0** | `server/isolation.ts:60-77,138-191,411-417,655-748`、`CompareArenaPage.vue:1074` | `safeJoin` 缺 `realpathSync` 符号链接检查；`git-worktree` 子目录模式下 `parsePorcelainZ` 不过滤 `repoSubdir` 外路径，`applyToSource` 可越权写删原仓库外部文件 | **待修** |
-| **RT-05** | **P0** | `runners/api-harness.ts:313-414`、`ExperimentControlPanel.vue:21-29` | `api-harness` 未实现 `web`/`subagent`/`planning`，`mcp` 仅控 `memory_*`，UI 未禁用或提示 | **Spec 已更正，代码/UI 待修** |
-| **RT-06** | **P0** | `runners/api-harness.ts`、`runners/dsh-headless.ts`、`runners/dsh-hook-plugin.ts` | 结构化输出强制力不对称、Anthropic/Gemini 未接入 `reasoningEffort`、400/422 静默删除 `temperature` 无遥测提示 | **Spec 已标为目标契约，代码待修** |
-| **RT-17** | **P1** | `docs/specs/harness-compare-baseline.md`、`server/db.ts:82,344` | Spec 原文遗漏 `local_secret` 未加密明文存 `.workbench-data/workbench.db` 的安全边界披露与 `env-var` 建议 | **本 Spec §1.1.2 已补充披露** |
-| **RT-18** | **P1** | `server/index.ts:170-176`、`server/engine.ts:1107-1116` | 插件停用/停机清理使用 `void engine.dispose()` 未等待异步 `cleanupAll()`，隔离 Worktree 易残留在磁盘 | **待修** |
-| **RT-19** | **P1** | `runners/dsh-headless.ts:317,337-350`、`runners/api-harness.ts:1737-1748` | `dsh-headless` 与 `api-harness` 的 `AGENTS.md` 与运行时上下文注入不对称 | **Spec 已更正，对齐开关待修** |
-| **RT-20** | **P1** | `client/components/CompareColumn.vue:100-108,312-319,367-471` | 盲测开启时仍可展开单栏参数覆写抽屉 `.hc-override-box`，通过 `availableReasoningEfforts` 等泄露模型特征 | **待修** |
-| **RT-21** | **P1** | `client/components/StatsDrawer.vue:71-88,560-578`、`CompareArenaPage.vue:820-825,893-909` | 单栏定向追问后，`StatsDrawer` 隔离 Diff 与应用入口仅看最新轮次，隐藏了未参与本轮栏位的待应用改动 | **待修** |
-| **RT-22** | **P1** | `server/isolation.ts:340-341,388` | 隔离基线对 `>2MB`（`MAX_COPY_BYTES`）的脏文件与副本文件直接跳过，导致 Diff 与覆盖写盘不一致 | **待修** |
-| **RT-23** | **P1** | `test/harness-compare.spec.ts`、`batch1-regressions.spec.ts`、`batch2-regressions.spec.ts` | `openai-responses` 未测工具循环与结构化输出、`api-harness` 缺细粒度工具开关单测、DSH 集成测试无 `dsh` 时跳过 | **待修（补测）** |
-| **RT-34** | **P2** | `client/components/StatsDrawer.vue:458-463` | 历史排行标签输入框 `@keydown.enter` 缺少 `ev.isComposing \|\| ev.keyCode === 229` 中文 IME 护栏 | **待修** |
-| **RT-35** | **P2** | `client/components/CompareComposer.vue:7,122-126`、`server/engine.ts:341-383` | `hc:run.send` 缺少服务端附件体积（>5MB）与总数量校验，仅前端拦截 | **待修** |
-| **RT-36** | **P2** | `server/engine.ts:478`、`server/index.ts:28`、`server/db.ts:402-405` | `retryColumnRun` 读当前会话 `experiment` 而非 turn 快照；`countPersistedSessions` 计入临时会话；`workbenchLogger` 注入未使用 | **待修** |
+| **RT-04** | **P0** | `server/isolation.ts`、`server/isolation-paths.ts`、`CompareArenaPage.vue` | `safeJoin` 补齐 `realpathSync` + 分段 `lstatSync` 符号链接围栏；`git-worktree` 子目录模式下 `parsePorcelainZ` / `collectGitChanges` / `computeFileDiff` / `applyToSource` 严格过滤 `repoSubdir` 外路径 | **已修（Phase A）** |
+| **RT-05** | **P0** | `runners/api-harness-tools.ts`、`ExperimentControlPanel.vue`、`CompareArenaPage.vue` | 活动列为 `api-harness` 时在 UI 显式禁用 `web`/`subagent`/`planning` 并标注仅 `dsh-headless` 支持，`mcp` 标注仅控 `memory_*`，未知工具 fail-closed | **已修（Phase A · D-02）** |
+| **RT-06** | **P0** | `runners/api-harness-*.ts`、`runners/dsh-headless*.ts`、`runners/dsh-hook-plugin.ts`、`engine-executor.ts`、`CompareColumn.vue`、`StatsDrawer.vue` | Anthropic/Gemini 接入 `reasoningEffort` 与原生 schema（Anthropic `json_schema`），所有降级/改写写入 `RunMetrics.paramAdaptations` 并在 UI 盲测安全披露 | **已修（Phase A）** |
+| **RT-17** | **P1** | `docs/specs/harness-compare-baseline.md`、`server/db.ts:82,344` | Spec 原文遗漏 `local_secret` 未加密明文存 `.workbench-data/workbench.db` 的安全边界披露与 `env-var` 建议 | **已修（本 Spec §1.1.2）** |
+| **RT-18** | **P1** | `server/index.ts`、`server/engine.ts` | 插件停用/停机清理 `ctx.effect` 返回 `engine.dispose(...)`（await `cleanupAll()`），消除隔离 Worktree 磁盘残留 | **已修（Phase C · C2）** |
+| **RT-19** | **P1** | `runners/dsh-headless-patch.ts`、`runners/api-harness.ts`、`ExperimentControlPanel.vue` | 对齐双引擎 `AGENTS.md` 与运行时上下文注入，并新增 `injectWorkspaceInstructions` / `injectRuntimeContext` 开关 | **已修（Phase C · C2）** |
+| **RT-20** | **P1** | `client/components/CompareColumn.vue` | 盲测模式下禁用 `[data-testid="hc-col-override-btn"]`、清空 `availableReasoningEfforts` 并自动关闭展开中的覆写抽屉 | **已修（Phase C · C2）** |
+| **RT-21** | **P1** | `client/utils/run-helpers.ts`、`StatsDrawer.vue`、`DiffModal.vue`、`CompareArenaPage.vue` | 按栏位聚合最近含 `diffSummary` 的 run，单栏定向追问后仍可查看并应用所有待应用隔离改动 | **已修（Phase C · C2）** |
+| **RT-22** | **P1** | `server/isolation.ts`、`isolation-diff.ts`、`DiffModal.vue`、`CompareArenaPage.vue` | 对 `>2MB` 文件流式计算 SHA-256 基线，输出 `largeFileWarning` / `skippedLargeFiles` 并在 Diff 与 Apply 确认弹窗提示 | **已修（Phase C · C2）** |
+| **RT-23** | **P1** | `test/phase-c-c2-runners.spec.ts` | 补齐 `openai-responses` 工具循环与结构化输出、`api-harness` 细粒度工具开关单测及无条件 mock CLI 集成测试 | **已修（Phase C · C2）** |
+| **RT-34** | **P2** | `client/components/StatsDrawer.vue` | 历史排行标签输入框补齐 `compositionstart` / `compositionend` 及 `ev.isComposing \|\| ev.keyCode === 229` 中文 IME 护栏 | **已修（Phase C · C2）** |
+| **RT-35** | **P2** | `server/engine.ts` | `sendTurn` 服务端强制校验附件数量 `<= 10` 及单附件解码后体积 `<= 5MB` | **已修（Phase C · C2）** |
+| **RT-36** | **P2** | `server/engine.ts`、`server/index.ts`、`server/db.ts` | `CompareTurn` 保留 `experiment` 快照供 `retryColumnRun` 使用；`countPersistedSessions` 排除临时会话；`workbenchLogger` 接入挂载/清理日志 | **已修（Phase C · C2）** |
 
 ---
 
@@ -69,17 +70,17 @@
    - **收纳归位**：
      - `执行引擎`、`隔离模式`、`工作目录 cwd`、`工具层预设与 7 组开关`、`结构化输出（含预设与 Schema/Markdown 编辑器）`、`实验公平性锁定` 统一归入 **「实验设置」右侧滑出抽屉**（宽 `min(420px, 92vw)`，**完全不挤压下方对比区高度**）。
      - `盲测模式`、`渠道与密钥管理`、`开启/转存无痕对比`、`记忆挂载 (lan-memory)`、`多栏同步滚动`、`时间线步骤过滤`、`导出 MD / JSON` 统一归入 **`更多 ▾` 轻量弹出菜单**（移除误导性的 `↗` 外链箭头）。
-2. **原生复用与令牌硬约束（目标契约，未实现，跟踪 RT-25 / RT-37）**：
-   - **严禁将原型自建 CSS 变量或平行控件样式带入 Vue 实现**（**目标契约，未实现，跟踪 RT-25**）：Vue 组件只能复用宿主 `packages/web/src/styles/tokens.css` 与 `base.css` 提供的 `--dsw-alias-*` 语义令牌、`body[data-ds-dark-theme]` 暗色作用域以及 `.dsh-btn` / `.dsh-input` / `.dsh-select` / `.dsh-textarea` / `.dsh-switch` / `.dsh-badge` / `.dsh-card` 等原语，不得另建 `--bg-*` / `--text-*` 等平行体系。
-   - **次要文本对比度说明（跟踪 RT-37）**：宿主 `packages/web/src/styles/tokens.css:34,82` 中 `--dsw-alias-text-muted`（亮色 `#8e929c` / 暗色 `#71717a`）对比度未达 WCAG AA `4.5:1`，在宿主侧保留为待修（**RT-37**）；对比台小号次要信息（如指标摘要、空态引导）在宿主修复前优先使用 `--dsw-alias-text-secondary`。
-3. **抽屉、弹层与无障碍硬约束（目标契约，未实现，跟踪 RT-29 / RT-28）**：
-   - 所有抽屉（`ExperimentControlPanel`、`StatsDrawer`、`HistoryPresetsDrawer`）、模态弹层（`ProviderManagerModal`、`DiffModal`、二次确认弹窗）与气泡浮层（`Add +` 附件菜单、`更多 ▾` 菜单）**必须支持 `Escape` 关闭**（其中「实验设置」抽屉按 Esc 或点击遮罩收起前自动调用 `flushPendingEdits()`），**目前仅 `CompareTopBar` 的 `更多` 菜单已实现 Esc 关闭**（**目标契约，未实现，跟踪 RT-29**）。
-   - 抽屉与弹层必须配备 **全视口遮罩**（拦截对顶栏及底层区域的点击穿透），并补充 `role="dialog"`、`aria-modal="true"`、`aria-expanded` 与可见 `:focus-visible` 焦点管理（**目标契约，未实现，跟踪 RT-29**）。
-   - 窄屏（`780px`）下 `StatsDrawer` 须采用全容器遮罩抽屉或同步收窄避让，不得覆盖底层 `CompareComposer` 发送/中止按钮（**目标契约，未实现，跟踪 RT-28**）。
-4. **对话极简风对比栏（参考 Google AI Studio）**：
-   - 每栏顶部仅保留 **1 行极简栏头**：模型选择下拉 + 轻量 Token/耗时徽标 + 悬停/折叠操作（单栏参数覆写、删除栏）。
-   - **工具步骤默认折叠为 1 行摘要胶囊**（如 `已完成 3 步工具调用 · 1.4s · 展开详情`），聚焦对比最终回复正文；点击即可原地展开完整工具入参与返回明细。
-   - **全屏无双滚动条**：仅对比栏内部各自垂直滚动（支持比例同步滚动），底部悬浮精简输入框；3–4 栏扩展时保持横向弹性滚动不折行裁切（**目标契约，未实现，跟踪 RT-28**）。
+2. **原生复用与令牌硬约束（UI v2 Slice 1–3 已全量落地 · 关闭 RT-25；宿主对比度跟踪 RT-37）**：
+   - **严禁将原型自建 CSS 变量或平行控件样式带入 Vue 实现**（UI v2 Slice 1–3 已完成全部源码组件切换，**RT-25 已修**）：Vue 组件复用宿主 `packages/web/src/styles/tokens.css` 与 `base.css` 提供的 `--dsw-alias-*` 语义令牌、`body[data-ds-dark-theme]` 暗色作用域以及 `.dsh-btn` / `.dsh-input` / `.dsh-select` / `.dsh-textarea` / `.dsh-switch` / `.dsh-badge` / `.dsh-card` 等原语，零 `--bg-*` / `--text-*` 平行体系。
+   - **次要文本对比度说明（RT-37 已修）**：宿主 `packages/web/src/styles/tokens.css` 中 `--dsw-alias-text-muted` 与 `--dsw-alias-text-terminal-muted` 已调整为亮色 `#6b6f78`（白底 `5.04:1` / 面板底 `4.58:1`）、暗色 `#8c8c96`（终端底 `5.52:1` / 基础底 `5.16:1` / 面板底 `4.70:1`），全量满足 WCAG AA `>= 4.5:1`；对比台栏内与抽屉次要信息保持使用 `--dsw-alias-text-secondary` 与 `--dsw-alias-text-muted`。
+3. **抽屉、弹层与无障碍硬约束（RT-29 已于 Slice 1 闭合，Slice 3 补齐单栏覆写 `Escape` 关闭，RT-28 已闭合）**：
+   - 所有抽屉（`ExperimentControlPanel`、`StatsDrawer`、`HistoryPresetsDrawer`）、模态弹层（`ProviderManagerModal`、`DiffModal`、二次确认弹窗）、单栏覆写框（`ColumnOverrideBox`）与气泡浮层（`Add +` 附件菜单、`更多 ▾` 菜单）**支持 `Escape` 逐层关闭**（`ExperimentControlPanel` 与 `ColumnOverrideBox` 在关闭或提交前显式调用 `flushPendingEdits()` 落盘草稿并将焦点回归触发按钮）。
+   - 抽屉与弹层均配备 **全视口遮罩**（拦截对顶栏及底层区域的点击穿透），并已补充 `role="dialog"`、`aria-modal="true"`、`aria-expanded` 与焦点回归（**RT-29 已修**）。
+   - 窄屏（`<= 1120px` / `780px` 及嵌入态）下 `StatsDrawer` 采用全视口遮罩抽屉，`CompareComposer` 与多栏横向滚动条互不重叠（**RT-28 已修**）。
+4. **对话极简风对比栏（Slice 3 已落地 · 参考 Google AI Studio）**：
+   - 每栏顶部仅保留 **1 行极简栏头**：模型选择下拉（或盲测徽标）+ `栏 A/B` 重复模型消歧徽标 + 轻量 Token/耗时与状态徽标（含参数降级披露 `hc-col-param-adapt-badge`）+ 中止 / 单栏参数覆写 / 删除栏操作。
+   - **工具步骤默认折叠为 1 行摘要胶囊**（`hc-tool-capsule`，如 `已完成 3 步工具调用 · 1.4s · 展开详情`），聚焦对比最终回复正文；点击即可原地展开完整工具入参与返回明细。
+   - **全屏无双滚动条**：仅对比栏内部各自垂直滚动（支持比例同步滚动），底部悬浮精简输入框；3–4 栏扩展时保持横向弹性滚动（`min-width: min(340px, 100%)` + `flex-wrap: nowrap`）不折行裁切（**RT-28 已修**）。
 
 ### 2.2 核心状态流清单（必须在原型与实现中全覆盖）
 
@@ -97,50 +98,41 @@
 - **外露「统计」直达入口（6 入口方案）**：经用户最终拍板，顶栏采纳 **6 入口方案**——在保留简洁性的前提下于右侧直达外露 **`统计`** 按钮（一键打开 `StatsDrawer` 进行遥测、历史排行、人工裁决、Diff 与盲测揭晓），顶栏结构为 `历史 / + 新对比 ｜ 实验设置 / + 栏 (N) / 统计 / 更多 ▾`；`盲测模式` 与 `渠道与密钥管理` 保留在 `更多 ▾` 菜单内，菜单项移除误导性的 `↗` 箭头，窄屏抽屉长表单（如 `JSON Schema（严格校验）`）采用单列布局避免截断。
 
 #### 原型验收覆盖与源码侧待办跟踪
-- **原型侧已补齐（`docs/specs/prototypes/harness-compare-ui-v2.html` 已交付并经无头浏览器验收）**：
+- **原型侧已验收并归档（原 `docs/specs/prototypes/harness-compare-ui-v2.html` 已归档至 [docs/archive/harness-compare-ui-v2.html](../archive/harness-compare-ui-v2.html)）**：
   - **RT-07 / RT-08 / RT-25**：已逐字内联宿主 `tokens.css` / `base.css` 与 `.dsh-*` 原语、切换 `body[data-ds-dark-theme]` 确保亮/暗对比度 `>= 4.5:1`，盲测弹窗零模型名泄露。
   - **RT-27**：已补齐 5 种状态流完整交互（空态回显实验约束、运行态抽屉只读锁/`Thoughts`/单栏中止、完成与盲测态模型下拉/单栏覆写禁用/删栏/合规徽标/揭晓裁决、`无痕中` 徽标、步骤过滤、工具预设及 Schema / Markdown 编辑器）。
   - **RT-28（原型侧）**：已改 `.columns-grid` 为横向弹性滚动容器（支持 3–4 栏无折行裁切），并改为全视口遮罩抽屉避免遮挡发送区。
   - **RT-29（原型侧）**：抽屉与弹窗已移至 `#viewport` 顶层全视口遮罩（阻断穿透顶栏）、接入 `Escape` 关闭与焦点回归，并补齐 `role="dialog"` / `aria-modal="true"` / `aria-expanded`。
   - **RT-30（原型侧）**：已按上述已拍板决策升级为 6 入口顶栏、`统计` 直达抽屉（3 标签 + 盲测遮蔽）、无 `↗` 箭头且抽屉 780px 单列无截断。
   - **RT-38**：`1240px 独立宽屏` 已切换为宿主独立侧边栏 + 独立页头 + 底部状态栏示意并隐藏嵌入态 `.host-bar`。
-- **源码侧仍待按后续切片实现**：源码内的 **RT-28**（`StatsDrawer` 窄屏避让/多栏滚动）、**RT-29**（Vue 抽屉/弹窗 `Escape` 与全视口遮罩/ARIA）、**RT-30**（Slice 2 6 入口顶栏与窄屏抽屉单列）将在下方 Slice 1–3 落地；宿主 **RT-09 / RT-26** 在前置 Slice 0 落地，**RT-37** 在宿主 `tokens.css` 跟踪修复。
+- **源码侧按 [TODO.md](../../TODO.md) Phase C 落地**：UI v2 Slice 1–3 已全部落地验收，**RT-24 / RT-25 / RT-28 / RT-29 / RT-30** 均已闭合；**RT-37** 在宿主 `tokens.css` 跟踪修复（原前置宿主 `RT-09` / `RT-26` 已在基座 Slice 1 清零消解）。
 
 ---
 
-## 3. UI v2 实施切片（待原型终审确认后按顺序推进）
+## 3. UI v2 实施切片（Slice 1–3 已全量落地验收，原型已归档）
 
-> **前置阻断提示**：在实施切片前，须先完成宿主前置 **Slice 0**（RT-09 / RT-26），并在各切片内同步遵循约定 `data-testid` 契约与测试选择器迁移（RT-24）。
+> **前置状态更新**：原前置依赖 `Slice 0（RT-09 / RT-26 / CollabWorkbenchView.vue）` 已在工作台基座 Slice 1 清零消解，**UI v2 在 Phase C 直接从 Slice 1 起步并已完成 Slice 1–3 全部落地**；各切片均已迁移至稳定 `data-testid` 契约（`RT-24` 已修）。
 
-### 3.1 稳定 `data-testid` 契约与受影响测试选择器清单（RT-24）
+### 3.1 稳定 `data-testid` 契约与受影响测试选择器清单（RT-24 · 已完成）
 
-为避免顶栏瘦身、文案调整与 DOM 结构重构反复打碎 E2E 测试，各切片必须使用稳定 `data-testid` 作为自动化锚点，严禁依赖按钮中文文案或内部样式类名定位：
+为避免顶栏瘦身、文案调整与 DOM 结构重构反复打碎 E2E 测试，各切片已统一采用稳定 `data-testid` 作为自动化锚点，严禁依赖按钮中文文案或内部样式类名定位：
 
-| 目标区域 | 约定 `data-testid`（目标契约，未实现，跟踪 RT-24） |
+| 目标区域 | 约定 `data-testid`（UI v2 Slice 1–3 已全量落地） |
 | :--- | :--- |
-| **顶栏入口** | `hc-btn-history`、`hc-btn-new-session`、`hc-btn-persist-temp`、`hc-btn-experiment`、`hc-btn-blind`、`hc-btn-add-col`、`hc-btn-providers`、`hc-btn-stats`、`hc-btn-more`、`hc-more-popover` |
+| **顶栏入口与更多菜单** | `hc-btn-history`、`hc-btn-new-session`、`hc-btn-persist-temp`、`hc-blind-pill`、`hc-btn-experiment`、`hc-btn-add-col`、`hc-btn-stats`、`hc-btn-more`、`hc-more-popover`、`hc-btn-blind`、`hc-btn-providers`、`hc-btn-temp-toggle`、`hc-btn-memory`、`hc-btn-sync-scroll`、`hc-select-step-filter` |
 | **实验设置抽屉** | `hc-experiment-drawer`、`hc-exp-backdrop`、`hc-exp-close`、`hc-select-engine`、`hc-select-isolation`、`hc-input-cwd`、`hc-switch-tools`、`hc-switch-structured`、`hc-switch-fairness`、`hc-temp-btn-<val>` |
-| **对比栏与栏头** | `hc-col-<index>`、`hc-col-model-select`、`hc-col-override-btn`、`hc-col-override-box`、`hc-col-status-badge`、`hc-col-dup-badge`、`hc-col-abort`、`hc-col-retry`、`hc-tool-capsule` |
+| **对比栏、栏头与折叠胶囊** | `hc-col-<index>`、`hc-col-model-select`、`hc-col-blind-badge`、`hc-col-dup-badge`、`hc-col-status-badge`、`hc-col-param-adapt-badge`、`hc-col-override-btn`、`hc-col-override-box`、`hc-ov-engine`、`hc-ov-effort`、`hc-ov-memory`、`hc-ov-temperature`、`hc-ov-system-prompt`、`hc-col-abort`、`hc-col-remove-btn`、`hc-col-retry`、`hc-streaming-hint`、`hc-tool-capsule`、`hc-tool-capsule-toggle`、`hc-tool-capsule-body` |
 | **导出与附件** | `hc-export-md`、`hc-export-json`、`hc-composer-add-btn`、`hc-composer-file-input` |
 
-**会被 Slice 1–3 打破的既有测试选择器（需在对应切片中同步迁移至 `data-testid` 或更新断言，跟踪 RT-24）**：
-- `plugins/harness-compare/test/batch1-regressions.spec.ts:1883`（按按钮文本 `'渠道'` 查找渠道管理入口，Slice 2 迁入 `更多` 菜单后不可见/需先展开菜单）
-- `plugins/harness-compare/test/batch2-regressions.spec.ts:1765`（`.hc-topbar button` 匹配 `'实验控制'`，Slice 1/2 改名或换锚点后失效）
-- `plugins/harness-compare/test/batch2-regressions.spec.ts:1770`（`.hc-exp-panel .dsh-switch` 索引依赖原有开关顺序，Slice 1 抽屉重排后索引偏移）
-- `plugins/harness-compare/test/batch2-regressions.spec.ts:1795`（`expect(expLayout.panelHeight).toBeLessThanOrEqual(225)` 死板断言顶部面板高度，抽屉化后必挂）
-- `plugins/harness-compare/test/batch2-regressions.spec.ts:1814`（`.hc-exp-panel .hc-temp-row button` 依赖原面板容器类名）
-- `plugins/harness-compare/test/batch2-regressions.spec.ts:1827`（`.hc-col-meta .dsh-badge` 依赖旧版栏头状态徽标容器）
-- `plugins/harness-compare/test/batch2-regressions.spec.ts:1905`（`.hc-topbar button` 匹配 `'盲测'`，若 Slice 2 收纳进 `更多` 菜单则失效）
-- `plugins/harness-compare/test/batch2-regressions.spec.ts:1939`（`.hc-streaming-hint` 依赖旧版流式提示选择器）
-- `plugins/harness-compare/test/batch2-regressions.spec.ts:1991-1992`（`button[data-export-format="md"]` / `button[data-export-format="json"]`，需先展开 `更多` 菜单或确保可交互）
-- `plugins/harness-compare/test/batch2-regressions.spec.ts:2027`（`.hc-topbar button` 匹配 `'盲测中'`，若收纳进 `更多` 菜单则失效）
-- `plugins/harness-compare/test/batch2-regressions.spec.ts:2032-2058`（`.hc-col-actions button[title*="单栏参数覆写"]`、`.hc-model-select`、`.hc-override-box`、`.hc-col-meta .dsh-badge`，Slice 3 栏头极简折叠与改版后受影响）
+**已被 Slice 1–3 迁移闭合的既有测试选择器（RT-24）**：
+- ~~`plugins/harness-compare/test/batch1-regressions.spec.ts:1883`（已随 Slice 2 迁移至 `hc-btn-more` → `hc-btn-providers`）~~
+- ~~`plugins/harness-compare/test/batch2-regressions.spec.ts`（Slice 1–2 对应项：历史/实验设置/+栏/统计/盲测/导出/新对比/附件已迁移至稳定 `data-testid` 与 `更多` 菜单路径）~~
+- ~~`plugins/harness-compare/test/batch2-regressions.spec.ts` 栏头/流式/覆写选择器（原 `:1827,.hc-col-meta .dsh-badge`、`:1939,.hc-streaming-hint`、`:2032-2058` 覆写按钮/模型下拉/覆写框，已随 Slice 3 迁移至 `hc-col-status-badge`、`hc-streaming-hint`、`hc-col-override-btn`、`hc-col-model-select`、`hc-col-override-box`、`hc-ov-effort`、`hc-col-dup-badge`）~~
 
 ### 3.2 分切片交付与验收清单
 
 | 切片 | 目标、联动文件范围与必交测试更新 | 验收命令 |
 | :--- | :--- | :--- |
-| **Slice 0 · 宿主窄屏顶栏与入口一致性（前置依赖，RT-09 / RT-26）** | 1. 修改 `packages/web/src/components/AppShell.vue`：在 `<= 960px` 嵌入态将低频 `coreNav` 页签与设置/刷新收纳进溢出菜单，优先保障已激活插件页签完整可见（RT-26）。<br>2. 修改 `packages/web/src/views/CollabWorkbenchView.vue` 并抽取共用 `openStandalone(overviewPort)`：补齐 `/` 首页嵌入态常态「重启」按钮，修复 `openStandalone()` 切换为真实内核端口（RT-09）。 | `pnpm --filter @workbench/web typecheck; pnpm --filter @workbench/web build; .\node_modules\.bin\vitest.cmd run` |
-| **Slice 1 · 实验设置右侧抽屉化（RT-24 / RT-25 / RT-28 / RT-29）** | 1. **联动范围**：同步修改 `ExperimentControlPanel.vue`（改用宿主 `--dsw-alias-*` / `.dsh-*` 原语，合入执行引擎、隔离模式、`cwd` 与 `role="dialog" aria-modal="true"`）、`CompareTopBar.vue`（移出引擎、隔离模式与 `cwd` 控件及原 `cwdInputRef`）与 `CompareArenaPage.vue`（抽屉互斥管理与全视口遮罩、Esc 监听）。<br>2. **`v-show` flush 陷阱修复（RT-24）**：若抽屉使用 `v-show` 替代 `v-if="experimentOpen"`，关闭抽屉不会触发 `onBeforeUnmount()`，必须在点击遮罩、关闭按钮与按 `Escape` 收起抽屉时**显式调用 `experimentPanelRef.value?.flushPendingEdits()`**（覆盖 `jsonSchema`、`markdownTemplate`、`sharedSystemPrompt` 及迁入抽屉的 `cwd` 草稿）。<br>3. **窄屏遮挡与无障碍（RT-28 / RT-29）**：同步修复 `StatsDrawer` 780px 下遮挡底部发送/停止按钮的问题，补齐抽屉 `Escape` 关闭与全视口遮罩。<br>4. **必交测试更新（RT-24）**：将 `batch2-regressions.spec.ts:1795` 的 `panelHeight <= 225` 断言改写为右侧全高抽屉打开后不挤压 `.hc-columns-grid` 垂直高度断言，并同步更新 `:1765,1770,1814` 选择器为稳定 `data-testid`。 | `pnpm --filter @workbench/plugin-harness-compare typecheck; pnpm --filter @workbench/plugin-harness-compare build; .\node_modules\.bin\vitest.cmd run plugins/harness-compare/test/batch2-regressions.spec.ts` |
-| **Slice 2 · 顶栏极致瘦身（RT-24 / RT-25 / RT-30）** | 1. 按已拍板的 **6 入口方案（RT-30）** 改造 `CompareTopBar.vue`（保留 `历史`、`+ 新对比`、`实验设置`、`+ 栏 (N)`、`统计`、`更多 ▾`，并将 `盲测`、`渠道`、`无痕`、`记忆`、`同步滚动`、`步骤过滤` 与导出收敛至 `更多 ▾` 菜单，移除 `↗` 箭头，全量复用 `.dsh-*` 与 `--dsw-alias-*`）。<br>2. 同步将 `batch1-regressions.spec.ts:1883` 与 `batch2-regressions.spec.ts:1868,1905,1991-1992,2027` 迁移至约定 `data-testid` 与 `更多` 菜单交互路径（`统计` 保持顶栏直达 `hc-btn-stats`）。 | `pnpm run typecheck; pnpm run build; .\node_modules\.bin\vitest.cmd run plugins/harness-compare/test/batch1-regressions.spec.ts plugins/harness-compare/test/batch2-regressions.spec.ts` |
-| **Slice 3 · 对话极简风对比栏（RT-24 / RT-25 / RT-28 / RT-29）** | 1. 精简 `CompareColumn.vue` 栏头（保留模型下拉、Token/耗时徽标与折叠/悬停单栏覆写、删栏），将工具调用步骤默认折叠为 1 行摘要胶囊（点击展开详情），保持多栏横向弹性滚动不折行裁切。<br>2. 同步迁移 `batch2-regressions.spec.ts:1827,1939,2032-2058` 至 `data-testid`，并补充 `780px` 无重叠与 `Escape` 关闭回归断言。 | `pnpm run typecheck; pnpm run build; .\node_modules\.bin\vitest.cmd run` |
+| **Slice 1 · 实验设置右侧抽屉化（✅ 已完成 · 关闭 RT-29 及 RT-24/25/28 Slice 1 对应项）** | 1. **联动范围**：已同步修改 `ExperimentControlPanel.vue`（拆出 `useExperimentPanelState.ts`，改用宿主 `--dsw-alias-*` / `.dsh-*` 原语，合入执行引擎、隔离模式、`cwd` 与 `role="dialog" aria-modal="true"`）、`CompareTopBar.vue`（移出引擎、隔离模式与 `cwd` 控件及原 `cwdInputRef`）与 `CompareArenaPage.vue`（抽屉互斥管理与全视口遮罩、Esc 监听）。<br>2. **`v-show` flush 陷阱修复（RT-24）**：抽屉使用 `v-show="experimentOpen"`，关闭抽屉（点击遮罩、关闭按钮、按 `Escape`、抽屉互斥切换）与发送前均显式调用 `experimentPanelRef.value?.flushPendingEdits()`（覆盖 `jsonSchema`、`markdownTemplate`、`sharedSystemPrompt` 及迁入抽屉的 `cwd` 草稿）。<br>3. **窄屏遮挡与无障碍（RT-28 / RT-29）**：`StatsDrawer` 在 `<= 1120px` / 嵌入态切为全视口遮罩抽屉避免遮挡底层发送/停止按钮，全抽屉/弹层/浮层补齐 `Escape` 关闭、全视口遮罩、`role="dialog" aria-modal="true"` 与焦点回归。<br>4. **必交测试更新（RT-24）**：已将 `batch2-regressions.spec.ts` Slice 1 选择器（及 `phase-a-p0-e2e.spec.ts` 对应锚点）迁移至稳定 `data-testid`，并新增 `ui-v2-slice1.spec.ts` 验证全链路。 | `pnpm --filter @workbench/plugin-harness-compare typecheck; pnpm --filter @workbench/plugin-harness-compare build; .\node_modules\.bin\vitest.cmd run plugins/harness-compare/test/batch2-regressions.spec.ts plugins/harness-compare/test/ui-v2-slice1.spec.ts` |
+| **Slice 2 · 顶栏极致瘦身（✅ 已完成 · 关闭 RT-30 及 RT-24/25 Slice 2 对应项）** | 1. 按已拍板的 **6 入口方案（RT-30）** 改造 `CompareTopBar.vue`（保留 `历史`、`新对比`、`实验设置`、`+ 栏 (N)`、`统计`、`更多 ▾`，无痕/盲测态左侧附轻徽标，将 `盲测模式`、`渠道与密钥管理`、`无痕`、`记忆`、`同步滚动`、`步骤过滤` 与导出收敛至 `更多 ▾` 菜单，移除 `↗` 箭头，全量复用 `.dsh-*` 与 `--dsw-alias-*`）。<br>2. `CompareArenaPage.vue` 联动关闭 `更多` 菜单并在从菜单打开渠道弹窗关闭后把焦点归还 `更多` 按钮；`ProviderManagerModal.vue`（`<=820px`）、`ExperimentControlPanel.vue`、`StatsVerdictTab.vue` 保障 780px 抽屉/弹窗长表单单列无截断。<br>3. 已将 `batch1-regressions.spec.ts`、`batch2-regressions.spec.ts`、`phase-a-p0-e2e.spec.ts`、`ui-v2-slice1.spec.ts` 迁移至稳定 `data-testid` 与 `更多` 菜单交互路径，并新增 `ui-v2-slice2.spec.ts` 实测闭环。 | `pnpm run typecheck; pnpm run build; pnpm run test` |
+| **Slice 3 · 对话极简风对比栏与原型归档（✅ 已完成 · 关闭 RT-24 / RT-25 / RT-28）** | 1. **联动范围**：`CompareColumn.vue` 栏头收敛为 1 行极简结构（移除 `.hc-col-meta` 次级行，保留模型下拉/盲测标签、`栏 A/B` 重复消歧、Token/耗时与状态微标、`hc-col-param-adapt-badge` 及中止/覆写/删栏操作）；`ColumnTurnResponse.vue` 将工具调用默认折叠为 1 行摘要胶囊 `hc-tool-capsule`（点击原地展开入参与结果明细）；`ColumnOverrideBox.vue` 防止 `Escape` 与卸载重复提交；`CompareArenaPage.vue` 接入覆写盒 `Escape` 关闭（含未失焦 `systemPrompt` 草稿落盘与焦点回归）；`CompareComposer.vue` 移除 `sticky bottom: 12px` 避免遮挡 3–4 栏横向滚动条。<br>2. **原生复用与对比度（RT-25）**：栏头操作改用 `.dsh-btn .dsh-btn-sm` 原语，次要文本改用 `--dsw-alias-text-secondary`，零平行令牌。<br>3. **测试与原型归档（RT-24 / RT-28）**：已将 `batch2-regressions.spec.ts` 栏头/流式/覆写选择器迁移至 `data-testid`，新增 `ui-v2-slice3.spec.ts` 验证 780px 4 栏横向弹性滚动不折行不重叠、胶囊折叠与 `Escape` 闭环，并将终审原型归档至 [docs/archive/harness-compare-ui-v2.html](../archive/harness-compare-ui-v2.html)。 | `pnpm run typecheck; pnpm run build; pnpm run test` |

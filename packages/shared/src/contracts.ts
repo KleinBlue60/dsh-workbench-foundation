@@ -29,11 +29,17 @@ export interface ComponentManifest {
 /* 3.2 HostBridgeProtocol (Kernel <-> DSH Host Process)                       */
 /* -------------------------------------------------------------------------- */
 
+export const HOST_BRIDGE_PROTOCOL_VERSION = '1.0.0' as const
+export const HARNESS_ADAPTER_CONTRACT_VERSION = '1.0.0' as const
+
 export interface HostBridgeCapabilities {
   hasPermissionPresets: boolean
   hasWorktrees: boolean
   hasVoiceInput: boolean
   availableSlots: string[]
+  /** Forward-compatible DSH 0.2.3+ capability flags (optional, non-breaking). */
+  hasSessionData?: boolean
+  dshVersion?: string
 }
 
 export interface HostBridgeAuthHandshake {
@@ -42,15 +48,18 @@ export interface HostBridgeAuthHandshake {
   hostCapabilities: HostBridgeCapabilities
 }
 
-export type HostBridgeRpcMethod =
-  | 'dsh.sessions.list'
-  | 'dsh.sessions.create'
-  | 'dsh.sessions.prompt'
-  | 'dsh.sessions.cancel'
-  | 'dsh.sessions.dispose'
-  | 'dsh.sessions.setPermission'
-  | 'dsh.worktrees.create'
-  | 'dsh.worktrees.cleanup'
+export const HOST_BRIDGE_RPC_METHODS = [
+  'dsh.sessions.list',
+  'dsh.sessions.create',
+  'dsh.sessions.prompt',
+  'dsh.sessions.cancel',
+  'dsh.sessions.dispose',
+  'dsh.sessions.setPermission',
+  'dsh.worktrees.create',
+  'dsh.worktrees.cleanup',
+] as const
+
+export type HostBridgeRpcMethod = (typeof HOST_BRIDGE_RPC_METHODS)[number]
 
 export interface HostBridgeRpcRequest<P = unknown> {
   type: 'host-bridge:req'
@@ -65,6 +74,88 @@ export interface HostBridgeRpcResponse<R = unknown> {
   ok: boolean
   data?: R
   error?: { code: string; message: string }
+}
+
+export interface HostBridgeHelloFrame {
+  type: 'host-bridge:hello'
+  handshake: HostBridgeAuthHandshake
+}
+
+export interface HostBridgeHelloAckFrame {
+  type: 'host-bridge:hello-ack'
+  ok: boolean
+  protocolVersion: string
+  error?: string
+}
+
+export type HostBridgeEventTopic =
+  | 'assistant.text'
+  | 'session.state'
+  | 'approval.request'
+  | 'user.question'
+
+export interface HostBridgeEventFrame<T = unknown> {
+  type: 'host-bridge:event'
+  event: HostBridgeEventTopic
+  payload: T
+}
+
+export type HostBridgeWireFrame =
+  | HostBridgeHelloFrame
+  | HostBridgeHelloAckFrame
+  | HostBridgeRpcRequest
+  | HostBridgeRpcResponse
+  | HostBridgeEventFrame
+
+export type HostBridgeSessionCreateParams = SessionWorkspaceTarget & {
+  title?: string
+  permission: ExecutionPermission
+  env?: Record<string, string>
+  allowedPaths?: string[]
+  reuseNativeWorktree?: boolean
+}
+
+export interface HostBridgePromptParams {
+  sessionId: string
+  text: string
+  requestId?: string
+  turnId?: string
+  mode?: 'queue'
+}
+
+export interface HostBridgePromptResult {
+  accepted: boolean
+  turnId: string
+}
+
+export interface HostBridgeSessionIdParams {
+  sessionId: string
+}
+
+export interface HostBridgeSetPermissionParams {
+  sessionId: string
+  permission: ExecutionPermission
+}
+
+export interface HostBridgeWorktreeCreateParams {
+  sessionId: string
+  name?: string
+  cwd?: string
+}
+
+export interface HostBridgeWorktreeResult {
+  ok: boolean
+  path?: string
+  branch?: string
+  baseCommit?: string
+  code?: string
+  message?: string
+}
+
+export interface HostBridgeWorktreeCleanupParams {
+  sessionId: string
+  path?: string
+  branch?: string
 }
 
 /* -------------------------------------------------------------------------- */
@@ -132,6 +223,19 @@ export interface AssistantTextEvent {
   fullText?: string
 }
 
+export interface SessionStateChangeEvent {
+  sessionId: string
+  state: SessionRunState
+  error?: string
+}
+
+export interface UserQuestionEvent {
+  sessionId: string
+  requestId: string
+  prompt: string
+  turnId?: string
+}
+
 export interface HarnessAdapter {
   readonly harnessId: string
   listSessions(): Promise<HarnessSessionRef[]>
@@ -141,18 +245,15 @@ export interface HarnessAdapter {
     sessionId: string
     text: string
     requestId?: string
+    turnId?: string
   }): Promise<{ accepted: boolean; turnId: string }>
   cancelSession(sessionId: string): Promise<void>
   disposeSession(sessionId: string): Promise<void>
   respondApproval?(input: ApprovalDecisionInput): Promise<{ applied: boolean }>
   onAssistantText(handler: (ev: AssistantTextEvent) => void): () => void
-  onStateChange(
-    handler: (ev: { sessionId: string; state: SessionRunState; error?: string }) => void,
-  ): () => void
+  onStateChange(handler: (ev: SessionStateChangeEvent) => void): () => void
   onApprovalRequest(handler: (ev: ApprovalRequestEvent) => void): () => void
-  onUserQuestion?(
-    handler: (ev: { sessionId: string; requestId: string; prompt: string }) => void,
-  ): () => void
+  onUserQuestion?(handler: (ev: UserQuestionEvent) => void): () => void
 }
 
 /* -------------------------------------------------------------------------- */

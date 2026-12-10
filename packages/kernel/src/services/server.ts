@@ -162,10 +162,12 @@ export class ServerService extends Service {
   readonly config: ServerConfig
   private httpServer?: HttpServer
   private wss?: WebSocketServer
+  private hostBridgeWss?: WebSocketServer
   private vite?: ViteDevServer
   private routes = new Map<number, RegisteredRoute>()
   private entryDirs = new Map<string, string>()
   private wsHandlers = new Set<WsConnectionHandler>()
+  private hostBridgeHandlers = new Set<WsConnectionHandler>()
   private routeSeq = 0
   private _actualPort: number
   private spaRegistered = false
@@ -400,6 +402,67 @@ export class ServerService extends Service {
     }, 'server.onWsConnection()')
   }
 
+  onHostBridgeConnection(handler: WsConnectionHandler): () => void {
+    return this.ctx.effect(() => {
+      this.hostBridgeHandlers.add(handler)
+      return () => {
+        this.hostBridgeHandlers.delete(handler)
+      }
+    }, 'server.onHostBridgeConnection()')
+  }
+
+  private createAuthenticatedWss(handlers: Set<WsConnectionHandler>): WebSocketServer {
+    const wss = new WebSocketServer({
+      noServer: true,
+      handleProtocols: (protocols) => {
+        if (protocols.has('workbench.v1')) return 'workbench.v1'
+        for (const p of protocols) {
+          if (!p.startsWith('wb-token.')) return p
+        }
+        return [...protocols][0] ?? false
+      },
+    })
+    wss.on('connection', (socket, req) => {
+      for (const handler of handlers) {
+        handler(socket, req)
+      }
+    })
+    return wss
+  }
+
+  private handleAuthenticatedUpgrade(
+    wss: WebSocketServer | undefined,
+    req: IncomingMessage,
+    socket: Duplex,
+    head: Buffer,
+  ): void {
+    const auth = this.ctx.authPairing.verifyNodeIncomingMessage(req, this._actualPort)
+    if (!auth.ok) {
+      const status = auth.status ?? 401
+      const reason = status === 400 ? 'Bad Request' : status === 403 ? 'Forbidden' : 'Unauthorized'
+      socket.write(
+        `HTTP/1.1 ${status} ${reason}\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n${auth.message || reason}`,
+      )
+      socket.destroy()
+      return
+    }
+    wss?.handleUpgrade(req, socket, head, (ws) => {
+      wss.emit('connection', ws, req)
+    })
+  }
+
+  private async closeWss(wss: WebSocketServer | undefined): Promise<void> {
+    if (!wss) return
+    for (const client of wss.clients) {
+      try {
+        client.close()
+      } catch {
+        // ignore
+      }
+    }
+    await new Promise<void>((r) => wss.close(() => r()))
+  }
+
   async start(): Promise<void> {
     if (this.httpServer) return
 
@@ -441,39 +504,16 @@ export class ServerService extends Service {
       })
     })
 
-    this.wss = new WebSocketServer({
-      noServer: true,
-      handleProtocols: (protocols) => {
-        if (protocols.has('workbench.v1')) return 'workbench.v1'
-        for (const p of protocols) {
-          if (!p.startsWith('wb-token.')) return p
-        }
-        return [...protocols][0] ?? false
-      },
-    })
-    this.wss.on('connection', (socket, req) => {
-      for (const handler of this.wsHandlers) {
-        handler(socket, req)
-      }
-    })
+    this.wss = this.createAuthenticatedWss(this.wsHandlers)
+    this.hostBridgeWss = this.createAuthenticatedWss(this.hostBridgeHandlers)
 
     this.httpServer.on('upgrade', (req: IncomingMessage, socket: Duplex, head: Buffer) => {
       try {
         const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`)
         if (url.pathname === '/ws') {
-          const auth = this.ctx.authPairing.verifyNodeIncomingMessage(req, this._actualPort)
-          if (!auth.ok) {
-            const status = auth.status ?? 401
-            const reason = status === 400 ? 'Bad Request' : status === 403 ? 'Forbidden' : 'Unauthorized'
-            socket.write(
-              `HTTP/1.1 ${status} ${reason}\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n${auth.message || reason}`,
-            )
-            socket.destroy()
-            return
-          }
-          this.wss?.handleUpgrade(req, socket, head, (ws) => {
-            this.wss?.emit('connection', ws, req)
-          })
+          this.handleAuthenticatedUpgrade(this.wss, req, socket, head)
+        } else if (url.pathname === '/host-bridge') {
+          this.handleAuthenticatedUpgrade(this.hostBridgeWss, req, socket, head)
         }
         // Other upgrade requests (e.g. Vite HMR) are handled by Vite's own upgrade listener
       } catch {
@@ -515,17 +555,10 @@ export class ServerService extends Service {
   }
 
   async stop(): Promise<void> {
-    if (this.wss) {
-      for (const client of this.wss.clients) {
-        try {
-          client.close()
-        } catch {
-          // ignore
-        }
-      }
-      await new Promise<void>((r) => this.wss!.close(() => r()))
-      this.wss = undefined
-    }
+    await this.closeWss(this.wss)
+    this.wss = undefined
+    await this.closeWss(this.hostBridgeWss)
+    this.hostBridgeWss = undefined
     if (this.vite) {
       await this.vite.close()
       this.vite = undefined

@@ -2,29 +2,21 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import {
   BarChart3,
+  ChevronDown,
   Columns3,
   Database,
   Download,
   EyeOff,
   FileJson,
-  Folder,
   History,
   Link2,
   MoreHorizontal,
   Plus,
   Scale,
   Server,
-  Shield,
-  SlidersHorizontal,
   Sparkles,
 } from 'lucide-vue-next'
-import type {
-  CompareSession,
-  CompareStatusSnapshot,
-  IsolationMode,
-  RunnerEngine,
-  StepFilterMode,
-} from '../types.js'
+import type { CompareSession, CompareStatusSnapshot, StepFilterMode } from '../types.js'
 
 const props = defineProps<{
   session: CompareSession
@@ -33,6 +25,7 @@ const props = defineProps<{
   syncScroll: boolean
   statsOpen: boolean
   experimentOpen: boolean
+  historyOpen?: boolean
   isRunning: boolean
   maxColumns: number
 }>()
@@ -53,8 +46,9 @@ const emit = defineEmits<{
 
 const moreOpen = ref(false)
 const moreWrapRef = ref<HTMLElement | null>(null)
+const moreBtnRef = ref<HTMLButtonElement | null>(null)
 
-const onDocPointerDown = (ev: MouseEvent) => {
+const onDocOutsideEvent = (ev: MouseEvent) => {
   if (!moreOpen.value) return
   const target = ev.target as Node | null
   if (moreWrapRef.value && target && !moreWrapRef.value.contains(target)) {
@@ -62,139 +56,112 @@ const onDocPointerDown = (ev: MouseEvent) => {
   }
 }
 
-const onDocKeyDown = (ev: KeyboardEvent) => {
-  if (ev.key === 'Escape' && moreOpen.value) {
-    moreOpen.value = false
-  }
-}
-
 onMounted(() => {
-  document.addEventListener('mousedown', onDocPointerDown)
-  document.addEventListener('keydown', onDocKeyDown)
+  document.addEventListener('mousedown', onDocOutsideEvent)
+  document.addEventListener('click', onDocOutsideEvent)
 })
 
 onBeforeUnmount(() => {
-  document.removeEventListener('mousedown', onDocPointerDown)
-  document.removeEventListener('keydown', onDocKeyDown)
+  document.removeEventListener('mousedown', onDocOutsideEvent)
+  document.removeEventListener('click', onDocOutsideEvent)
 })
 
+const closeMoreIfOpen = (restoreFocus = true): boolean => {
+  if (!moreOpen.value) return false
+  moreOpen.value = false
+  if (restoreFocus) moreBtnRef.value?.focus()
+  return true
+}
+
 const experimentSummary = computed(() => {
-  const parts: string[] = []
-  parts.push(props.session.experiment?.tools?.enabled ? '工具开' : '纯对话')
+  const parts: string[] = [
+    props.session.defaultEngine === 'dsh-headless' ? 'DSH' : 'API',
+    props.session.isolationMode === 'read-only'
+      ? '只读'
+      : props.session.isolationMode === 'isolated-worktree'
+        ? '隔离'
+        : '共享',
+    props.session.experiment?.tools?.enabled ? '工具开' : '纯对话',
+  ]
   if (props.session.experiment?.structuredOutput?.enabled) parts.push('结构化')
   if (props.session.experiment?.fairness?.lockUniformParams) parts.push('公平锁')
   return parts.join(' · ')
 })
 
-const onEngineChange = (ev: Event) => {
-  const val = (ev.target as HTMLSelectElement).value as RunnerEngine
-  emit('update-session', { defaultEngine: val })
-}
-
-const onIsolationChange = (ev: Event) => {
-  const val = (ev.target as HTMLSelectElement).value as IsolationMode
-  emit('update-session', { isolationMode: val })
-}
-
-const cwdInputRef = ref<HTMLInputElement | null>(null)
-
-const flushPendingEdits = () => {
-  const val = cwdInputRef.value?.value.trim()
-  if (val && val !== props.session.cwd) {
-    emit('update-session', { cwd: val })
-  }
-}
-
-const onCwdBlur = (ev: FocusEvent) => {
-  const val = (ev.target as HTMLInputElement).value.trim()
-  if (val && val !== props.session.cwd) {
-    emit('update-session', { cwd: val })
-  }
-}
-
-defineExpose({ flushPendingEdits })
+defineExpose({ closeMoreIfOpen })
 </script>
 
 <template>
   <header class="hc-topbar">
     <div class="hc-topbar-row">
       <div class="hc-topbar-left">
-        <button class="dsh-btn dsh-btn-sm" title="会话历史与复测模板" @click="emit('open-history')">
+        <button
+          type="button"
+          class="dsh-btn dsh-btn-sm"
+          data-testid="hc-btn-history"
+          :aria-expanded="Boolean(historyOpen)"
+          aria-controls="hc-history-backdrop"
+          title="会话历史与复测模板"
+          @click="emit('open-history')"
+        >
           <History :size="13" />
           <span>历史</span>
         </button>
 
-        <button class="dsh-btn dsh-btn-sm" title="新建对比会话" @click="emit('new-session', false)">
+        <button
+          type="button"
+          class="dsh-btn dsh-btn-sm"
+          data-testid="hc-btn-new-session"
+          title="新建对比会话"
+          @click="emit('new-session', false)"
+        >
           <Plus :size="13" />
           <span>新对比</span>
         </button>
 
         <button
           v-if="session.temporary"
-          class="dsh-btn dsh-btn-sm hc-pill-active"
+          type="button"
+          class="dsh-badge hc-status-pill hc-temp-pill"
+          data-testid="hc-btn-persist-temp"
           title="当前为无痕临时对比，点击转存落库"
           @click="emit('persist-temp')"
         >
-          <EyeOff :size="13" />
+          <EyeOff :size="11" />
           <span>无痕中</span>
         </button>
 
-        <div class="hc-divider" />
-
-        <label class="hc-inline-field" title="同一 Harness 执行引擎">
-          <SlidersHorizontal :size="12" />
-          <select
-            class="dsh-select hc-compact-select"
-            :value="session.defaultEngine"
-            :disabled="isRunning"
-            @change="onEngineChange"
-          >
-            <option value="dsh-headless">
-              DSH Headless{{ status?.dshAvailable ? '' : ' (未检测到CLI)' }}
-            </option>
-            <option value="api-harness">内置 API Harness</option>
-          </select>
-        </label>
-
-        <label class="hc-inline-field" title="并行执行时工作目录与写盘隔离级别">
-          <Shield :size="12" />
-          <select
-            class="dsh-select hc-compact-select"
-            :value="session.isolationMode"
-            :disabled="isRunning"
-            @change="onIsolationChange"
-          >
-            <option value="read-only">只读沙箱</option>
-            <option value="isolated-worktree">独立隔离 (Worktree)</option>
-            <option value="shared-cwd">共享目录</option>
-          </select>
-        </label>
+        <span
+          v-if="session.blindMode"
+          class="dsh-badge hc-status-pill hc-blind-pill"
+          data-testid="hc-blind-pill"
+          title="盲测模式已开启：已隐藏各栏模型名称"
+        >
+          <Sparkles :size="11" />
+          <span>盲测中</span>
+        </span>
       </div>
 
       <div class="hc-topbar-right">
         <button
+          type="button"
           class="dsh-btn dsh-btn-sm"
           :class="{ 'hc-pill-active': experimentOpen }"
-          :title="`展开/收起实验公平控制面板（当前：${experimentSummary}）`"
+          data-testid="hc-btn-experiment"
+          :aria-expanded="experimentOpen"
+          aria-controls="hc-exp-backdrop"
+          :title="`展开/收起实验设置抽屉（当前：${experimentSummary}）`"
           @click="emit('toggle-experiment')"
         >
           <Scale :size="12" />
-          <span>实验控制</span>
+          <span>实验设置</span>
           <span class="hc-exp-tag">{{ experimentSummary }}</span>
         </button>
 
         <button
+          type="button"
           class="dsh-btn dsh-btn-sm"
-          :class="{ 'hc-pill-active': session.blindMode }"
-          title="盲测模式：隐藏各栏模型名称直到人工揭晓"
-          @click="emit('update-session', { blindMode: !session.blindMode })"
-        >
-          <Sparkles :size="12" />
-          <span>{{ session.blindMode ? '盲测中' : '盲测' }}</span>
-        </button>
-
-        <button
-          class="dsh-btn dsh-btn-sm"
+          data-testid="hc-btn-add-col"
           :disabled="session.columns.length >= maxColumns || isRunning"
           :title="`新增对比栏 (最多 ${maxColumns} 栏)`"
           @click="emit('add-column')"
@@ -203,14 +170,13 @@ defineExpose({ flushPendingEdits })
           <span>+ 栏 ({{ session.columns.length }})</span>
         </button>
 
-        <button class="dsh-btn dsh-btn-sm" title="模型渠道与密钥管理" @click="emit('open-providers')">
-          <Server :size="12" />
-          <span>渠道</span>
-        </button>
-
         <button
+          type="button"
           class="dsh-btn dsh-btn-sm"
           :class="{ 'dsh-btn-primary': statsOpen }"
+          data-testid="hc-btn-stats"
+          :aria-expanded="statsOpen"
+          aria-controls="hc-stats-backdrop"
           title="展开/折叠右侧统计抽屉"
           @click="emit('toggle-stats')"
         >
@@ -220,41 +186,122 @@ defineExpose({ flushPendingEdits })
 
         <div ref="moreWrapRef" class="hc-more-wrap">
           <button
+            ref="moreBtnRef"
+            type="button"
             class="dsh-btn dsh-btn-sm"
             :class="{ 'hc-pill-active': moreOpen }"
-            title="更多选项（工作目录、无痕、记忆、过滤与导出）"
+            data-testid="hc-btn-more"
+            :aria-expanded="moreOpen"
+            aria-controls="hc-more-popover"
+            title="更多选项（盲测、渠道、无痕、记忆、过滤与导出）"
             @click="moreOpen = !moreOpen"
           >
             <MoreHorizontal :size="13" />
             <span>更多</span>
+            <ChevronDown :size="11" />
           </button>
 
-          <div v-show="moreOpen" class="hc-more-popover dsh-card">
-            <label class="hc-pop-field">
-              <span class="hc-pop-label">
-                <Folder :size="12" />
-                工作目录 (cwd)
+          <div
+            v-show="moreOpen"
+            id="hc-more-popover"
+            class="hc-more-popover dsh-card"
+            data-testid="hc-more-popover"
+          >
+            <button
+              type="button"
+              class="dsh-btn dsh-btn-sm hc-pop-btn"
+              :class="{ 'hc-pill-active': session.blindMode }"
+              data-testid="hc-btn-blind"
+              title="盲测模式：隐藏各栏模型名称直到人工揭晓"
+              @click="
+                emit('update-session', { blindMode: !session.blindMode });
+                moreOpen = false
+              "
+            >
+              <span class="hc-pop-btn-left">
+                <Sparkles :size="12" />
+                <span>盲测模式</span>
               </span>
-              <input
-                ref="cwdInputRef"
-                class="dsh-input hc-cwd-input dsh-mono"
-                :value="session.cwd"
-                :disabled="isRunning"
-                placeholder="工作目录 cwd..."
-                @blur="onCwdBlur"
-                @keydown.enter="
-                  (ev) => {
-                    if (ev.isComposing || ev.keyCode === 229) return
-                    ;(ev.target as HTMLInputElement).blur()
-                  }
+              <span class="hc-pop-state">{{ session.blindMode ? '开' : '关' }}</span>
+            </button>
+
+            <button
+              type="button"
+              class="dsh-btn dsh-btn-sm hc-pop-btn"
+              data-testid="hc-btn-providers"
+              title="模型渠道与密钥管理"
+              @click="
+                moreOpen = false;
+                emit('open-providers')
+              "
+            >
+              <span class="hc-pop-btn-left">
+                <Server :size="12" />
+                <span>渠道与密钥管理</span>
+              </span>
+              <span v-if="status?.providerCount !== undefined" class="dsh-badge">
+                {{ status.providerCount }} 渠道
+              </span>
+            </button>
+
+            <div class="hc-pop-divider" />
+
+            <div class="hc-pop-toggles">
+              <button
+                type="button"
+                class="dsh-btn dsh-btn-sm hc-pop-btn"
+                :class="{ 'hc-pill-active': session.temporary }"
+                data-testid="hc-btn-temp-toggle"
+                @click="
+                  session.temporary ? emit('persist-temp') : emit('new-session', true);
+                  moreOpen = false
                 "
-              />
-            </label>
+              >
+                <span class="hc-pop-btn-left">
+                  <EyeOff :size="12" />
+                  <span>{{ session.temporary ? '转存当前无痕会话' : '开启无痕对比' }}</span>
+                </span>
+                <span class="hc-pop-state">{{ session.temporary ? '转存' : '关' }}</span>
+              </button>
+
+              <button
+                type="button"
+                class="dsh-btn dsh-btn-sm hc-pop-btn"
+                :class="{ 'hc-pill-active': session.memoryEnabled }"
+                data-testid="hc-btn-memory"
+                :title="status?.memoryDetail || '挂载 lan-memory 记忆'"
+                @click="emit('update-session', { memoryEnabled: !session.memoryEnabled })"
+              >
+                <span class="hc-pop-btn-left">
+                  <Database :size="12" />
+                  <span>记忆挂载 (lan-memory)</span>
+                </span>
+                <span class="hc-pop-btn-right">
+                  <span class="hc-pop-state">{{ session.memoryEnabled ? '开' : '关' }}</span>
+                  <span class="hc-dot" :data-online="Boolean(status?.memoryOnline)" />
+                </span>
+              </button>
+
+              <button
+                type="button"
+                class="dsh-btn dsh-btn-sm hc-pop-btn"
+                :class="{ 'hc-pill-active': syncScroll }"
+                data-testid="hc-btn-sync-scroll"
+                @click="emit('update:syncScroll', !syncScroll)"
+              >
+                <span class="hc-pop-btn-left">
+                  <Link2 :size="12" />
+                  <span>多栏同步滚动</span>
+                </span>
+                <span class="hc-pop-state">{{ syncScroll ? '开' : '关' }}</span>
+              </button>
+            </div>
 
             <label class="hc-pop-field">
               <span class="hc-pop-label">时间线步骤过滤</span>
               <select
                 class="dsh-select hc-pop-select"
+                data-testid="hc-select-step-filter"
                 :value="stepFilter"
                 @change="
                   emit('update:stepFilter', ($event.target as HTMLSelectElement).value as StepFilterMode)
@@ -268,46 +315,12 @@ defineExpose({ flushPendingEdits })
 
             <div class="hc-pop-divider" />
 
-            <div class="hc-pop-toggles">
-              <button
-                class="dsh-btn dsh-btn-sm hc-pop-btn"
-                :class="{ 'hc-pill-active': session.temporary }"
-                @click="
-                  session.temporary ? emit('persist-temp') : emit('new-session', true);
-                  moreOpen = false
-                "
-              >
-                <EyeOff :size="12" />
-                <span>{{ session.temporary ? '转存当前无痕会话' : '开启无痕对比' }}</span>
-              </button>
-
-              <button
-                class="dsh-btn dsh-btn-sm hc-pop-btn"
-                :class="{ 'hc-pill-active': session.memoryEnabled }"
-                :title="status?.memoryDetail || '挂载 lan-memory 记忆'"
-                @click="emit('update-session', { memoryEnabled: !session.memoryEnabled })"
-              >
-                <Database :size="12" />
-                <span>记忆 {{ session.memoryEnabled ? '开' : '关' }}</span>
-                <span class="hc-dot" :data-online="Boolean(status?.memoryOnline)" />
-              </button>
-
-              <button
-                class="dsh-btn dsh-btn-sm hc-pop-btn"
-                :class="{ 'hc-pill-active': syncScroll }"
-                @click="emit('update:syncScroll', !syncScroll)"
-              >
-                <Link2 :size="12" />
-                <span>同步滚动 {{ syncScroll ? '开' : '关' }}</span>
-              </button>
-            </div>
-
-            <div class="hc-pop-divider" />
-
             <div class="hc-pop-export" role="group" aria-label="导出报告">
               <button
+                type="button"
                 class="dsh-btn dsh-btn-sm hc-export-btn"
                 data-export-format="md"
+                data-testid="hc-export-md"
                 title="导出 Markdown 评测报告 (.md)"
                 @click="
                   emit('export-report', 'md');
@@ -318,8 +331,10 @@ defineExpose({ flushPendingEdits })
                 <span>导出 MD</span>
               </button>
               <button
+                type="button"
                 class="dsh-btn dsh-btn-sm hc-export-btn"
                 data-export-format="json"
+                data-testid="hc-export-json"
                 title="导出 JSON 评测数据 (.json)"
                 @click="
                   emit('export-report', 'json');
@@ -364,32 +379,9 @@ defineExpose({ flushPendingEdits })
   min-width: 0;
 }
 
-.hc-divider {
-  width: 1px;
-  height: 15px;
-  background: var(--dsw-alias-border-subtle);
-  margin: 0 2px;
-}
-
-.hc-inline-field {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  color: var(--dsw-alias-text-secondary);
-}
-
-.hc-compact-select {
-  width: auto;
-  max-width: 148px;
-  height: 26px;
-  padding: 0 7px;
-  font-size: 12px;
-  border-radius: var(--dsw-radius-sm);
-}
-
 .hc-exp-tag {
   font-size: 10.5px;
-  color: var(--dsw-alias-text-muted);
+  color: var(--dsw-alias-text-secondary);
   margin-left: 2px;
 }
 
@@ -407,7 +399,8 @@ defineExpose({ flushPendingEdits })
   position: absolute;
   top: calc(100% + 6px);
   right: 0;
-  width: 272px;
+  width: 268px;
+  max-width: calc(100vw - 20px);
   padding: 10px;
   display: flex;
   flex-direction: column;
@@ -430,7 +423,6 @@ defineExpose({ flushPendingEdits })
   color: var(--dsw-alias-text-secondary);
 }
 
-.hc-cwd-input,
 .hc-pop-select {
   width: 100%;
   height: 28px;
@@ -450,9 +442,41 @@ defineExpose({ flushPendingEdits })
   gap: 5px;
 }
 
+.hc-status-pill {
+  border: 1px solid var(--dsw-alias-border-subtle);
+}
+
+.hc-temp-pill {
+  cursor: pointer;
+}
+
+.hc-temp-pill:hover {
+  border-color: var(--dsw-alias-border-strong);
+  background: var(--dsw-alias-bg-active);
+  color: var(--dsw-alias-text-primary);
+}
+
+.hc-blind-pill {
+  background: var(--dsw-alias-bg-active);
+  border-color: var(--dsw-alias-border-strong);
+  color: var(--dsw-alias-text-primary);
+}
+
 .hc-pop-btn {
-  justify-content: flex-start;
+  justify-content: space-between;
   width: 100%;
+}
+
+.hc-pop-btn-left,
+.hc-pop-btn-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.hc-pop-state {
+  font-size: 11px;
+  color: var(--dsw-alias-text-secondary);
 }
 
 .hc-pop-export {
@@ -474,12 +498,6 @@ defineExpose({ flushPendingEdits })
     height: 25px;
     padding: 0 7px;
     font-size: 11.5px;
-  }
-  .hc-compact-select {
-    height: 25px;
-    padding: 0 6px;
-    font-size: 11.5px;
-    max-width: 126px;
   }
 }
 

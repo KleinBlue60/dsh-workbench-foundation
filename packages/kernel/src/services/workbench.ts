@@ -137,6 +137,9 @@ export class WorkbenchService extends Service {
   private entryVersions = new Map<string, number>()
   private startedAt = Date.now()
   private stateRefreshPending = new Set<string>()
+  private ephemeralListeners = new Set<
+    (ev: { channelId: string; event: string; payload?: unknown; seq?: number }) => void
+  >()
 
   constructor(ctx: Context) {
     super(ctx, 'workbench')
@@ -659,6 +662,24 @@ export class WorkbenchService extends Service {
       ...(seq !== undefined ? { seq } : {}),
       payload,
     })
+    for (const listener of this.ephemeralListeners) {
+      try {
+        listener({ channelId, event, payload, seq })
+      } catch {
+        // Isolate in-process ephemeral subscribers
+      }
+    }
+  }
+
+  onEphemeral(
+    listener: (ev: { channelId: string; event: string; payload?: unknown; seq?: number }) => void,
+  ): () => void {
+    return this.ctx.effect(() => {
+      this.ephemeralListeners.add(listener)
+      return () => {
+        this.ephemeralListeners.delete(listener)
+      }
+    }, 'workbench.onEphemeral()')
   }
 
   listEntries(): ClientEntryDescriptor[] {

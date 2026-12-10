@@ -1,17 +1,26 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
-import { FileDiff, GitCompare, X } from 'lucide-vue-next'
-import type { ColumnConfig, ColumnRun, FileDiffSummary, TextDiffResult } from '../types.js'
+import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { AlertTriangle, FileDiff, GitCompare, X } from 'lucide-vue-next'
+import type {
+  ColumnConfig,
+  ColumnRun,
+  FileDiffSummary,
+  SkippedLargeFileNotice,
+  TextDiffResult,
+} from '../types.js'
 
 const props = defineProps<{
   initialTab: 'text' | 'workspace'
   runs: ColumnRun[]
+  isolationRuns?: ColumnRun[]
   allRuns?: ColumnRun[]
   columns: ColumnConfig[]
   blindMode?: boolean
   initialColumnId?: string
   onComputeTextDiff: (leftRunId: string, rightRunId: string) => Promise<TextDiffResult>
-  onLoadWorkspaceDiff: (columnId: string) => Promise<{ kind: string; files: FileDiffSummary[] }>
+  onLoadWorkspaceDiff: (
+    columnId: string,
+  ) => Promise<{ kind: string; files: FileDiffSummary[]; skippedLargeFiles?: SkippedLargeFileNotice[] }>
   onApplyWinner: (columnId: string) => Promise<void>
 }>()
 
@@ -19,13 +28,26 @@ const emit = defineEmits<{
   (e: 'close'): void
 }>()
 
+const workspaceRuns = computed(() =>
+  props.isolationRuns?.length ? props.isolationRuns : props.runs,
+)
+
 const tab = ref<'text' | 'workspace'>(props.initialTab)
 const leftRunId = ref(props.runs[0]?.id ?? '')
 const rightRunId = ref(props.runs[1]?.id ?? props.runs[0]?.id ?? '')
 const textDiff = ref<TextDiffResult | null>(null)
-const activeColId = ref(props.initialColumnId || props.runs[0]?.columnId || '')
-const wsDiff = ref<{ kind: string; files: FileDiffSummary[] } | null>(null)
+const activeColId = ref(props.initialColumnId || workspaceRuns.value[0]?.columnId || '')
+const wsDiff = ref<{
+  kind: string
+  files: FileDiffSummary[]
+  skippedLargeFiles?: SkippedLargeFileNotice[]
+} | null>(null)
 const diffError = ref('')
+const closeBtnRef = ref<HTMLButtonElement | null>(null)
+
+onMounted(() => {
+  void nextTick(() => closeBtnRef.value?.focus())
+})
 
 const removedColumnIndexMap = computed(() => {
   const activeIds = new Set(props.columns.map((c) => c.id))
@@ -56,16 +78,16 @@ const formatRunOptionLabel = (r: ColumnRun) => {
 }
 
 watch(
-  () => props.runs,
-  (nextRuns) => {
+  [() => props.runs, workspaceRuns],
+  ([nextRuns, nextWsRuns]) => {
     if (!nextRuns.some((r) => r.id === leftRunId.value)) {
       leftRunId.value = nextRuns[0]?.id ?? ''
     }
     if (!nextRuns.some((r) => r.id === rightRunId.value)) {
       rightRunId.value = nextRuns[1]?.id ?? nextRuns[0]?.id ?? ''
     }
-    if (!nextRuns.some((r) => r.columnId === activeColId.value)) {
-      activeColId.value = nextRuns[0]?.columnId ?? ''
+    if (!nextWsRuns.some((r) => r.columnId === activeColId.value)) {
+      activeColId.value = nextWsRuns[0]?.columnId ?? ''
     }
   },
 )
@@ -101,15 +123,27 @@ watch(
 </script>
 
 <template>
-  <div class="hc-modal-backdrop" @click.self="emit('close')">
-    <div class="hc-modal dsh-card">
+  <div
+    class="hc-modal-backdrop"
+    data-testid="hc-diff-backdrop"
+    @click.self="emit('close')"
+  >
+    <div
+      class="hc-modal dsh-card"
+      role="dialog"
+      aria-modal="true"
+      aria-label="对比 Diff 查看器"
+      tabindex="-1"
+      data-testid="hc-diff-modal"
+    >
       <header class="hc-modal-head">
         <div class="hc-modal-tabs">
-          <button class="dsh-btn dsh-btn-sm" :class="{ 'dsh-btn-primary': tab === 'text' }" @click="tab = 'text'">
+          <button type="button" class="dsh-btn dsh-btn-sm" :class="{ 'dsh-btn-primary': tab === 'text' }" @click="tab = 'text'">
             <GitCompare :size="13" />
             <span>最终输出文本 Diff</span>
           </button>
           <button
+            type="button"
             class="dsh-btn dsh-btn-sm"
             :class="{ 'dsh-btn-primary': tab === 'workspace' }"
             @click="tab = 'workspace'"
@@ -118,7 +152,17 @@ watch(
             <span>隔离工作区文件 Diff</span>
           </button>
         </div>
-        <button class="icon-btn" @click="emit('close')"><X :size="15" /></button>
+        <button
+          ref="closeBtnRef"
+          type="button"
+          class="icon-btn"
+          data-testid="hc-diff-close"
+          aria-label="关闭 Diff 弹窗"
+          title="关闭 (Esc)"
+          @click="emit('close')"
+        >
+          <X :size="15" />
+        </button>
       </header>
 
       <div class="hc-modal-body">
@@ -163,8 +207,8 @@ watch(
 
         <template v-else>
           <div class="hc-diff-controls">
-            <select v-model="activeColId" class="dsh-select">
-              <option v-for="r in runs" :key="r.columnId" :value="r.columnId">
+            <select v-model="activeColId" class="dsh-select" data-testid="hc-diff-ws-col-select">
+              <option v-for="r in workspaceRuns" :key="r.columnId" :value="r.columnId">
                 {{ formatRunOptionLabel(r) }}
               </option>
             </select>
@@ -177,6 +221,22 @@ watch(
             </button>
           </div>
 
+          <div
+            v-if="wsDiff?.skippedLargeFiles?.length || wsDiff?.files.some((f) => f.largeFileWarning)"
+            class="hc-large-warn"
+            data-testid="hc-diff-large-file-warning"
+          >
+            <AlertTriangle :size="14" class="hc-large-warn-icon" />
+            <div>
+              <div><strong>大文件 (>2MB) 隔离提示：</strong>以下文件超过 2MB，隔离阶段仅记录 SHA-256 基线并跳过逐行文本 Diff，请仔细核对后再确认覆盖写盘：</div>
+              <ul v-if="wsDiff?.skippedLargeFiles?.length" class="hc-large-warn-list dsh-mono">
+                <li v-for="s in wsDiff.skippedLargeFiles" :key="s.path">
+                  {{ s.path }} ({{ (s.sizeBytes / (1024 * 1024)).toFixed(2) }}MB · {{ s.reason }})
+                </li>
+              </ul>
+            </div>
+          </div>
+
           <div v-if="!wsDiff || !wsDiff.files.length" class="hc-empty-tip">
             该对比栏暂无隔离工作区文件改动（仅在「独立隔离 Worktree」模式下记录文件变更）。
           </div>
@@ -185,7 +245,8 @@ watch(
             <div v-for="f in wsDiff.files" :key="f.path" class="hc-file-card">
               <div class="hc-file-head">
                 <span class="dsh-mono"><strong>{{ f.path }}</strong></span>
-                <div>
+                <div class="hc-file-badges">
+                  <span v-if="f.largeFileWarning" class="dsh-badge dsh-badge-warn">&gt;2MB SHA-256</span>
                   <span class="dsh-badge">{{ f.status }}</span>
                   <span class="dsh-badge dsh-badge-success">+{{ f.additions }}</span>
                   <span class="dsh-badge dsh-badge-danger">-{{ f.deletions }}</span>
@@ -204,8 +265,8 @@ watch(
 .hc-modal-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 40;
-  background: rgba(0, 0, 0, 0.45);
+  z-index: 70;
+  background: rgba(15, 23, 42, 0.45);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -314,6 +375,37 @@ watch(
   padding: 6px 10px;
   background: var(--dsw-alias-bg-elevated);
   border-bottom: 1px solid var(--dsw-alias-border-subtle);
+}
+
+.hc-file-badges {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.hc-large-warn {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--dsw-radius-md);
+  border: 1px solid var(--dsw-alias-warn);
+  background: var(--dsw-alias-warn-subtle);
+  color: var(--dsw-alias-text-primary);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.hc-large-warn-icon {
+  color: var(--dsw-alias-warn);
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.hc-large-warn-list {
+  margin: 4px 0 0;
+  padding-left: 16px;
+  font-size: 11px;
 }
 
 .hc-file-patch {

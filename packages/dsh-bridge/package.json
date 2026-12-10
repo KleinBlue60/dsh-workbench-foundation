@@ -6,12 +6,19 @@
   "description": "Mounts the DSH Workbench base into DeepSeek Harness: hosts the Cordis kernel server on the Host side and exposes it as a DSH sidebar panel.",
   "exports": {
     ".": "./index.js",
+    "./bridge-api": "./bridge-api.js",
+    "./host-proxy": "./host-proxy.js",
     "./client": "./client.js",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"
   },
   "files": [
     "index.js",
+    "bridge-api.js",
+    "kernel-controller.js",
+    "process-tree.js",
+    "host-proxy.js",
+    "host-proxy-ws.js",
     "client.js",
     "embed-proxy.js",
     "cordis.patch.yml",

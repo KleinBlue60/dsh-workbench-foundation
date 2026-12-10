@@ -2,6 +2,7 @@ import type {
   AttachmentItem,
   ExperimentConfig,
   IsolationMode,
+  ParamAdaptation,
   ProviderProfile,
   RunnerEngine,
 } from '../types.js'
@@ -62,6 +63,7 @@ export interface RunnerEventHooks {
     totalTokens?: number
   }) => void
   onExternalSessionId: (externalSessionId: string) => void
+  onParamAdaptation?: (adaptation: ParamAdaptation) => void
 }
 
 export interface RunnerExecuteResult {
@@ -72,6 +74,7 @@ export interface RunnerExecuteResult {
   externalSessionId?: string
   errorText?: string
   aborted?: boolean
+  paramAdaptations?: ParamAdaptation[]
 }
 
 export interface CompareHarnessRunner {

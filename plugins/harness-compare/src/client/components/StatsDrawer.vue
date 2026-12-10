@@ -1,18 +1,6 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
-import {
-  Award,
-  BarChart2,
-  Database,
-  Eye,
-  FileDiff,
-  FolderCheck,
-  GitCompare,
-  Star,
-  Trash2,
-  Trophy,
-  X,
-} from 'lucide-vue-next'
+import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { Award, BarChart2, Trophy, X } from 'lucide-vue-next'
 import { FAILURE_LABELS } from '../types.js'
 import type {
   ColumnRun,
@@ -23,8 +11,11 @@ import type {
   LeaderboardRow,
   RunnerEngine,
 } from '../types.js'
+import { buildIsolationRunsByColumn, getLatestRunsForTurn } from '../utils/run-helpers.js'
+import StatsVerdictTab from './StatsVerdictTab.vue'
 
 const props = defineProps<{
+  overlay?: boolean
   session: CompareSession
   turns: CompareTurn[]
   runs: ColumnRun[]
@@ -62,90 +53,27 @@ const emit = defineEmits<{
   (e: 'close'): void
 }>()
 
+const closeBtnRef = ref<HTMLButtonElement | null>(null)
 const activeTab = ref<'live' | 'leaderboard' | 'verdict'>('live')
 const engineFilter = ref<'' | RunnerEngine>('')
 const tagFilter = ref('')
+const isTagComposing = ref(false)
 const sortKey = ref<'runsCount' | 'toolFailureRate' | 'avgDurationMs' | 'winRate'>('runsCount')
 const sortAsc = ref(false)
 
 const latestTurn = computed(() => props.turns[props.turns.length - 1])
-const latestRuns = computed(() => {
-  const t = latestTurn.value
-  if (!t) return []
-  const byCol = new Map<string, ColumnRun>()
-  for (const r of props.runs) {
-    if (r.turnId === t.id) {
-      byCol.set(r.columnId, r)
-    }
-  }
-  const orderMap = new Map<string, number>()
-  props.session.columns.forEach((c, idx) => orderMap.set(c.id, idx))
-  return [...byCol.values()].sort((a, b) => {
-    const ia = orderMap.get(a.columnId) ?? Number.MAX_SAFE_INTEGER
-    const ib = orderMap.get(b.columnId) ?? Number.MAX_SAFE_INTEGER
-    return ia - ib
-  })
-})
+const latestRuns = computed(() =>
+  getLatestRunsForTurn(props.turns, props.runs, props.session.columns),
+)
+const isolationRuns = computed(() =>
+  buildIsolationRunsByColumn(props.session.columns, props.runs),
+)
 
 const latestVerdict = computed(() => {
   const t = latestTurn.value
   if (!t) return undefined
   return props.verdicts.find((v) => v.turnId === t.id)
 })
-
-const winnerColumnId = ref<string>('')
-const ratings = ref<Record<string, number>>({})
-const notes = ref('')
-
-const memKind = ref<'decision' | 'pitfall' | 'verified'>('decision')
-const memTitle = ref('')
-const memContent = ref('')
-const memTags = ref('')
-const committingMem = ref(false)
-
-const resetMemoryDraftFields = () => {
-  memKind.value = 'decision'
-  memTitle.value = ''
-  memContent.value = ''
-  memTags.value = ''
-}
-
-watch(
-  () => [
-    props.session.id,
-    props.session.blindMode,
-    latestTurn.value?.id ?? '',
-    props.session.columns.map((c) => `${c.id}:${c.providerId}:${c.modelId}`).join('|'),
-  ],
-  (nextKey, prevKey) => {
-    if (prevKey !== undefined && JSON.stringify(nextKey) !== JSON.stringify(prevKey)) {
-      resetMemoryDraftFields()
-    }
-  },
-)
-
-watch(
-  [latestTurn, latestVerdict],
-  () => {
-    winnerColumnId.value = latestVerdict.value?.winnerColumnId ?? ''
-    ratings.value = { ...(latestVerdict.value?.ratings ?? {}) }
-    notes.value = latestVerdict.value?.notes ?? ''
-  },
-  { immediate: true },
-)
-
-watch(
-  () => props.session.columns.map((c) => c.id).join(','),
-  () => {
-    if (
-      winnerColumnId.value &&
-      !latestVerdict.value?.winnerColumnId &&
-      !props.session.columns.some((c) => c.id === winnerColumnId.value)
-    ) {
-      winnerColumnId.value = ''
-    }
-  },
-)
 
 const duplicateModelIds = computed(() => {
   const counts = new Map<string, number>()
@@ -200,6 +128,10 @@ const maxDuration = computed(() =>
   Math.max(1, ...latestRuns.value.map((r) => r.metrics.durationMs)),
 )
 
+const adaptedRuns = computed(() =>
+  latestRuns.value.filter((r) => Boolean(r.metrics.paramAdaptations?.length)),
+)
+
 const aggregatedFailures = computed(() => {
   const rows: Array<{
     runLabel: string
@@ -246,84 +178,90 @@ const applyLeaderboardFilter = () => {
   })
 }
 
-const setRating = (colId: string, stars: number) => {
-  ratings.value = { ...ratings.value, [colId]: stars }
+const onTagFilterEnter = (ev: KeyboardEvent) => {
+  if (ev.isComposing || isTagComposing.value || ev.keyCode === 229) return
+  applyLeaderboardFilter()
 }
 
-const submitVerdict = async () => {
-  if (!latestTurn.value) return
-  await props.onSaveVerdict({
-    turnId: latestTurn.value.id,
-    winnerColumnId: winnerColumnId.value || undefined,
-    ratings: ratings.value,
-    notes: notes.value,
-  })
+const focusCloseBtnIfOverlay = async () => {
+  if (!props.overlay) return
+  await nextTick()
+  closeBtnRef.value?.focus()
 }
 
-const generateDraft = async () => {
-  const d = await props.onLoadMemoryDraft(latestTurn.value?.id)
-  memKind.value = d.kind
-  memTitle.value = d.title
-  memContent.value = d.content
-  memTags.value = d.tags.join(', ')
-}
+onMounted(() => {
+  void focusCloseBtnIfOverlay()
+})
 
-const commitMemory = async () => {
-  if (!memTitle.value.trim() || !memContent.value.trim()) return
-  committingMem.value = true
-  try {
-    await props.onCommitMemory({
-      turnId: latestTurn.value?.id,
-      kind: memKind.value,
-      title: memTitle.value.trim(),
-      content: memContent.value.trim(),
-      tags: memTags.value
-        .split(',')
-        .map((s) => s.trim())
-        .filter(Boolean),
-    })
-  } finally {
-    committingMem.value = false
-  }
-}
+watch(
+  () => props.overlay,
+  (isOv, wasOv) => {
+    if (isOv && !wasOv) void focusCloseBtnIfOverlay()
+  },
+)
 </script>
 
 <template>
-  <aside class="hc-stats-drawer">
-    <div class="hc-drawer-head">
-      <div class="hc-tabs">
+  <div
+    id="hc-stats-backdrop"
+    :class="overlay ? 'hc-stats-backdrop' : 'hc-stats-dock'"
+    :data-testid="overlay ? 'hc-stats-backdrop' : undefined"
+    @click.self="overlay && emit('close')"
+  >
+    <aside
+      class="hc-stats-drawer"
+      :class="{ 'hc-stats-drawer-overlay': overlay }"
+      :role="overlay ? 'dialog' : undefined"
+      :aria-modal="overlay ? 'true' : undefined"
+      :aria-label="overlay ? '统计与裁决抽屉' : undefined"
+      tabindex="-1"
+      data-testid="hc-stats-drawer"
+    >
+      <div class="hc-drawer-head">
+        <div class="hc-tabs" role="tablist">
+          <button
+            type="button"
+            class="hc-tab"
+            :data-active="activeTab === 'live'"
+            @click="activeTab = 'live'"
+          >
+            <BarChart2 :size="13" />
+            <span>实时统计</span>
+          </button>
+          <button
+            type="button"
+            class="hc-tab"
+            :data-active="activeTab === 'leaderboard'"
+            @click="
+              activeTab = 'leaderboard';
+              applyLeaderboardFilter()
+            "
+          >
+            <Trophy :size="13" />
+            <span>历史排行</span>
+          </button>
+          <button
+            type="button"
+            class="hc-tab"
+            :data-active="activeTab === 'verdict'"
+            @click="activeTab = 'verdict'"
+          >
+            <Award :size="13" />
+            <span>裁决与记忆</span>
+          </button>
+        </div>
         <button
-          class="hc-tab"
-          :data-active="activeTab === 'live'"
-          @click="activeTab = 'live'"
+          ref="closeBtnRef"
+          type="button"
+          class="icon-btn"
+          data-testid="hc-stats-close"
+          aria-label="收起统计抽屉"
+          title="收起统计抽屉"
+          @click="emit('close')"
         >
-          <BarChart2 :size="13" />
-          <span>实时统计</span>
-        </button>
-        <button
-          class="hc-tab"
-          :data-active="activeTab === 'leaderboard'"
-          @click="
-            activeTab = 'leaderboard';
-            applyLeaderboardFilter()
-          "
-        >
-          <Trophy :size="13" />
-          <span>历史排行</span>
-        </button>
-        <button
-          class="hc-tab"
-          :data-active="activeTab === 'verdict'"
-          @click="activeTab = 'verdict'"
-        >
-          <Award :size="13" />
-          <span>裁决与记忆</span>
+          <X :size="14" />
         </button>
       </div>
-      <button class="icon-btn" title="收起统计抽屉" @click="emit('close')">
-        <X :size="14" />
-      </button>
-    </div>
 
     <div class="hc-drawer-body">
       <!-- Tab 1: Live Telemetry -->
@@ -345,6 +283,7 @@ const commitMemory = async () => {
                   <th>工具 / 总步</th>
                   <th>工具失败率</th>
                   <th>结构合规</th>
+                  <th>参数状态</th>
                 </tr>
               </thead>
               <tbody>
@@ -395,10 +334,45 @@ const commitMemory = async () => {
                     </span>
                     <span v-else class="hc-muted">-</span>
                   </td>
+                  <td>
+                    <span
+                      v-if="r.metrics.paramAdaptations?.length"
+                      class="dsh-badge dsh-badge-warn"
+                      data-testid="hc-stats-param-adapt-badge"
+                      :title="
+                        r.metrics.paramAdaptations
+                          .map((a) => `${a.param}: ${a.requested} → ${a.effective} (${a.reason})`)
+                          .join('\n')
+                      "
+                    >
+                      降级 {{ r.metrics.paramAdaptations.length }}
+                    </span>
+                    <span v-else class="hc-muted">一致</span>
+                  </td>
                 </tr>
               </tbody>
             </table>
           </div>
+
+          <template v-if="adaptedRuns.length">
+            <div class="hc-sec-title">参数降级与改写披露</div>
+            <div class="hc-adapt-list" data-testid="hc-stats-param-adapt-list">
+              <div v-for="r in adaptedRuns" :key="r.id" class="hc-sub-card hc-adapt-card">
+                <div class="hc-sub-title">{{ displayRunName(r) }}</div>
+                <div
+                  v-for="(ad, ai) in r.metrics.paramAdaptations"
+                  :key="ai"
+                  class="hc-adapt-row"
+                >
+                  <div class="hc-adapt-row-head">
+                    <span class="dsh-badge dsh-badge-warn">{{ ad.param }}</span>
+                    <span class="dsh-mono">{{ ad.requested }} → {{ ad.effective }}</span>
+                  </div>
+                  <div class="hc-muted">{{ ad.reason }}</div>
+                </div>
+              </div>
+            </div>
+          </template>
 
           <div class="hc-sec-title">耗时对比条</div>
           <div class="hc-bars">
@@ -458,8 +432,11 @@ const commitMemory = async () => {
           <input
             v-model="tagFilter"
             class="dsh-input hc-f-ctrl"
+            data-testid="hc-leaderboard-tag-input"
             placeholder="按标签筛选..."
-            @keydown.enter="applyLeaderboardFilter"
+            @compositionstart="isTagComposing = true"
+            @compositionend="isTagComposing = false"
+            @keydown.enter="onTagFilterEnter"
           />
           <button class="dsh-btn dsh-btn-sm" @click="applyLeaderboardFilter">刷新</button>
         </div>
@@ -525,159 +502,62 @@ const commitMemory = async () => {
       </div>
 
       <!-- Tab 3: Verdict, Diff & Memory Commit -->
-      <div v-else class="hc-tab-pane">
-        <div v-if="session.blindMode" class="hc-sub-card">
-          <div class="hc-sub-title">盲测模式已开启</div>
-          <p class="hc-muted" style="margin: 4px 0 8px">
-            先完成选优评分后再揭晓各栏真实模型，避免品牌偏见。
-          </p>
-          <button class="dsh-btn dsh-btn-sm dsh-btn-primary" @click="props.onRevealBlind()">
-            <Eye :size="12" />
-            <span>立即揭晓真实模型</span>
-          </button>
-        </div>
-
-        <div class="hc-sec-title">结果对比与隔离改动</div>
-        <div class="hc-diff-actions">
-          <button
-            class="dsh-btn dsh-btn-sm"
-            :disabled="latestRuns.length < 2"
-            @click="props.onOpenTextDiff()"
-          >
-            <GitCompare :size="12" />
-            <span>输出文本 Diff</span>
-          </button>
-          <button
-            v-if="session.isolationMode === 'isolated-worktree'"
-            class="dsh-btn dsh-btn-sm"
-            @click="props.onCleanupIsolation()"
-          >
-            <Trash2 :size="12" />
-            <span>清理隔离目录</span>
-          </button>
-        </div>
-
-        <div v-if="session.isolationMode === 'isolated-worktree' && latestRuns.length" class="hc-iso-list">
-          <div v-for="r in latestRuns" :key="r.id" class="hc-iso-row">
-            <span>{{ displayRunName(r) }} ({{ r.diffSummary.length }} 文件改动)</span>
-            <div class="hc-iso-btns">
-              <button class="dsh-btn dsh-btn-sm" @click="props.onOpenWorkspaceDiff(r.columnId)">
-                <FileDiff :size="12" />
-                <span>Diff</span>
-              </button>
-              <button
-                class="dsh-btn dsh-btn-sm dsh-btn-primary"
-                :disabled="!r.diffSummary.length"
-                @click="props.onApplyWinner(r.columnId)"
-              >
-                <FolderCheck :size="12" />
-                <span>应用</span>
-              </button>
-            </div>
-          </div>
-        </div>
-
-        <div class="hc-sec-title">人工裁决与打分</div>
-        <div v-if="latestTurn" class="hc-verdict-box">
-          <label class="hc-field">
-            <span>本轮胜出栏</span>
-            <select v-model="winnerColumnId" class="dsh-select">
-              <option value="">未选定</option>
-              <option v-for="r in latestRuns" :key="r.id" :value="r.columnId">
-                {{ displayRunName(r) }}
-              </option>
-            </select>
-          </label>
-
-          <div v-for="r in latestRuns" :key="r.id" class="hc-rating-row">
-            <span>{{ displayRunName(r) }}</span>
-            <div class="hc-stars">
-              <button
-                v-for="s in 5"
-                :key="s"
-                class="hc-star-btn"
-                :data-filled="(ratings[r.columnId] ?? 0) >= s"
-                @click="setRating(r.columnId, s)"
-              >
-                <Star :size="13" />
-              </button>
-            </div>
-          </div>
-
-          <textarea
-            v-model="notes"
-            class="dsh-textarea"
-            rows="2"
-            placeholder="记录选优原因、幻觉或工具踩坑备注..."
-          />
-
-          <button class="dsh-btn dsh-btn-sm dsh-btn-primary" @click="submitVerdict">
-            保存裁决
-          </button>
-        </div>
-
-        <div class="hc-sec-title">
-          沉淀结论到 lan-memory
-          <span class="dsh-badge" :class="memoryOnline ? 'dsh-badge-success' : ''">
-            {{ memoryOnline ? '在线' : '离线降级' }}
-          </span>
-        </div>
-        <div class="hc-mem-commit-box">
-          <button class="dsh-btn dsh-btn-sm" @click="generateDraft">
-            <Database :size="12" />
-            <span>从本轮统计自动生成草稿</span>
-          </button>
-
-          <select v-model="memKind" class="dsh-select">
-            <option value="decision">架构/选型决策 (decision)</option>
-            <option value="pitfall">工具/模型避坑 (pitfall)</option>
-            <option value="verified">已验证结论 (verified)</option>
-          </select>
-
-          <input v-model="memTitle" class="dsh-input" placeholder="记忆标题..." />
-          <textarea v-model="memContent" class="dsh-textarea" rows="5" placeholder="Markdown 结论正文..." />
-          <input v-model="memTags" class="dsh-input" placeholder="标签（逗号分隔）..." />
-
-          <button
-            class="dsh-btn dsh-btn-sm dsh-btn-primary"
-            :disabled="committingMem || !memTitle.trim() || !memContent.trim()"
-            @click="commitMemory"
-          >
-            {{ committingMem ? '提交中...' : '提交沉淀至 lan-memory' }}
-          </button>
-
-          <div v-if="latestVerdict?.memoryCommitStatus" class="hc-muted dsh-mono">
-            上次提交状态: {{ latestVerdict.memoryCommitStatus }}
-            <span v-if="latestVerdict.memoryCommitId">({{ latestVerdict.memoryCommitId }})</span>
-          </div>
-        </div>
-      </div>
+      <StatsVerdictTab
+        v-else
+        :session="session"
+        :latest-turn="latestTurn"
+        :latest-runs="latestRuns"
+        :isolation-runs="isolationRuns"
+        :latest-verdict="latestVerdict"
+        :memory-online="memoryOnline"
+        :display-run-name="displayRunName"
+        :on-save-verdict="onSaveVerdict"
+        :on-open-text-diff="onOpenTextDiff"
+        :on-open-workspace-diff="onOpenWorkspaceDiff"
+        :on-apply-winner="onApplyWinner"
+        :on-cleanup-isolation="onCleanupIsolation"
+        :on-load-memory-draft="onLoadMemoryDraft"
+        :on-commit-memory="onCommitMemory"
+        :on-reveal-blind="onRevealBlind"
+      />
     </div>
-  </aside>
+    </aside>
+  </div>
 </template>
 
 <style scoped>
+.hc-stats-dock {
+  display: flex;
+  flex-shrink: 0;
+  min-height: 0;
+}
+
+.hc-stats-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  background: rgba(15, 23, 42, 0.38);
+  display: flex;
+  justify-content: flex-end;
+}
+
 .hc-stats-drawer {
   width: 390px;
   max-width: 100%;
+  height: 100%;
   flex-shrink: 0;
   border-left: 1px solid var(--dsw-alias-border-subtle);
   background: var(--dsw-alias-bg-surface);
+  color: var(--dsw-alias-text-primary);
   display: flex;
   flex-direction: column;
   min-height: 0;
 }
 
-@media (max-width: 1120px) {
-  .hc-stats-drawer {
-    position: absolute;
-    top: 0;
-    right: 0;
-    bottom: 0;
-    width: min(380px, 92vw);
-    z-index: 25;
-    box-shadow: var(--dsw-alias-shadow-lg);
-  }
+.hc-stats-drawer-overlay {
+  width: min(420px, 92vw);
+  background: var(--dsw-alias-bg-canvas);
+  box-shadow: var(--dsw-alias-shadow-lg);
 }
 
 .hc-drawer-head {
@@ -691,7 +571,9 @@ const commitMemory = async () => {
 
 .hc-tabs {
   display: flex;
+  flex-wrap: wrap;
   gap: 4px;
+  min-width: 0;
 }
 
 .hc-tab {
@@ -831,7 +713,7 @@ const commitMemory = async () => {
 
 .hc-tool-stats,
 .hc-fail-list,
-.hc-iso-list {
+.hc-adapt-list {
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -842,6 +724,24 @@ const commitMemory = async () => {
   border-radius: var(--dsw-radius-md);
   border: 1px solid var(--dsw-alias-border-subtle);
   background: var(--dsw-alias-bg-elevated);
+}
+
+.hc-adapt-card {
+  border-color: var(--dsw-alias-warn);
+}
+
+.hc-adapt-row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 4px;
+}
+
+.hc-adapt-row-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
 }
 
 .hc-sub-title {
@@ -856,8 +756,7 @@ const commitMemory = async () => {
 }
 
 .hc-tool-stat-row,
-.hc-fail-item,
-.hc-iso-row {
+.hc-fail-item {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -871,54 +770,15 @@ const commitMemory = async () => {
   gap: 6px;
 }
 
+.hc-filter-row .dsh-select,
+.hc-filter-row .dsh-input {
+  flex: 1;
+  min-width: 0;
+}
+
 .hc-f-ctrl {
   height: 26px;
   padding: 2px 8px;
   font-size: 12px;
-}
-
-.hc-diff-actions,
-.hc-iso-btns {
-  display: flex;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-
-.hc-verdict-box,
-.hc-mem-commit-box {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.hc-field {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  font-size: 12px;
-}
-
-.hc-rating-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  font-size: 12px;
-}
-
-.hc-stars {
-  display: flex;
-  gap: 3px;
-}
-
-.hc-star-btn {
-  border: none;
-  background: transparent;
-  padding: 2px;
-  cursor: pointer;
-  color: var(--dsw-alias-border-strong);
-}
-
-.hc-star-btn[data-filled='true'] {
-  color: var(--dsw-alias-warn);
 }
 </style>

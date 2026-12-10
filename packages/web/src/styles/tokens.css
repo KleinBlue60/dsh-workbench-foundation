@@ -24,14 +24,14 @@
   --dsw-alias-bg-active: rgba(0, 0, 0, 0.065);
   --dsw-alias-bg-terminal: #f7f7f9;
   --dsw-alias-text-terminal: #27272a;
-  --dsw-alias-text-terminal-muted: #8a8f98;
+  --dsw-alias-text-terminal-muted: #6b6f78;
 
   --dsw-alias-border-subtle: #e8e8ec;
   --dsw-alias-border-strong: #d4d4dc;
 
   --dsw-alias-text-primary: #141417;
   --dsw-alias-text-secondary: #5a5d66;
-  --dsw-alias-text-muted: #8e929c;
+  --dsw-alias-text-muted: #6b6f78;
   --dsw-alias-text-inverse: #ffffff;
 
   --dsw-alias-accent-solid: #18181b;
@@ -72,14 +72,14 @@ body[data-ds-dark-theme] {
   --dsw-alias-bg-active: rgba(255, 255, 255, 0.09);
   --dsw-alias-bg-terminal: #0e0f12;
   --dsw-alias-text-terminal: #e4e4e7;
-  --dsw-alias-text-terminal-muted: #71717a;
+  --dsw-alias-text-terminal-muted: #8c8c96;
 
   --dsw-alias-border-subtle: rgba(255, 255, 255, 0.08);
   --dsw-alias-border-strong: rgba(255, 255, 255, 0.15);
 
   --dsw-alias-text-primary: #f1f1f4;
   --dsw-alias-text-secondary: #a1a1aa;
-  --dsw-alias-text-muted: #71717a;
+  --dsw-alias-text-muted: #8c8c96;
   --dsw-alias-text-inverse: #141417;
 
   --dsw-alias-accent-solid: #f4f4f6;

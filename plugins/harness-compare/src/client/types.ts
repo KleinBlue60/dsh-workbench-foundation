@@ -96,6 +96,8 @@ export interface StructuredOutputConfig {
 export interface FairnessConfig {
   lockUniformParams: boolean
   neutralPersona: boolean
+  injectWorkspaceInstructions: boolean
+  injectRuntimeContext: boolean
   sharedSystemPrompt: string
   sharedTemperature: number | null
   sharedReasoningEffort: string
@@ -114,6 +116,17 @@ export interface StructureCheckResult {
   valid: boolean
   errors: string[]
   parsedPreview?: string
+}
+
+export type ParamAdaptationKind = 'temperature' | 'reasoningEffort' | 'structuredOutput'
+export type ParamAdaptationAction = 'dropped' | 'mapped' | 'downgraded'
+
+export interface ParamAdaptation {
+  param: ParamAdaptationKind
+  action: ParamAdaptationAction
+  requested: string
+  effective: string
+  reason: string
 }
 
 export interface StructuredOutputPresetItem {
@@ -258,6 +271,7 @@ export interface CompareTurn {
   attachments: AttachmentItem[]
   memoryContext?: string
   targetColumnId?: string
+  experiment?: ExperimentConfig
   createdAt: number
 }
 
@@ -287,6 +301,7 @@ export interface RunMetrics {
   failureBreakdown: Record<FailureCategory, number>
   toolStatsByName: ToolNameStat[]
   structureCheck?: StructureCheckResult
+  paramAdaptations?: ParamAdaptation[]
 }
 
 export interface FileDiffSummary {
@@ -296,6 +311,15 @@ export interface FileDiffSummary {
   deletions: number
   patch: string
   truncated?: boolean
+  largeFileWarning?: boolean
+  sizeBytes?: number
+}
+
+export interface SkippedLargeFileNotice {
+  path: string
+  sizeBytes: number
+  hash: string
+  reason: string
 }
 
 export interface ColumnRun {

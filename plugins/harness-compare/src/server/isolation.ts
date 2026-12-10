@@ -1,39 +1,33 @@
-import { execFile } from 'node:child_process'
-import { createHash } from 'node:crypto'
-import {
-  copyFileSync,
-  type Dirent,
-  existsSync,
-  mkdirSync,
-  readdirSync,
-  readFileSync,
-  rmSync,
-  statSync,
-  unlinkSync,
-} from 'node:fs'
-import { mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, unlinkSync } from 'node:fs'
+import { lstat, mkdir, readFile, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { dirname, join, normalize, relative, resolve, sep } from 'node:path'
-import { promisify } from 'node:util'
-import { computeLineDiff } from './telemetry.js'
-import type { FileDiffSummary, IsolationMode } from './types.js'
+import { dirname, join, resolve } from 'node:path'
+import {
+  applyTempCopyToSource,
+  computeTempCopyDiff,
+  type DirtyBaselineEntry,
+  formatDirtyFileDiff,
+} from './isolation-diff.js'
+import {
+  formatLargeFileDiff,
+  isPathInSubdir,
+  isRegularFile,
+  MAX_COPY_BYTES,
+  MAX_DIFF_PREVIEW_FILES,
+  MAX_PATCH_CHARS,
+  parsePorcelainZ,
+  runGit,
+  safeJoin,
+  sha256Buffer,
+  sha256File,
+  SKIP_DIRS,
+  toDisplayPath,
+  walkFilesAsync,
+} from './isolation-paths.js'
+import type { FileDiffSummary, IsolationMode, SkippedLargeFileNotice } from './types.js'
 
-const execFileAsync = promisify(execFile)
-
-const SKIP_DIRS = new Set([
-  'node_modules',
-  '.git',
-  'dist',
-  '.workbench-data',
-  '.next',
-  'target',
-  '__pycache__',
-  '.turbo',
-])
-
-const MAX_COPY_BYTES = 2 * 1024 * 1024
-const MAX_PATCH_CHARS = 16000
-const MAX_DIFF_PREVIEW_FILES = 200
+export { isPathInSubdir, parsePorcelainZ, safeJoin, toDisplayPath }
+export type { DirtyBaselineEntry }
 
 export interface IsolationHandle {
   sessionId: string
@@ -46,175 +40,8 @@ export interface IsolationHandle {
   sourceRepoRoot?: string
   repoSubdir?: string
   baselineHashes?: Map<string, string>
-  dirtyBaseline?: Map<string, { exists: boolean; hash?: string }>
-}
-
-interface GitWorktreeChangeItem {
-  repoRelPath: string
-  oldRepoRelPath?: string
-  displayPath: string
-  status: 'modified' | 'added' | 'deleted'
-  untracked: boolean
-}
-
-export function safeJoin(rootDir: string, relPath: string): string | null {
-  const absRoot = resolve(rootDir)
-  const cleanRel = normalize(relPath).replace(/^([/\\])+/, '')
-  const target = resolve(absRoot, cleanRel)
-  const rootPrefix = absRoot.endsWith(sep) ? absRoot : absRoot + sep
-  if (target === absRoot || target.startsWith(rootPrefix)) {
-    return target
-  }
-  return null
-}
-
-function isRegularFile(filePath: string): boolean {
-  try {
-    return existsSync(filePath) && statSync(filePath).isFile()
-  } catch {
-    return false
-  }
-}
-
-function sha256Buffer(buf: Buffer): string {
-  return createHash('sha256').update(buf).digest('hex')
-}
-
-async function runGit(cwd: string, args: string[]): Promise<{ ok: boolean; stdout: string; stderr: string }> {
-  try {
-    const res = await execFileAsync('git', ['-c', 'core.quotepath=false', ...args], {
-      cwd,
-      windowsHide: true,
-      maxBuffer: 16 * 1024 * 1024,
-    })
-    return { ok: true, stdout: res.stdout, stderr: res.stderr }
-  } catch (err: any) {
-    return {
-      ok: false,
-      stdout: String(err?.stdout ?? ''),
-      stderr: String(err?.stderr ?? err?.message ?? ''),
-    }
-  }
-}
-
-function walkFilesSync(rootDir: string, baseDir = rootDir, out: string[] = []): string[] {
-  let entries: Dirent[]
-  try {
-    entries = readdirSync(rootDir, { withFileTypes: true })
-  } catch {
-    return out
-  }
-  for (const entry of entries) {
-    if (SKIP_DIRS.has(entry.name)) continue
-    const full = join(rootDir, entry.name)
-    if (entry.isDirectory()) {
-      walkFilesSync(full, baseDir, out)
-    } else if (entry.isFile()) {
-      out.push(relative(baseDir, full).replace(/\\/g, '/'))
-    }
-  }
-  return out
-}
-
-async function walkFilesAsync(rootDir: string, baseDir = rootDir, out: string[] = []): Promise<string[]> {
-  let entries: Dirent[]
-  try {
-    entries = await readdir(rootDir, { withFileTypes: true })
-  } catch {
-    return out
-  }
-  for (const entry of entries) {
-    if (SKIP_DIRS.has(entry.name)) continue
-    const full = join(rootDir, entry.name)
-    if (entry.isDirectory()) {
-      await walkFilesAsync(full, baseDir, out)
-    } else if (entry.isFile()) {
-      out.push(relative(baseDir, full).replace(/\\/g, '/'))
-    }
-  }
-  return out
-}
-
-function toDisplayPath(repoRelPath: string, repoSubdir?: string): string {
-  if (!repoSubdir) return repoRelPath
-  if (repoRelPath === repoSubdir) return '.'
-  if (repoRelPath.startsWith(`${repoSubdir}/`)) {
-    return repoRelPath.slice(repoSubdir.length + 1)
-  }
-  return relative(repoSubdir, repoRelPath).replace(/\\/g, '/')
-}
-
-function parsePorcelainZ(stdout: string, repoSubdir?: string): GitWorktreeChangeItem[] {
-  const tokens = stdout.split('\0')
-  const items: GitWorktreeChangeItem[] = []
-
-  for (let i = 0; i < tokens.length; i += 1) {
-    const raw = tokens[i]
-    if (!raw || raw.length < 4) continue
-    const code = raw.slice(0, 2)
-    const repoRelPath = raw.slice(3)
-    if (!repoRelPath) continue
-
-    const isRenameOrCopy =
-      code[0] === 'R' || code[1] === 'R' || code[0] === 'C' || code[1] === 'C'
-    let oldRepoRelPath: string | undefined
-    if (isRenameOrCopy && i + 1 < tokens.length) {
-      oldRepoRelPath = tokens[++i] || undefined
-    }
-
-    if (code.includes('?')) {
-      items.push({
-        repoRelPath,
-        displayPath: toDisplayPath(repoRelPath, repoSubdir),
-        status: 'added',
-        untracked: true,
-      })
-      continue
-    }
-
-    const status: FileDiffSummary['status'] = code.includes('D')
-      ? 'deleted'
-      : code[0] === 'A' || code[0] === 'C'
-        ? 'added'
-        : 'modified'
-
-    items.push({
-      repoRelPath,
-      ...(code[0] === 'R' || code[1] === 'R' ? { oldRepoRelPath } : {}),
-      displayPath: toDisplayPath(repoRelPath, repoSubdir),
-      status,
-      untracked: false,
-    })
-  }
-
-  return items
-}
-
-function formatUnifiedPatch(relPath: string, leftText: string, rightText: string): {
-  additions: number
-  deletions: number
-  patch: string
-  truncated: boolean
-} {
-  const diff = computeLineDiff(leftText, rightText, `a/${relPath}`, `b/${relPath}`)
-  const lines: string[] = [`--- a/${relPath}`, `+++ b/${relPath}`]
-  for (const l of diff.lines) {
-    if (l.type === 'add') lines.push(`+${l.text}`)
-    else if (l.type === 'del') lines.push(`-${l.text}`)
-    else lines.push(` ${l.text}`)
-  }
-  let patch = lines.join('\n')
-  let truncated = false
-  if (patch.length > MAX_PATCH_CHARS) {
-    patch = `${patch.slice(0, MAX_PATCH_CHARS)}\n... [truncated]`
-    truncated = true
-  }
-  return {
-    additions: diff.additions,
-    deletions: diff.deletions,
-    patch,
-    truncated,
-  }
+  dirtyBaseline?: Map<string, DirtyBaselineEntry>
+  skippedLargeFiles?: Map<string, SkippedLargeFileNotice>
 }
 
 export class WorkspaceIsolationManager {
@@ -303,18 +130,34 @@ export class WorkspaceIsolationManager {
         'HEAD',
       ])
       if (wt.ok) {
-        let dirtyBaseline: Map<string, { exists: boolean; hash?: string }> | undefined
+        const effectiveCwd = repoSubdir ? join(isoDir, ...repoSubdir.split('/')) : isoDir
+        if (!existsSync(effectiveCwd)) {
+          await mkdir(effectiveCwd, { recursive: true })
+        }
+
+        const allowedSourceRoot = repoSubdir ? safeJoin(sourceRepoRoot, repoSubdir) : sourceRepoRoot
+        const allowedIsoRoot = repoSubdir ? safeJoin(isoDir, repoSubdir) : isoDir
+
+        let dirtyBaseline: Map<string, DirtyBaselineEntry> | undefined
+        const skippedLargeFiles = new Map<string, SkippedLargeFileNotice>()
         const srcStatus = await runGit(sourceRepoRoot, ['status', '--porcelain', '-z', '-uall'])
-        if (srcStatus.ok && srcStatus.stdout) {
-          const srcDirtyItems = parsePorcelainZ(srcStatus.stdout)
+        if (srcStatus.ok && srcStatus.stdout && allowedSourceRoot && allowedIsoRoot) {
+          const srcDirtyItems = parsePorcelainZ(srcStatus.stdout, repoSubdir || undefined)
           if (srcDirtyItems.length > 0) {
             dirtyBaseline = new Map()
             for (const item of srcDirtyItems) {
+              if (!isPathInSubdir(item.repoRelPath, repoSubdir || undefined)) continue
+              if (!item.displayPath || item.displayPath === '.') continue
               const parts = item.repoRelPath.split('/')
               if (parts.some((seg) => SKIP_DIRS.has(seg))) continue
 
-              if (item.oldRepoRelPath && item.oldRepoRelPath !== item.repoRelPath) {
-                const oldDst = safeJoin(isoDir, item.oldRepoRelPath)
+              if (
+                item.oldRepoRelPath &&
+                item.oldRepoRelPath !== item.repoRelPath &&
+                isPathInSubdir(item.oldRepoRelPath, repoSubdir || undefined)
+              ) {
+                const oldDisplay = toDisplayPath(item.oldRepoRelPath, repoSubdir || undefined)
+                const oldDst = oldDisplay !== '.' ? safeJoin(allowedIsoRoot, oldDisplay) : null
                 if (oldDst && isRegularFile(oldDst)) {
                   try {
                     unlinkSync(oldDst)
@@ -323,7 +166,7 @@ export class WorkspaceIsolationManager {
                 dirtyBaseline.set(item.oldRepoRelPath, { exists: false })
               }
 
-              const dstFull = safeJoin(isoDir, item.repoRelPath)
+              const dstFull = safeJoin(allowedIsoRoot, item.displayPath)
               if (!dstFull) continue
 
               if (item.status === 'deleted') {
@@ -334,11 +177,31 @@ export class WorkspaceIsolationManager {
                 }
                 dirtyBaseline.set(item.repoRelPath, { exists: false })
               } else {
-                const srcFull = safeJoin(sourceRepoRoot, item.repoRelPath)
+                const srcFull = safeJoin(allowedSourceRoot, item.displayPath)
                 if (!srcFull) continue
                 try {
-                  const st = await stat(srcFull)
-                  if (!st.isFile() || st.size > MAX_COPY_BYTES) continue
+                  const st = await lstat(srcFull)
+                  if (!st.isFile()) continue
+                  if (st.size > MAX_COPY_BYTES) {
+                    const hash = await sha256File(srcFull)
+                    const isoBaselineHash = isRegularFile(dstFull)
+                      ? await sha256File(dstFull)
+                      : undefined
+                    dirtyBaseline.set(item.repoRelPath, {
+                      exists: true,
+                      hash,
+                      skippedLarge: true,
+                      sizeBytes: st.size,
+                      ...(isoBaselineHash ? { isoBaselineHash } : {}),
+                    })
+                    skippedLargeFiles.set(item.displayPath, {
+                      path: item.displayPath,
+                      sizeBytes: st.size,
+                      hash,
+                      reason: '未复制 >2MB 脏文件进隔离 Worktree，已记录 SHA-256 基线',
+                    })
+                    continue
+                  }
                   await mkdir(dirname(dstFull), { recursive: true })
                   const buf = await readFile(srcFull)
                   await writeFile(dstFull, buf)
@@ -355,10 +218,6 @@ export class WorkspaceIsolationManager {
           }
         }
 
-        const effectiveCwd = repoSubdir ? join(isoDir, ...repoSubdir.split('/')) : isoDir
-        if (!existsSync(effectiveCwd)) {
-          await mkdir(effectiveCwd, { recursive: true })
-        }
         const handle: IsolationHandle = {
           sessionId,
           columnId,
@@ -370,6 +229,7 @@ export class WorkspaceIsolationManager {
           sourceRepoRoot,
           repoSubdir: repoSubdir || undefined,
           ...(dirtyBaseline ? { dirtyBaseline } : {}),
+          ...(skippedLargeFiles.size ? { skippedLargeFiles } : {}),
         }
         this.handles.set(k, handle)
         return handle
@@ -379,13 +239,25 @@ export class WorkspaceIsolationManager {
     // Async fallback: filtered temp copy with baseline SHA-256 hashes (non-blocking)
     await mkdir(isoDir, { recursive: true })
     const baselineHashes = new Map<string, string>()
+    const skippedLargeFiles = new Map<string, SkippedLargeFileNotice>()
     const files = await walkFilesAsync(absSource)
     for (const rel of files) {
-      const srcFile = join(absSource, rel)
-      const dstFile = join(isoDir, rel)
+      const srcFile = safeJoin(absSource, rel)
+      const dstFile = safeJoin(isoDir, rel)
+      if (!srcFile || !dstFile) continue
       try {
-        const st = await stat(srcFile)
-        if (!st.isFile() || st.size > MAX_COPY_BYTES) continue
+        const st = await lstat(srcFile)
+        if (!st.isFile()) continue
+        if (st.size > MAX_COPY_BYTES) {
+          const hash = await sha256File(srcFile)
+          skippedLargeFiles.set(rel, {
+            path: rel,
+            sizeBytes: st.size,
+            hash,
+            reason: '未复制 >2MB 原文件进隔离副本，已记录 SHA-256 基线',
+          })
+          continue
+        }
         await mkdir(dirname(dstFile), { recursive: true })
         const buf = await readFile(srcFile)
         await writeFile(dstFile, buf)
@@ -403,17 +275,39 @@ export class WorkspaceIsolationManager {
       sourceCwd: absSource,
       effectiveCwd: isoDir,
       baselineHashes,
+      ...(skippedLargeFiles.size ? { skippedLargeFiles } : {}),
     }
     this.handles.set(k, copyHandle)
     return copyHandle
   }
 
-  private async collectGitChanges(handle: IsolationHandle): Promise<GitWorktreeChangeItem[]> {
+  private async collectGitChanges(handle: IsolationHandle) {
     const wtRoot = handle.worktreeRoot ?? handle.effectiveCwd
     if (!existsSync(wtRoot)) return []
     const statusRes = await runGit(wtRoot, ['status', '--porcelain', '-z', '-uall'])
     if (!statusRes.ok) return []
-    return parsePorcelainZ(statusRes.stdout, handle.repoSubdir)
+    return parsePorcelainZ(statusRes.stdout, handle.repoSubdir).filter(
+      (item) =>
+        isPathInSubdir(item.repoRelPath, handle.repoSubdir) &&
+        Boolean(item.displayPath) &&
+        item.displayPath !== '.',
+    )
+  }
+
+  private resolveGitRoots(handle: IsolationHandle): {
+    allowedSourceRoot: string
+    allowedWtRoot: string
+  } | null {
+    const wtRoot = handle.worktreeRoot ?? handle.effectiveCwd
+    const srcRepoRoot = handle.sourceRepoRoot ?? handle.sourceCwd
+    const allowedSourceRoot = handle.repoSubdir
+      ? safeJoin(srcRepoRoot, handle.repoSubdir)
+      : safeJoin(srcRepoRoot, '.')
+    const allowedWtRoot = handle.repoSubdir
+      ? safeJoin(wtRoot, handle.repoSubdir)
+      : safeJoin(wtRoot, '.')
+    if (!allowedSourceRoot || !allowedWtRoot) return null
+    return { allowedSourceRoot, allowedWtRoot }
   }
 
   async computeFileDiff(handle: IsolationHandle): Promise<FileDiffSummary[]> {
@@ -422,8 +316,10 @@ export class WorkspaceIsolationManager {
     }
 
     if (handle.kind === 'git-worktree') {
+      const roots = this.resolveGitRoots(handle)
+      if (!roots) return []
+      const { allowedSourceRoot, allowedWtRoot } = roots
       const wtRoot = handle.worktreeRoot ?? handle.effectiveCwd
-      const srcRepoRoot = handle.sourceRepoRoot ?? handle.sourceCwd
       const dirtyBase = handle.dirtyBaseline
       const changes = await this.collectGitChanges(handle)
       const summaries: FileDiffSummary[] = []
@@ -431,65 +327,52 @@ export class WorkspaceIsolationManager {
 
       for (const item of changes) {
         if (summaries.length >= MAX_DIFF_PREVIEW_FILES) break
+        if (!isPathInSubdir(item.repoRelPath, handle.repoSubdir)) continue
+        if (!item.displayPath || item.displayPath === '.') continue
         seenDirtyPaths.add(item.repoRelPath)
-        if (item.oldRepoRelPath) seenDirtyPaths.add(item.oldRepoRelPath)
+        if (item.oldRepoRelPath && isPathInSubdir(item.oldRepoRelPath, handle.repoSubdir)) {
+          seenDirtyPaths.add(item.oldRepoRelPath)
+        }
 
         const baseEntry = dirtyBase?.get(item.repoRelPath)
         if (baseEntry) {
-          const isoFull = safeJoin(wtRoot, item.repoRelPath)
-          if (item.status === 'deleted') {
-            if (!baseEntry.exists) continue // Unchanged relative to dirty baseline
-            const srcFull = safeJoin(srcRepoRoot, item.repoRelPath)
-            const leftText = srcFull && isRegularFile(srcFull) ? readFileSync(srcFull, 'utf8') : ''
-            const formatted = formatUnifiedPatch(item.displayPath, leftText, '')
-            summaries.push({
-              path: item.displayPath,
-              status: 'deleted',
-              additions: formatted.additions,
-              deletions: formatted.deletions,
-              patch: formatted.patch,
-              truncated: formatted.truncated,
-            })
-          } else if (isoFull && isRegularFile(isoFull)) {
-            const buf = readFileSync(isoFull)
-            const hash = sha256Buffer(buf)
-            if (baseEntry.exists && baseEntry.hash === hash) continue // Unchanged relative to dirty baseline
-            const srcFull = safeJoin(srcRepoRoot, item.repoRelPath)
-            const leftText =
-              baseEntry.exists && srcFull && isRegularFile(srcFull)
-                ? readFileSync(srcFull, 'utf8')
-                : ''
-            const formatted = formatUnifiedPatch(item.displayPath, leftText, buf.toString('utf8'))
-            summaries.push({
-              path: item.displayPath,
-              status: baseEntry.exists ? 'modified' : 'added',
-              additions: formatted.additions,
-              deletions: formatted.deletions,
-              patch: formatted.patch,
-              truncated: formatted.truncated,
-            })
-          }
+          const isoFull = safeJoin(allowedWtRoot, item.displayPath)
+          const srcFull = safeJoin(allowedSourceRoot, item.displayPath)
+          const diffEntry = await formatDirtyFileDiff({
+            displayPath: item.displayPath,
+            baseEntry,
+            isoFull,
+            srcFull,
+            deletedByStatus: item.status === 'deleted',
+          })
+          if (diffEntry) summaries.push(diffEntry)
           continue
         }
 
         if (item.untracked) {
-          const full = safeJoin(wtRoot, item.repoRelPath)
+          const full = safeJoin(allowedWtRoot, item.displayPath)
           if (!full || !isRegularFile(full)) continue
           let content = ''
           let truncated = false
           try {
             const st = statSync(full)
             if (st.size > MAX_COPY_BYTES) {
-              content = `[Binary or large file: ${st.size} bytes]`
+              summaries.push(
+                formatLargeFileDiff({
+                  path: item.displayPath,
+                  status: 'added',
+                  sizeBytes: st.size,
+                  note: '新增大文件 (>2MB)，跳过逐行文本 Diff',
+                }),
+              )
+              continue
+            }
+            const raw = readFileSync(full, 'utf8')
+            if (raw.length > MAX_PATCH_CHARS) {
+              content = raw.slice(0, MAX_PATCH_CHARS)
               truncated = true
             } else {
-              const raw = readFileSync(full, 'utf8')
-              if (raw.length > MAX_PATCH_CHARS) {
-                content = raw.slice(0, MAX_PATCH_CHARS)
-                truncated = true
-              } else {
-                content = raw
-              }
+              content = raw
             }
           } catch {
             continue
@@ -509,8 +392,27 @@ export class WorkspaceIsolationManager {
           continue
         }
 
-        const diffArgs = item.oldRepoRelPath
-          ? ['diff', '-M', 'HEAD', '--', item.oldRepoRelPath, item.repoRelPath]
+        // Guard against symlinks inside effectiveCwd pointing outside allowedWtRoot
+        const checkedIso = safeJoin(allowedWtRoot, item.displayPath)
+        if (!checkedIso) continue
+        const isoSize = isRegularFile(checkedIso) ? statSync(checkedIso).size : 0
+        if (isoSize > MAX_COPY_BYTES) {
+          summaries.push(
+            formatLargeFileDiff({
+              path: item.displayPath,
+              status: item.status,
+              sizeBytes: isoSize,
+              note: '文件体积超过 2MB，跳过逐行文本 Diff',
+            }),
+          )
+          continue
+        }
+        const safeOld =
+          item.oldRepoRelPath && isPathInSubdir(item.oldRepoRelPath, handle.repoSubdir)
+            ? item.oldRepoRelPath
+            : undefined
+        const diffArgs = safeOld
+          ? ['diff', '-M', 'HEAD', '--', safeOld, item.repoRelPath]
           : ['diff', 'HEAD', '--', item.repoRelPath]
         const diffRes = await runGit(wtRoot, diffArgs)
         let patch = diffRes.stdout || ''
@@ -539,112 +441,29 @@ export class WorkspaceIsolationManager {
         for (const [repoRelPath, baseEntry] of dirtyBase.entries()) {
           if (summaries.length >= MAX_DIFF_PREVIEW_FILES) break
           if (seenDirtyPaths.has(repoRelPath)) continue
-          const isoFull = safeJoin(wtRoot, repoRelPath)
-          const isoExists = Boolean(isoFull && isRegularFile(isoFull))
+          if (!isPathInSubdir(repoRelPath, handle.repoSubdir)) continue
           const displayPath = toDisplayPath(repoRelPath, handle.repoSubdir)
-          if (baseEntry.exists && !isoExists) {
-            const srcFull = safeJoin(srcRepoRoot, repoRelPath)
-            const leftText = srcFull && isRegularFile(srcFull) ? readFileSync(srcFull, 'utf8') : ''
-            const formatted = formatUnifiedPatch(displayPath, leftText, '')
-            summaries.push({
-              path: displayPath,
-              status: 'deleted',
-              additions: formatted.additions,
-              deletions: formatted.deletions,
-              patch: formatted.patch,
-              truncated: formatted.truncated,
-            })
-          } else if (!baseEntry.exists && isoExists && isoFull) {
-            const rightText = readFileSync(isoFull, 'utf8')
-            const formatted = formatUnifiedPatch(displayPath, '', rightText)
-            summaries.push({
-              path: displayPath,
-              status: 'added',
-              additions: formatted.additions,
-              deletions: formatted.deletions,
-              patch: formatted.patch,
-              truncated: formatted.truncated,
-            })
-          } else if (baseEntry.exists && isoExists && isoFull) {
-            const buf = readFileSync(isoFull)
-            if (sha256Buffer(buf) !== baseEntry.hash) {
-              const srcFull = safeJoin(srcRepoRoot, repoRelPath)
-              const leftText =
-                srcFull && isRegularFile(srcFull) ? readFileSync(srcFull, 'utf8') : ''
-              const formatted = formatUnifiedPatch(displayPath, leftText, buf.toString('utf8'))
-              summaries.push({
-                path: displayPath,
-                status: 'modified',
-                additions: formatted.additions,
-                deletions: formatted.deletions,
-                patch: formatted.patch,
-                truncated: formatted.truncated,
-              })
-            }
-          }
+          if (!displayPath || displayPath === '.') continue
+          const isoFull = safeJoin(allowedWtRoot, displayPath)
+          const srcFull = safeJoin(allowedSourceRoot, displayPath)
+          const diffEntry = await formatDirtyFileDiff({
+            displayPath,
+            baseEntry,
+            isoFull,
+            srcFull,
+          })
+          if (diffEntry) summaries.push(diffEntry)
         }
       }
       return summaries
     }
 
-    // temp-copy diff against baselineHashes & sourceCwd
-    const baseline = handle.baselineHashes ?? new Map<string, string>()
-    const currentFiles = new Set(walkFilesSync(handle.effectiveCwd))
-    const summaries: FileDiffSummary[] = []
-
-    for (const rel of currentFiles) {
-      if (summaries.length >= MAX_DIFF_PREVIEW_FILES) break
-      const isoFile = join(handle.effectiveCwd, rel)
-      if (!isRegularFile(isoFile)) continue
-      const buf = readFileSync(isoFile)
-      const hash = sha256Buffer(buf)
-      const prevHash = baseline.get(rel)
-
-      if (!prevHash) {
-        const rightText = buf.toString('utf8')
-        const formatted = formatUnifiedPatch(rel, '', rightText)
-        summaries.push({
-          path: rel,
-          status: 'added',
-          additions: formatted.additions,
-          deletions: formatted.deletions,
-          patch: formatted.patch,
-          truncated: formatted.truncated,
-        })
-      } else if (prevHash !== hash) {
-        const srcFile = safeJoin(handle.sourceCwd, rel)
-        const leftText = srcFile && isRegularFile(srcFile) ? readFileSync(srcFile, 'utf8') : ''
-        const rightText = buf.toString('utf8')
-        const formatted = formatUnifiedPatch(rel, leftText, rightText)
-        summaries.push({
-          path: rel,
-          status: 'modified',
-          additions: formatted.additions,
-          deletions: formatted.deletions,
-          patch: formatted.patch,
-          truncated: formatted.truncated,
-        })
-      }
-    }
-
-    for (const rel of baseline.keys()) {
-      if (summaries.length >= MAX_DIFF_PREVIEW_FILES) break
-      if (!currentFiles.has(rel)) {
-        const srcFile = safeJoin(handle.sourceCwd, rel)
-        const leftText = srcFile && isRegularFile(srcFile) ? readFileSync(srcFile, 'utf8') : ''
-        const formatted = formatUnifiedPatch(rel, leftText, '')
-        summaries.push({
-          path: rel,
-          status: 'deleted',
-          additions: formatted.additions,
-          deletions: formatted.deletions,
-          patch: formatted.patch,
-          truncated: formatted.truncated,
-        })
-      }
-    }
-
-    return summaries.sort((a, b) => a.path.localeCompare(b.path))
+    return await computeTempCopyDiff({
+      sourceCwd: handle.sourceCwd,
+      effectiveCwd: handle.effectiveCwd,
+      baselineHashes: handle.baselineHashes,
+      skippedLargeFiles: handle.skippedLargeFiles,
+    })
   }
 
   async applyToSource(handle: IsolationHandle): Promise<{ appliedFiles: string[] }> {
@@ -653,33 +472,41 @@ export class WorkspaceIsolationManager {
     }
 
     if (handle.kind === 'git-worktree') {
-      const wtRoot = handle.worktreeRoot ?? handle.effectiveCwd
-      const srcRepoRoot = handle.sourceRepoRoot ?? handle.sourceCwd
+      const roots = this.resolveGitRoots(handle)
+      if (!roots) return { appliedFiles: [] }
+      const { allowedSourceRoot, allowedWtRoot } = roots
       const dirtyBase = handle.dirtyBaseline
-      // Collect ALL changed files without any 60-file slice truncation
       const changes = await this.collectGitChanges(handle)
       const appliedFiles: string[] = []
       const seenDirtyPaths = new Set<string>()
 
       for (const item of changes) {
+        if (!isPathInSubdir(item.repoRelPath, handle.repoSubdir)) continue
+        if (!item.displayPath || item.displayPath === '.') continue
         seenDirtyPaths.add(item.repoRelPath)
-        if (item.oldRepoRelPath) seenDirtyPaths.add(item.oldRepoRelPath)
+        if (item.oldRepoRelPath && isPathInSubdir(item.oldRepoRelPath, handle.repoSubdir)) {
+          seenDirtyPaths.add(item.oldRepoRelPath)
+        }
 
         const baseEntry = dirtyBase?.get(item.repoRelPath)
         if (baseEntry) {
-          const targetPath = safeJoin(srcRepoRoot, item.repoRelPath)
-          const srcPath = safeJoin(wtRoot, item.repoRelPath)
+          const targetPath = safeJoin(allowedSourceRoot, item.displayPath)
+          const srcPath = safeJoin(allowedWtRoot, item.displayPath)
           if (!targetPath) continue
           if (item.status === 'deleted') {
             if (!baseEntry.exists) continue
+            if (baseEntry.skippedLarge && !baseEntry.isoBaselineHash) continue
             if (isRegularFile(targetPath)) {
               unlinkSync(targetPath)
               appliedFiles.push(item.displayPath)
             }
             dirtyBase!.set(item.repoRelPath, { exists: false })
           } else if (srcPath && isRegularFile(srcPath)) {
-            const buf = readFileSync(srcPath)
-            const hash = sha256Buffer(buf)
+            const stSize = statSync(srcPath).size
+            const hash = stSize > MAX_COPY_BYTES ? await sha256File(srcPath) : sha256Buffer(readFileSync(srcPath))
+            if (baseEntry.skippedLarge && baseEntry.isoBaselineHash && hash === baseEntry.isoBaselineHash) {
+              continue
+            }
             if (baseEntry.exists && baseEntry.hash === hash) continue
             mkdirSync(dirname(targetPath), { recursive: true })
             copyFileSync(srcPath, targetPath)
@@ -689,15 +516,20 @@ export class WorkspaceIsolationManager {
           continue
         }
 
-        if (item.oldRepoRelPath && item.oldRepoRelPath !== item.repoRelPath) {
-          const oldTarget = safeJoin(srcRepoRoot, item.oldRepoRelPath)
+        if (
+          item.oldRepoRelPath &&
+          item.oldRepoRelPath !== item.repoRelPath &&
+          isPathInSubdir(item.oldRepoRelPath, handle.repoSubdir)
+        ) {
+          const oldDisplay = toDisplayPath(item.oldRepoRelPath, handle.repoSubdir)
+          const oldTarget = oldDisplay !== '.' ? safeJoin(allowedSourceRoot, oldDisplay) : null
           if (oldTarget && isRegularFile(oldTarget)) {
             unlinkSync(oldTarget)
           }
         }
 
-        const targetPath = safeJoin(srcRepoRoot, item.repoRelPath)
-        const srcPath = safeJoin(wtRoot, item.repoRelPath)
+        const targetPath = safeJoin(allowedSourceRoot, item.displayPath)
+        const srcPath = safeJoin(allowedWtRoot, item.displayPath)
         if (!targetPath) continue
 
         if (item.status === 'deleted') {
@@ -715,26 +547,33 @@ export class WorkspaceIsolationManager {
       if (dirtyBase?.size) {
         for (const [repoRelPath, baseEntry] of dirtyBase.entries()) {
           if (seenDirtyPaths.has(repoRelPath)) continue
-          const targetPath = safeJoin(srcRepoRoot, repoRelPath)
-          const srcPath = safeJoin(wtRoot, repoRelPath)
+          if (!isPathInSubdir(repoRelPath, handle.repoSubdir)) continue
+          const displayPath = toDisplayPath(repoRelPath, handle.repoSubdir)
+          if (!displayPath || displayPath === '.') continue
+          const targetPath = safeJoin(allowedSourceRoot, displayPath)
+          const srcPath = safeJoin(allowedWtRoot, displayPath)
           if (!targetPath) continue
           const isoExists = Boolean(srcPath && isRegularFile(srcPath))
-          const displayPath = toDisplayPath(repoRelPath, handle.repoSubdir)
           if (baseEntry.exists && !isoExists) {
+            if (baseEntry.skippedLarge && !baseEntry.isoBaselineHash) continue
             if (isRegularFile(targetPath)) {
               unlinkSync(targetPath)
               appliedFiles.push(displayPath)
             }
             dirtyBase.set(repoRelPath, { exists: false })
           } else if (!baseEntry.exists && isoExists && srcPath) {
-            const buf = readFileSync(srcPath)
+            const stSize = statSync(srcPath).size
+            const hash = stSize > MAX_COPY_BYTES ? await sha256File(srcPath) : sha256Buffer(readFileSync(srcPath))
             mkdirSync(dirname(targetPath), { recursive: true })
             copyFileSync(srcPath, targetPath)
-            dirtyBase.set(repoRelPath, { exists: true, hash: sha256Buffer(buf) })
+            dirtyBase.set(repoRelPath, { exists: true, hash })
             appliedFiles.push(displayPath)
           } else if (baseEntry.exists && isoExists && srcPath) {
-            const buf = readFileSync(srcPath)
-            const hash = sha256Buffer(buf)
+            const stSize = statSync(srcPath).size
+            const hash = stSize > MAX_COPY_BYTES ? await sha256File(srcPath) : sha256Buffer(readFileSync(srcPath))
+            if (baseEntry.skippedLarge && baseEntry.isoBaselineHash && hash === baseEntry.isoBaselineHash) {
+              continue
+            }
             if (hash !== baseEntry.hash) {
               mkdirSync(dirname(targetPath), { recursive: true })
               copyFileSync(srcPath, targetPath)
@@ -748,39 +587,14 @@ export class WorkspaceIsolationManager {
       return { appliedFiles }
     }
 
-    // temp-copy: apply ALL added/modified/deleted files without truncation & refresh baselineHashes
-    const baseline = handle.baselineHashes ?? new Map<string, string>()
-    const currentFiles = new Set(walkFilesSync(handle.effectiveCwd))
-    const appliedFiles: string[] = []
-
-    for (const rel of currentFiles) {
-      const isoFile = safeJoin(handle.effectiveCwd, rel)
-      const targetPath = safeJoin(handle.sourceCwd, rel)
-      if (!isoFile || !targetPath || !isRegularFile(isoFile)) continue
-      const buf = readFileSync(isoFile)
-      const hash = sha256Buffer(buf)
-      const prevHash = baseline.get(rel)
-      if (!prevHash || prevHash !== hash) {
-        mkdirSync(dirname(targetPath), { recursive: true })
-        copyFileSync(isoFile, targetPath)
-        baseline.set(rel, hash)
-        appliedFiles.push(rel)
-      }
-    }
-
-    for (const rel of [...baseline.keys()]) {
-      if (!currentFiles.has(rel)) {
-        const targetPath = safeJoin(handle.sourceCwd, rel)
-        if (targetPath && isRegularFile(targetPath)) {
-          unlinkSync(targetPath)
-          appliedFiles.push(rel)
-        }
-        baseline.delete(rel)
-      }
-    }
-
-    handle.baselineHashes = baseline
-    return { appliedFiles }
+    const applied = await applyTempCopyToSource({
+      sourceCwd: handle.sourceCwd,
+      effectiveCwd: handle.effectiveCwd,
+      baselineHashes: handle.baselineHashes,
+      skippedLargeFiles: handle.skippedLargeFiles,
+    })
+    handle.baselineHashes = applied.baselineHashes
+    return { appliedFiles: applied.appliedFiles }
   }
 
   private async cleanupHandle(handle: IsolationHandle): Promise<void> {

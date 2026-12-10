@@ -1,0 +1,123 @@
+{
+  "auditedAt": "2026-12-07T00:45:21.200Z",
+  "repoRoot": "d:\\项目文件\\antigravity\\工作台\\工作台基座",
+  "gitHead": "4fabf3d850246a0c64682dc7b4b55ada8fe6bbcb",
+  "summary": {
+    "errors": 0,
+    "warnings": 12,
+    "infos": 0,
+    "score": 40
+  },
+  "issues": [
+    {
+      "id": "aud_a1373977efc3",
+      "category": "file-size",
+      "severity": "warn",
+      "file": "packages/dsh-bridge/index.js",
+      "title": "Oversized source file (944 lines > 800)",
+      "detail": "packages/dsh-bridge/index.js has 944 lines, increasing context bloat and merge conflict risk.",
+      "suggestion": "Consider splitting packages/dsh-bridge/index.js into smaller focused modules."
+    },
+    {
+      "id": "aud_8eee801c0610",
+      "category": "file-size",
+      "severity": "warn",
+      "file": "plugins/collab-legacy/src/services/collab.ts",
+      "title": "Oversized source file (2254 lines > 800)",
+      "detail": "plugins/collab-legacy/src/services/collab.ts has 2254 lines, increasing context bloat and merge conflict risk.",
+      "suggestion": "Consider splitting plugins/collab-legacy/src/services/collab.ts into smaller focused modules."
+    },
+    {
+      "id": "aud_3dd87e9e8e3a",
+      "category": "file-size",
+      "severity": "warn",
+      "file": "plugins/collab-legacy/test/collab.spec.ts",
+      "title": "Oversized source file (842 lines > 800)",
+      "detail": "plugins/collab-legacy/test/collab.spec.ts has 842 lines, increasing context bloat and merge conflict risk.",
+      "suggestion": "Consider splitting plugins/collab-legacy/test/collab.spec.ts into smaller focused modules."
+    },
+    {
+      "id": "aud_3500ac08ac7e",
+      "category": "file-size",
+      "severity": "warn",
+      "file": "plugins/harness-compare/src/server/db.ts",
+      "title": "Oversized source file (1284 lines > 800)",
+      "detail": "plugins/harness-compare/src/server/db.ts has 1284 lines, increasing context bloat and merge conflict risk.",
+      "suggestion": "Consider splitting plugins/harness-compare/src/server/db.ts into smaller focused modules."
+    },
+    {
+      "id": "aud_8f03c055032e",
+      "category": "file-size",
+      "severity": "warn",
+      "file": "plugins/harness-compare/src/server/engine.ts",
+      "title": "Oversized source file (1157 lines > 800)",
+      "detail": "plugins/harness-compare/src/server/engine.ts has 1157 lines, increasing context bloat and merge conflict risk.",
+      "suggestion": "Consider splitting plugins/harness-compare/src/server/engine.ts into smaller focused modules."
+    },
+    {
+      "id": "aud_5b2c816d32e5",
+      "category": "file-size",
+      "severity": "warn",
+      "file": "plugins/harness-compare/src/server/isolation.ts",
+      "title": "Oversized source file (838 lines > 800)",
+      "detail": "plugins/harness-compare/src/server/isolation.ts has 838 lines, increasing context bloat and merge conflict risk.",
+      "suggestion": "Consider splitting plugins/harness-compare/src/server/isolation.ts into smaller focused modules."
+    },
+    {
+      "id": "aud_7f9327c291ec",
+      "category": "file-size",
+      "severity": "warn",
+      "file": "plugins/harness-compare/src/server/runners/api-harness.ts",
+      "title": "Oversized source file (1997 lines > 800)",
+      "detail": "plugins/harness-compare/src/server/runners/api-harness.ts has 1997 lines, increasing context bloat and merge conflict risk.",
+      "suggestion": "Consider splitting plugins/harness-compare/src/server/runners/api-harness.ts into smaller focused modules."
+    },
+    {
+      "id": "aud_0a8644618b26",
+      "category": "file-size",
+      "severity": "warn",
+      "file": "plugins/harness-compare/src/server/runners/dsh-headless.ts",
+      "title": "Oversized source file (1122 lines > 800)",
+      "detail": "plugins/harness-compare/src/server/runners/dsh-headless.ts has 1122 lines, increasing context bloat and merge conflict risk.",
+      "suggestion": "Consider splitting plugins/harness-compare/src/server/runners/dsh-headless.ts into smaller focused modules."
+    },
+    {
+      "id": "aud_71998e2bad57",
+      "category": "file-size",
+      "severity": "warn",
+      "file": "plugins/harness-compare/src/server/telemetry.ts",
+      "title": "Oversized source file (895 lines > 800)",
+      "detail": "plugins/harness-compare/src/server/telemetry.ts has 895 lines, increasing context bloat and merge conflict risk.",
+      "suggestion": "Consider splitting plugins/harness-compare/src/server/telemetry.ts into smaller focused modules."
+    },
+    {
+      "id": "aud_b4fb09380b4f",
+      "category": "file-size",
+      "severity": "warn",
+      "file": "plugins/harness-compare/test/batch1-regressions.spec.ts",
+      "title": "Oversized source file (1934 lines > 800)",
+      "detail": "plugins/harness-compare/test/batch1-regressions.spec.ts has 1934 lines, increasing context bloat and merge conflict risk.",
+      "suggestion": "Consider splitting plugins/harness-compare/test/batch1-regressions.spec.ts into smaller focused modules."
+    },
+    {
+      "id": "aud_c2f7cbf6ecb3",
+      "category": "file-size",
+      "severity": "warn",
+      "file": "plugins/harness-compare/test/batch2-regressions.spec.ts",
+      "title": "Oversized source file (2172 lines > 800)",
+      "detail": "plugins/harness-compare/test/batch2-regressions.spec.ts has 2172 lines, increasing context bloat and merge conflict risk.",
+      "suggestion": "Consider splitting plugins/harness-compare/test/batch2-regressions.spec.ts into smaller focused modules."
+    },
+    {
+      "id": "aud_8006500339ee",
+      "category": "file-size",
+      "severity": "warn",
+      "file": "plugins/harness-compare/test/harness-compare.spec.ts",
+      "title": "Oversized source file (1061 lines > 800)",
+      "detail": "plugins/harness-compare/test/harness-compare.spec.ts has 1061 lines, increasing context bloat and merge conflict risk.",
+      "suggestion": "Consider splitting plugins/harness-compare/test/harness-compare.spec.ts into smaller focused modules."
+    }
+  ],
+  "reportMarkdownPath": ".devflow/audit/2026-12-07-health.md",
+  "reportJsonPath": ".devflow/audit/2026-12-07-health.json"
+}

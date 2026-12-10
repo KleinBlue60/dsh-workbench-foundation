@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, nextTick, onMounted, ref } from 'vue'
 import { Bookmark, EyeOff, History, Play, Trash2, X } from 'lucide-vue-next'
 import type { CompareSession, PromptPreset } from '../types.js'
 
@@ -20,6 +20,11 @@ const emit = defineEmits<{
 
 const tab = ref<'sessions' | 'presets'>('sessions')
 const query = ref('')
+const closeBtnRef = ref<HTMLButtonElement | null>(null)
+
+onMounted(() => {
+  void nextTick(() => closeBtnRef.value?.focus())
+})
 
 const filteredSessions = computed(() => {
   const q = query.value.trim().toLowerCase()
@@ -31,20 +36,42 @@ const filteredSessions = computed(() => {
 </script>
 
 <template>
-  <div class="hc-left-backdrop" @click.self="emit('close')">
-    <aside class="hc-left-drawer dsh-card">
+  <div
+    id="hc-history-backdrop"
+    class="hc-left-backdrop"
+    data-testid="hc-history-backdrop"
+    @click.self="emit('close')"
+  >
+    <aside
+      class="hc-left-drawer dsh-card"
+      role="dialog"
+      aria-modal="true"
+      aria-label="会话历史与复测模板"
+      tabindex="-1"
+      data-testid="hc-history-drawer"
+    >
       <header class="hc-drawer-head">
         <div class="hc-tabs">
-          <button class="hc-tab" :data-active="tab === 'sessions'" @click="tab = 'sessions'">
+          <button type="button" class="hc-tab" :data-active="tab === 'sessions'" @click="tab = 'sessions'">
             <History :size="13" />
             <span>对比会话 ({{ sessions.length }})</span>
           </button>
-          <button class="hc-tab" :data-active="tab === 'presets'" @click="tab = 'presets'">
+          <button type="button" class="hc-tab" :data-active="tab === 'presets'" @click="tab = 'presets'">
             <Bookmark :size="13" />
             <span>复测模板 ({{ presets.length }})</span>
           </button>
         </div>
-        <button class="icon-btn" @click="emit('close')"><X :size="14" /></button>
+        <button
+          ref="closeBtnRef"
+          type="button"
+          class="icon-btn"
+          data-testid="hc-history-close"
+          aria-label="关闭历史抽屉"
+          title="关闭历史抽屉 (Esc)"
+          @click="emit('close')"
+        >
+          <X :size="14" />
+        </button>
       </header>
 
       <div v-if="tab === 'sessions'" class="hc-drawer-body">
@@ -118,8 +145,8 @@ const filteredSessions = computed(() => {
 .hc-left-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 35;
-  background: rgba(0, 0, 0, 0.35);
+  z-index: 60;
+  background: rgba(15, 23, 42, 0.38);
   display: flex;
 }
 

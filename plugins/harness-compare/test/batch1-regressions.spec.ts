@@ -1879,7 +1879,10 @@ describe('Batch 1 Regressions — Privacy, Orphan Recovery, Concurrency Mutex & 
         emptyKeyErr: string
         hasPlaintextHint: boolean
       }>(`(async () => {
-        const provBtn = [...document.querySelectorAll('button')].find(b => b.textContent?.includes('渠道'));
+        const moreBtn = document.querySelector('[data-testid="hc-btn-more"]');
+        moreBtn?.click();
+        await new Promise(r => setTimeout(r, 50));
+        const provBtn = document.querySelector('[data-testid="hc-btn-providers"]');
         provBtn?.click();
         await new Promise(r => setTimeout(r, 100));
         const saveBtn = [...document.querySelectorAll('.hc-modal button')].find(b => b.textContent?.includes('保存并注册渠道'));

@@ -187,12 +187,17 @@ export async function apply(ctx: Context, config: PluginCompareConfig) {
 
   // Cleanup active processes & isolated temp worktrees on plugin disable/reload
   ctx.effect(() => () => {
-    if (config.autoCleanupTempWorktrees) {
-      void engine.dispose()
-    } else {
-      engine.abort({})
-    }
+    return engine.dispose(Boolean(config.autoCleanupTempWorktrees)).catch((err) => {
+      ctx.workbenchLogger.warn('harness-compare', 'Error during harness-compare dispose', {
+        error: err instanceof Error ? err.message : String(err),
+      })
+    })
   }, 'harness-compare.dispose()')
+
+  ctx.workbenchLogger.info('harness-compare', 'Plugin initialized', {
+    defaultEngine: config.defaultEngine,
+    defaultIsolationMode: config.defaultIsolationMode,
+  })
 
   /* ------------------------------------------------------------------ Reversible HTTP Routes */
 
@@ -532,10 +537,18 @@ export async function apply(ctx: Context, config: PluginCompareConfig) {
     async ({ sessionId, columnId }) => {
       const handle = isolation.getHandle(sessionId, columnId)
       if (!handle || handle.kind === 'direct') {
-        return { kind: 'direct', files: [] }
+        return { kind: 'direct', files: [], skippedLargeFiles: [] }
       }
       const files = await isolation.computeFileDiff(handle)
-      return { kind: handle.kind, effectiveCwd: handle.effectiveCwd, files }
+      const skippedLargeFiles = handle.skippedLargeFiles
+        ? [...handle.skippedLargeFiles.values()]
+        : []
+      return {
+        kind: handle.kind,
+        effectiveCwd: handle.effectiveCwd,
+        files,
+        skippedLargeFiles,
+      }
     },
   )
 

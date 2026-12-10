@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useWorkbench } from '@workbench/client-sdk'
 import { BookmarkPlus, Database, FileText, Image, Paperclip, Send, Square, X } from 'lucide-vue-next'
 import type { AttachmentItem, ColumnConfig, PromptPreset } from '../types.js'
@@ -34,7 +34,32 @@ const fileRelPath = ref('')
 const memQuery = ref('')
 const memHits = ref<Array<{ id: string; title: string; summary: string }>>([])
 const imageInputRef = ref<HTMLInputElement | null>(null)
+const addWrapRef = ref<HTMLElement | null>(null)
+const addBtnRef = ref<HTMLButtonElement | null>(null)
 const isComposing = ref(false)
+
+const onDocPointerDown = (ev: MouseEvent) => {
+  if (!addMenuOpen.value) return
+  const target = ev.target as Node | null
+  if (addWrapRef.value && target && !addWrapRef.value.contains(target)) {
+    addMenuOpen.value = false
+  }
+}
+
+onMounted(() => {
+  document.addEventListener('mousedown', onDocPointerDown)
+})
+
+onBeforeUnmount(() => {
+  document.removeEventListener('mousedown', onDocPointerDown)
+})
+
+const closePopoverIfOpen = (): boolean => {
+  if (!addMenuOpen.value) return false
+  addMenuOpen.value = false
+  addBtnRef.value?.focus()
+  return true
+}
 
 const duplicateModelIds = computed(() => {
   const counts = new Map<string, number>()
@@ -170,7 +195,7 @@ const setDraftPrompt = (text: string) => {
   prompt.value = text
 }
 
-defineExpose({ setDraftPrompt })
+defineExpose({ setDraftPrompt, closePopoverIfOpen })
 </script>
 
 <template>
@@ -206,13 +231,26 @@ defineExpose({ setDraftPrompt })
             </option>
           </select>
 
-          <div class="hc-add-wrap">
-            <button class="dsh-btn dsh-btn-sm" @click="addMenuOpen = !addMenuOpen">
+          <div ref="addWrapRef" class="hc-add-wrap">
+            <button
+              ref="addBtnRef"
+              type="button"
+              class="dsh-btn dsh-btn-sm"
+              data-testid="hc-composer-add-btn"
+              :aria-expanded="addMenuOpen"
+              aria-controls="hc-add-popover"
+              @click="addMenuOpen = !addMenuOpen"
+            >
               <Paperclip :size="12" />
               <span>Add +</span>
             </button>
 
-            <div v-if="addMenuOpen" class="hc-add-popover dsh-card">
+            <div
+              v-if="addMenuOpen"
+              id="hc-add-popover"
+              class="hc-add-popover dsh-card"
+              data-testid="hc-add-popover"
+            >
               <div class="hc-pop-section">
                 <div class="hc-pop-title"><FileText :size="12" /> 附加项目文件 ({{ cwd }})</div>
                 <div class="hc-pop-row">
@@ -238,6 +276,7 @@ defineExpose({ setDraftPrompt })
                   ref="imageInputRef"
                   type="file"
                   accept="image/*"
+                  data-testid="hc-composer-file-input"
                   style="display: none"
                   @change="onPickImage"
                 />
@@ -331,12 +370,12 @@ defineExpose({ setDraftPrompt })
 
 <style scoped>
 .hc-composer-float {
-  position: sticky;
-  bottom: 12px;
+  flex-shrink: 0;
+  position: relative;
   z-index: 6;
   display: flex;
   justify-content: center;
-  padding: 0 16px;
+  padding: 6px 16px 12px;
   pointer-events: none;
 }
 

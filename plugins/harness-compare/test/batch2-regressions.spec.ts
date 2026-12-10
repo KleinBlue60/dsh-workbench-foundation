@@ -1741,7 +1741,7 @@ describe('Batch 2 Regressions — Retry Deduplication, Blind Masking, WS Lifecyc
 
       // Select our pre-created uiSess via History drawer so we are on deterministic session
       await evalJs(`(async () => {
-        const histBtn = [...document.querySelectorAll('.hc-topbar button')].find(b => b.textContent?.includes('历史'));
+        const histBtn = document.querySelector('[data-testid="hc-btn-history"]');
         histBtn?.click();
         await new Promise(r => setTimeout(r, 100));
         const item = [...document.querySelectorAll('.hc-left-drawer .hc-item')].find(el => el.textContent?.includes('浏览器全链路实测会话'));
@@ -1760,7 +1760,7 @@ describe('Batch 2 Regressions — Retry Deduplication, Blind Masking, WS Lifecyc
         addColTitle: string
       }>(`(() => {
         const dshContent = document.querySelector('.dsh-content');
-        const addColBtn = [...document.querySelectorAll('.hc-topbar button')].find(b => b.textContent?.includes('+ 栏'));
+        const addColBtn = document.querySelector('[data-testid="hc-btn-add-col"]');
         return {
           statsOpenOnLoad: Boolean(document.querySelector('.hc-stats-drawer')),
           dshOverflowY: dshContent ? getComputedStyle(dshContent).overflowY : '',
@@ -1773,44 +1773,60 @@ describe('Batch 2 Regressions — Retry Deduplication, Blind Masking, WS Lifecyc
       expect(layoutCheck.dshScrollOverflow).toBeLessThanOrEqual(0)
       expect(layoutCheck.addColTitle).toContain('最多 3 栏')
 
-      // 2) ExperimentControlPanel bounded height + presetId preserved on no-op blur + unblurred edit flushed on Send!
+      // 2) ExperimentControlPanel right slide-over drawer (no vertical squeeze!) + presetId preserved on no-op blur + unblurred edit flushed on Send!
       const expLayout = await evalJs<{
-        panelHeight: number
-        columnsHeight: number
+        drawerRole: string
+        drawerAriaModal: string
+        drawerWidth: number
+        drawerHeight: number
+        viewportHeight: number
+        columnsHeightBefore: number
+        columnsHeightAfter: number
         presetAfterNoopBlur: string
       }>(`(async () => {
-        const expBtn = [...document.querySelectorAll('.hc-topbar button')].find(b => b.textContent?.includes('实验控制'));
+        const columnsHeightBefore = document.querySelector('.hc-columns-grid').getBoundingClientRect().height;
+        const expBtn = document.querySelector('[data-testid="hc-btn-experiment"]');
         expBtn?.click();
         await new Promise(r => setTimeout(r, 80));
 
-        // Enable structured output switch (second switch in panel)
-        const switches = [...document.querySelectorAll('.hc-exp-panel .dsh-switch')];
-        switches[1]?.click();
+        // Enable structured output switch via stable data-testid
+        const structuredSwitch = document.querySelector('[data-testid="hc-switch-structured"]');
+        structuredSwitch?.click();
         await new Promise(r => setTimeout(r, 120));
 
         // Focus & blur JSON Schema textarea WITHOUT editing -> presetId MUST stay 'generic-analysis'
-        const schemaTa = document.querySelector('.hc-exp-panel textarea.dsh-mono');
+        const schemaTa = document.querySelector('[data-testid="hc-textarea-json-schema"]');
         schemaTa?.dispatchEvent(new Event('focus'));
         schemaTa?.dispatchEvent(new Event('blur'));
         await new Promise(r => setTimeout(r, 120));
 
-        const selects = [...document.querySelectorAll('.hc-exp-panel .hc-so-controls select')];
-        const presetVal = selects[1]?.value || '';
+        const presetSelect = document.querySelector('[data-testid="hc-select-so-preset"]');
+        const presetVal = presetSelect?.value || '';
 
         // Turn structured output back off so iso-writer-model can run tools freely
-        switches[1]?.click();
+        structuredSwitch?.click();
         await new Promise(r => setTimeout(r, 80));
 
-        const panelRect = document.querySelector('.hc-exp-panel').getBoundingClientRect();
+        const drawerEl = document.querySelector('[data-testid="hc-experiment-drawer"]');
+        const drawerRect = drawerEl.getBoundingClientRect();
         const colsRect = document.querySelector('.hc-columns-grid').getBoundingClientRect();
         return {
-          panelHeight: panelRect.height,
-          columnsHeight: colsRect.height,
+          drawerRole: drawerEl.getAttribute('role') || '',
+          drawerAriaModal: drawerEl.getAttribute('aria-modal') || '',
+          drawerWidth: drawerRect.width,
+          drawerHeight: drawerRect.height,
+          viewportHeight: window.innerHeight,
+          columnsHeightBefore,
+          columnsHeightAfter: colsRect.height,
           presetAfterNoopBlur: presetVal,
         };
       })()`)
-      expect(expLayout.panelHeight).toBeLessThanOrEqual(225)
-      expect(expLayout.columnsHeight).toBeGreaterThan(315)
+      expect(expLayout.drawerRole).toBe('dialog')
+      expect(expLayout.drawerAriaModal).toBe('true')
+      expect(expLayout.drawerWidth).toBeLessThanOrEqual(420)
+      expect(expLayout.drawerHeight).toBeGreaterThanOrEqual(expLayout.viewportHeight - 2)
+      expect(expLayout.columnsHeightAfter).toBe(expLayout.columnsHeightBefore)
+      expect(expLayout.columnsHeightAfter).toBeGreaterThan(315)
       expect(expLayout.presetAfterNoopBlur).toBe('generic-analysis')
 
       // Type into sharedSystemPrompt WITHOUT blurring, click Temperature '0' button inside ExperimentControlPanel
@@ -1822,13 +1838,13 @@ describe('Batch 2 Regressions — Retry Deduplication, Blind Masking, WS Lifecyc
         compTa.dispatchEvent(new Event('input', { bubbles: true }));
         await Promise.resolve();
 
-        const sysTa = [...document.querySelectorAll('.hc-exp-panel textarea')].pop();
+        const sysTa = document.querySelector('[data-testid="hc-textarea-shared-system-prompt"]');
         sysTa.focus();
         sysTa.value = 'UNBLURRED_SHARED_SYSTEM_PROMPT_OK';
         sysTa.dispatchEvent(new Event('input', { bubbles: true }));
 
         // Click Temperature '0' button inside ExperimentControlPanel while sysTa is still unblurred!
-        const tempZeroBtn = [...document.querySelectorAll('.hc-exp-panel .hc-temp-row button')].find(b => b.textContent?.trim() === '0');
+        const tempZeroBtn = document.querySelector('[data-testid="hc-temp-btn-0"]');
         tempZeroBtn?.click();
 
         // Also edit sysTa further WITHOUT blurring and click Send directly!
@@ -1841,8 +1857,8 @@ describe('Batch 2 Regressions — Retry Deduplication, Blind Masking, WS Lifecyc
       // Wait for both UI columns to finish running
       for (let i = 0; i < 60; i += 1) {
         const done = await evalJs<boolean>(`(() => {
-          const badges = [...document.querySelectorAll('.hc-col-meta .dsh-badge')].map(el => el.textContent?.trim());
-          return badges.filter(t => t === '完成').length >= 2;
+          const badges = [...document.querySelectorAll('[data-testid="hc-col-status-badge"]')].map(el => el.getAttribute('data-status'));
+          return badges.filter(s => s === 'completed').length >= 2;
         })()`)
         if (done) break
         await new Promise((r) => setTimeout(r, 100))
@@ -1863,10 +1879,13 @@ describe('Batch 2 Regressions — Retry Deduplication, Blind Masking, WS Lifecyc
       // 4) Proportional scroll sync across columns with different scrollHeights
       const scrollSyncRatio = await evalJs<number>(`(async () => {
         const bodies = [...document.querySelectorAll('.hc-col-body')];
-        // Artificially pad column 1 to be much taller than column 0 if needed
+        // Artificially constrain both column scroll containers and pad column 1 to be much taller than column 0
+        bodies[0].style.flex = 'none';
         bodies[0].style.height = '160px';
+        bodies[1].style.flex = 'none';
         bodies[1].style.height = '160px';
         const spacer = document.createElement('div');
+        spacer.style.flexShrink = '0';
         spacer.style.height = '800px';
         bodies[1].appendChild(spacer);
 
@@ -1882,7 +1901,7 @@ describe('Batch 2 Regressions — Retry Deduplication, Blind Masking, WS Lifecyc
 
       // 5) Apply winner isolation confirmation dialog: cancel keeps source untouched, confirm applies!
       await evalJs(`(async () => {
-        const statsBtn = [...document.querySelectorAll('.hc-topbar button')].find(b => b.textContent?.includes('统计'));
+        const statsBtn = document.querySelector('[data-testid="hc-btn-stats"]');
         statsBtn?.click();
         await new Promise(r => setTimeout(r, 80));
         const verdictTab = [...document.querySelectorAll('.hc-stats-drawer .hc-tab')].find(b => b.textContent?.includes('裁决与记忆'));
@@ -1919,7 +1938,10 @@ describe('Batch 2 Regressions — Retry Deduplication, Blind Masking, WS Lifecyc
 
       // 6) Blind Mode in DiffModal + single-column targeted Turn 2 ('ui_col_b' = index 1 -> MUST be '候选 B', never '候选 A'!)
       await evalJs(`(async () => {
-        const blindBtn = [...document.querySelectorAll('.hc-topbar button')].find(b => b.textContent?.includes('盲测'));
+        const moreBtn = document.querySelector('[data-testid="hc-btn-more"]');
+        moreBtn?.click();
+        await new Promise(r => setTimeout(r, 50));
+        const blindBtn = document.querySelector('[data-testid="hc-btn-blind"]');
         blindBtn?.click();
         await new Promise(r => setTimeout(r, 120));
 
@@ -1953,7 +1975,7 @@ describe('Batch 2 Regressions — Retry Deduplication, Blind Masking, WS Lifecyc
       })()`)
 
       for (let i = 0; i < 40; i += 1) {
-        const running = await evalJs<boolean>(`Boolean(document.querySelector('.hc-streaming-hint'))`)
+        const running = await evalJs<boolean>(`Boolean(document.querySelector('[data-testid="hc-streaming-hint"]'))`)
         if (!running && i > 3) break
         await new Promise((r) => setTimeout(r, 100))
       }
@@ -2004,19 +2026,24 @@ describe('Batch 2 Regressions — Retry Deduplication, Blind Masking, WS Lifecyc
         };
 
         try {
-          // Click MD and JSON export buttons
-          const mdBtn = document.querySelector('button[data-export-format="md"]');
-          const jsonBtn = document.querySelector('button[data-export-format="json"]');
+          // Click MD and JSON export buttons via 更多 ▾ menu
+          const moreBtn = document.querySelector('[data-testid="hc-btn-more"]');
+          moreBtn?.click();
+          await new Promise(r => setTimeout(r, 50));
+          const mdBtn = document.querySelector('[data-testid="hc-export-md"]');
           mdBtn?.click();
           await new Promise(r => setTimeout(r, 150));
+          moreBtn?.click();
+          await new Promise(r => setTimeout(r, 50));
+          const jsonBtn = document.querySelector('[data-testid="hc-export-json"]');
           jsonBtn?.click();
           await new Promise(r => setTimeout(r, 150));
 
           // Open Add+ popover and dispatch a >5MB (5.5MB) image File
-          const addBtn = [...document.querySelectorAll('.hc-add-wrap button')].find(b => b.textContent?.includes('Add +'));
+          const addBtn = document.querySelector('[data-testid="hc-composer-add-btn"]');
           addBtn?.click();
           await new Promise(r => setTimeout(r, 60));
-          const fileInput = document.querySelector('.hc-add-popover input[type="file"]');
+          const fileInput = document.querySelector('[data-testid="hc-composer-file-input"]');
           const bigFile = new File([new Uint8Array(5.5 * 1024 * 1024)], 'huge.png', { type: 'image/png' });
           const dt = new DataTransfer();
           dt.items.add(bigFile);
@@ -2041,21 +2068,24 @@ describe('Batch 2 Regressions — Retry Deduplication, Blind Masking, WS Lifecyc
 
       // 8) Reveal blind mode -> rapid simultaneous updateColumn edits (no lost updates) + same-model disambiguation
       await evalJs(`(async () => {
-        const blindBtn = [...document.querySelectorAll('.hc-topbar button')].find(b => b.textContent?.includes('盲测中'));
+        const moreBtn = document.querySelector('[data-testid="hc-btn-more"]');
+        moreBtn?.click();
+        await new Promise(r => setTimeout(r, 50));
+        const blindBtn = document.querySelector('[data-testid="hc-btn-blind"]');
         blindBtn?.click();
         await new Promise(r => setTimeout(r, 120));
 
         // Open override panels on BOTH columns and fire two simultaneous updateColumn changes in the same tick!
-        const sliderBtns = [...document.querySelectorAll('.hc-col-actions button[title*="单栏参数覆写"]')];
+        const sliderBtns = [...document.querySelectorAll('[data-testid="hc-col-override-btn"]')];
         sliderBtns[0]?.click();
         sliderBtns[1]?.click();
         await Promise.resolve();
 
         // Set Column B to the exact same model as Column A AND set Column A reasoningEffort='low' simultaneously!
-        const modelSelects = [...document.querySelectorAll('.hc-model-select')];
+        const modelSelects = [...document.querySelectorAll('[data-testid="hc-col-model-select"]')];
         const colBModelSelect = modelSelects[1];
         colBModelSelect.value = modelSelects[0].value;
-        const ovEffortSelectA = document.querySelectorAll('.hc-override-box')[0].querySelectorAll('select')[1];
+        const ovEffortSelectA = document.querySelectorAll('[data-testid="hc-col-override-box"]')[0].querySelector('[data-testid="hc-ov-effort"]');
         ovEffortSelectA.value = 'low';
 
         // Fire both in the exact same synchronous turn!
@@ -2069,7 +2099,7 @@ describe('Batch 2 Regressions — Retry Deduplication, Blind Masking, WS Lifecyc
       expect(afterRapidCols.session.columns[1].modelId).toBe('md-code-model')
 
       const dupColBadges = await evalJs<string[]>(`
-        [...document.querySelectorAll('.hc-col-meta .dsh-badge')].map(el => el.textContent?.trim() || '')
+        [...document.querySelectorAll('[data-testid="hc-col-dup-badge"]')].map(el => el.textContent?.trim() || '')
       `)
       expect(dupColBadges).toContain('栏 A')
       expect(dupColBadges).toContain('栏 B')
@@ -2091,7 +2121,7 @@ describe('Batch 2 Regressions — Retry Deduplication, Blind Masking, WS Lifecyc
         const draftTitleBefore = titleInput?.value || '';
 
         // Add 3rd column (up to maxColumns=3) -> must clear stale memory draft on column change!
-        const addColBtn = [...document.querySelectorAll('.hc-topbar button')].find(b => b.textContent?.includes('+ 栏'));
+        const addColBtn = document.querySelector('[data-testid="hc-btn-add-col"]');
         addColBtn?.click();
         await new Promise(r => setTimeout(r, 120));
         const draftTitleAfterColAdd = titleInput?.value || '';
@@ -2100,7 +2130,7 @@ describe('Batch 2 Regressions — Retry Deduplication, Blind Masking, WS Lifecyc
         genBtn?.click();
         await new Promise(r => setTimeout(r, 150));
 
-        const newBtn = [...document.querySelectorAll('.hc-topbar button')].find(b => b.textContent?.includes('新对比'));
+        const newBtn = document.querySelector('[data-testid="hc-btn-new-session"]');
         newBtn?.click();
         await new Promise(r => setTimeout(r, 200));
 

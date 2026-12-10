@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, nextTick, onMounted, ref } from 'vue'
 import { AlertTriangle, CheckCircle2, RefreshCw, Server, Trash2, X, XCircle } from 'lucide-vue-next'
 import type { ProviderSaveInput, PublicProviderProfile } from '../types.js'
 
@@ -29,6 +29,11 @@ const formError = ref('')
 const testResult = ref<Record<string, { ok: boolean; detail: string }>>({})
 const testingIds = ref<Record<string, boolean>>({})
 const busy = ref(false)
+const closeBtnRef = ref<HTMLButtonElement | null>(null)
+
+onMounted(() => {
+  void nextTick(() => closeBtnRef.value?.focus())
+})
 
 const editingProvider = computed(() =>
   editingId.value ? props.providers.find((p) => p.id === editingId.value) : undefined,
@@ -142,14 +147,33 @@ const runTest = async (id: string) => {
 </script>
 
 <template>
-  <div class="hc-modal-backdrop" @click.self="emit('close')">
-    <div class="hc-modal dsh-card">
+  <div
+    class="hc-modal-backdrop"
+    data-testid="hc-providers-backdrop"
+    @click.self="emit('close')"
+  >
+    <div
+      class="hc-modal dsh-card"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="hc-providers-modal-title"
+      tabindex="-1"
+      data-testid="hc-providers-modal"
+    >
       <header class="hc-modal-head">
         <div class="hc-modal-title">
           <Server :size="15" />
-          <span>模型渠道与密钥管理</span>
+          <span id="hc-providers-modal-title">模型渠道与密钥管理</span>
         </div>
-        <button class="icon-btn" @click="emit('close')">
+        <button
+          ref="closeBtnRef"
+          type="button"
+          class="icon-btn"
+          data-testid="hc-providers-close"
+          aria-label="关闭渠道管理弹窗"
+          title="关闭 (Esc)"
+          @click="emit('close')"
+        >
           <X :size="15" />
         </button>
       </header>
@@ -305,8 +329,8 @@ const runTest = async (id: string) => {
 .hc-modal-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 40;
-  background: rgba(0, 0, 0, 0.45);
+  z-index: 70;
+  background: rgba(15, 23, 42, 0.45);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -366,7 +390,7 @@ const runTest = async (id: string) => {
   gap: 16px;
 }
 
-@media (max-width: 760px) {
+@media (max-width: 820px) {
   .hc-prov-grid {
     grid-template-columns: 1fr;
   }
@@ -377,6 +401,7 @@ const runTest = async (id: string) => {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  min-width: 0;
 }
 
 .hc-sub-head {
@@ -474,5 +499,13 @@ const runTest = async (id: string) => {
   flex-direction: column;
   gap: 4px;
   font-size: 12px;
+  min-width: 0;
+}
+
+.hc-field select,
+.hc-field input,
+.hc-field textarea {
+  width: 100%;
+  min-width: 0;
 }
 </style>

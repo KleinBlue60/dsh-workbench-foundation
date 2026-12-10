@@ -11,6 +11,18 @@ import { WorkbenchService } from './services/workbench.js'
 import { SyncLogService } from './services/sync-log.js'
 import { ProcRunnerService } from './services/cli-runner.js'
 import { PluginManagerService } from './services/plugin-manager.js'
+import { HostBridgeService } from './services/host-bridge.js'
+import { ComponentRegistryService } from './components/manifests.js'
+import { PermissionService } from './components/permission.js'
+import { HarnessProfileService } from './components/harness-profile.js'
+import { SandboxService } from './components/sandbox.js'
+import { HandoffService } from './components/handoff.js'
+import { RulePackService } from './components/rule-pack.js'
+import { SessionRouterService } from './components/session-router.js'
+import { ApprovalGateService } from './components/approval-gate.js'
+import { SlotGatewayService } from './components/slot-gateway.js'
+import { DshAdapterService } from './adapters/dsh-adapter.js'
+import { ClaudeAdapterService } from './adapters/claude-adapter.js'
 
 export interface WorkbenchOptions {
   host?: string
@@ -85,6 +97,18 @@ export async function createWorkbench(options: WorkbenchOptions = {}): Promise<W
   await ctx.use(WorkbenchService)
   await ctx.use(SyncLogService)
   await ctx.use(ProcRunnerService)
+  await ctx.use(HostBridgeService)
+  await ctx.use(ComponentRegistryService)
+  await ctx.use(PermissionService)
+  await ctx.use(HarnessProfileService)
+  await ctx.use(SandboxService)
+  await ctx.use(HandoffService)
+  await ctx.use(RulePackService)
+  await ctx.use(SessionRouterService)
+  await ctx.use(ApprovalGateService)
+  await ctx.use(SlotGatewayService)
+  await ctx.use(DshAdapterService)
+  await ctx.use(ClaudeAdapterService)
   await ctx.use(PluginManagerService, {
     configPath,
     workspaceRoot,

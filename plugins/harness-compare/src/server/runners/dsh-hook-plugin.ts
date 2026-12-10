@@ -108,16 +108,29 @@ export function apply(ctx, config = {}) {
     }
   })
 
-  if (typeof config.temperature === 'number' && Number.isFinite(config.temperature)) {
+  if ((typeof config.temperature === 'number' && Number.isFinite(config.temperature)) || config.jsonOutput) {
+    let emittedReqParams = false
     ctx.on('agent/request', async (payload, next) => {
       const reqCfg = await next()
       if (rootAgent && payload?.agent && payload.agent !== rootAgent) {
         return reqCfg
       }
-      return {
-        ...reqCfg,
-        temperature: config.temperature,
+      const hasTemp = typeof config.temperature === 'number' && Number.isFinite(config.temperature)
+      const nextCfg = hasTemp ? { ...reqCfg, temperature: config.temperature } : reqCfg
+      if (config.jsonOutput && !emittedReqParams) {
+        emittedReqParams = true
+        const rawEffort =
+          nextCfg?.reasoningEffort ??
+          nextCfg?.reasoning?.effort ??
+          payload?.model?.reasoningEffort ??
+          null
+        writeHc({
+          __hc: 'request_params',
+          temperature: typeof nextCfg?.temperature === 'number' ? nextCfg.temperature : null,
+          reasoningEffort: typeof rawEffort === 'string' && rawEffort ? rawEffort : null,
+        })
       }
+      return nextCfg
     })
   }
 
