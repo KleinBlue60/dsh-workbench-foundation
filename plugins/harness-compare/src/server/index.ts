@@ -35,12 +35,16 @@ interface OptionalCollabLike {
     workspaceId?: string
     scope?: 'hot' | 'cold' | 'all'
     limit?: number
-  }): Promise<{ items: any[]; source: string }>
+  }): Promise<{ items: Array<Record<string, unknown>>; source: string }>
 }
 
 function getOptionalCollab(ctx: Context): OptionalCollabLike | undefined {
   try {
-    return (ctx as any).get?.('collab') as OptionalCollabLike | undefined
+    const lookup = ctx as Context & {
+      get?: (name: string) => unknown
+      collab?: OptionalCollabLike
+    }
+    return (lookup.get?.('collab') as OptionalCollabLike | undefined) ?? lookup.collab
   } catch {
     return undefined
   }

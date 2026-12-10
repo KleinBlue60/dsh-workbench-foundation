@@ -38,7 +38,7 @@ import type {
   SessionStatus,
   WorkspaceRecord,
   WorkspaceSummary,
-} from '@workbench/shared'
+} from '../contracts.js'
 
 declare module 'cordis' {
   interface Context {

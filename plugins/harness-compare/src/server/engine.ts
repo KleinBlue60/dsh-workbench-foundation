@@ -87,7 +87,11 @@ export class CompareEngine {
 
   private getOptionalCollab(): EngineCollabBridge | undefined {
     try {
-      return (this.ctx as any).get?.('collab') as EngineCollabBridge | undefined
+      const lookup = this.ctx as Context & {
+        get?: (name: string) => unknown
+        collab?: EngineCollabBridge
+      }
+      return (lookup.get?.('collab') as EngineCollabBridge | undefined) ?? lookup.collab
     } catch {
       return undefined
     }

@@ -7,7 +7,7 @@ import type {
   MemoryCommitInput,
   MemoryCommitResult,
   MemorySearchItem,
-} from '@workbench/shared'
+} from '../contracts.js'
 
 export interface LanMemoryBridgeConfig {
   endpointUrl?: string

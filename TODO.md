@@ -95,14 +95,20 @@
 
 ---
 
-## M6 · 技术债与仓库治理（随切片渐进推进）
+## M6 · 技术债与仓库治理（随切片渐进推进 · 详见 [2026-12-10-architecture-hardening.md](./docs/plans/2026-12-10-architecture-hardening.md)）
 
-- [ ] **Git 基线提交**：审查并提交当前工作区未跟踪文件（`.devflow/`、`docs/{architecture,interfaces,pitfalls}.md`）及本次整理产物（`docs/SPEC.md`、`TODO.md`、`docs/archive/redteam-review-2026-12-03.md` 等）。
+- [x] **Git 基线提交与测试运行器确定性基线（`3128eb0`）**：新增根级 [vitest.config.ts](./vitest.config.ts)（`maxWorkers: 4` / `30s` 超时）修复无参 `pnpm run test` Windows 17-worker 并发争用假超时（实测 `17/17` 套件 `67/67` 用例全绿），并将已验收的 M0–M5 成果、`.devflow/` 与文档体系落盘为干净 Git 基线快照。
+- [ ] **架构确定性防呆加固（`AH-01` ~ `AH-04`）**：
+  - [ ] `AH-01`：剥离 `@workbench/shared` 中的 `collab-legacy` 领域类型与 `collab:*` RPC，建立支持声明合并的 `WorkbenchRpcRegistry` / `WorkbenchStateRegistry` 并消除 `(ctx as any)`；
+  - [ ] `AH-02`：落地仓库自包含 `pnpm run check:arch`（`scripts/check-arch.mjs`），覆盖 8 条跨包 `archRules`、内核 `services -> components/adapters` 防反向导入、`ComponentManifest` ↔ `Service.inject` 一致性自检与源码 `<= 800` 行门禁；
+  - [ ] `AH-03`：为 `packages/dsh-bridge` 补齐 `tsconfig.json`（`allowJs` + `checkJs`）与 `@workbench/shared` JSDoc 契约绑定，达成 `8/8` 全仓类型检查覆盖；
+  - [ ] `AH-04`：收口唯一权威路径围栏 `safeJoin`（消除内核与插件克隆分叉），并抽离 `plugins/harness-compare/src/shared/` 强类型 RPC 契约消除 ~500 行双端重复 DTO 与 `Promise<any>` 退化；
+  - [ ] `AH-05`（后续运行时切片）：将 `dsh-bridge/client.js` 原生槽位 HTTP 轮询升级为事件推送，并将 `PluginPendingView` 猜测定时器收敛为 `entry:sync` 确定性状态机。
 - [ ] **超大文件渐进拆分（`.devflow/audit/2026-12-07-health.md` 12 处 `>800` 行）**：
   - [x] `packages/dsh-bridge/index.js`（943 行 → `245` 行）—— 已随 **Slice 2** 拆出 `process-tree.js` / `kernel-controller.js` / `host-proxy.js` / `host-proxy-ws.js`；
   - `plugins/harness-compare` 源码 6 处：`engine.ts`（1157 → `623` 行）、`isolation.ts`（838 → `651` 行，C2 拆出 `isolation-diff.ts`）、`api-harness.ts`（1997 → `493` 行）、`dsh-headless.ts`（1122 → `449` 行）、`telemetry.ts`（895 → `657` 行）、`db.ts`（1284 → `735` 行，已随 **C2** 拆出 `db-schema.ts` / `db-providers.ts` / `db-leaderboard.ts`）已全部降至 `<= 800` 行；历史测试 3 处（`batch1` 1936、`batch2` 2201、`harness-compare.spec.ts` 1060）待后续按切片拆分（新增 `phase-c-c2-*.spec.ts` 均 `<= 800` 行）；
   - `plugins/collab-legacy` 2 处（`collab.ts` 2254、`collab.spec.ts` 842）—— 随退役评估处理。
-- [ ] **`plugins/collab-legacy` 退役评估**：待 Phase B Slice 2–3 闭环稳定后，评估将该历史兼容插件归档或移出仓库。
+- [ ] **`plugins/collab-legacy` 退役评估**：已将领域协议从 `@workbench/shared` 剥离回插件私有 `contracts.ts`；待独立 `comp-memory-lan` 接管记忆检索测试后可整包移出仓库。
 
 ---
 

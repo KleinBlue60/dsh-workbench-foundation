@@ -8,7 +8,7 @@ import type {
   DispatchRequest,
   DispatchResult,
   LegacyHarnessAdapter,
-} from '@workbench/shared'
+} from '../contracts.js'
 import { commandExists, killProcessTree, spawnCommand } from '@workbench/kernel'
 
 export interface AcpAdapterConfig {

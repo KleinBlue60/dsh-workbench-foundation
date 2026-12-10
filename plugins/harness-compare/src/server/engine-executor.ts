@@ -42,6 +42,16 @@ export interface RunMetricsAccumulator {
   paramAdaptations: ParamAdaptation[]
 }
 
+export interface MemorySearchItemLike {
+  id?: string
+  source?: string
+  title?: string
+  summary?: string
+  path?: string
+  pageRef?: string
+  tags?: string[]
+}
+
 export interface EngineCollabBridge {
   getWorkspace(id: string): { id: string; name: string; cwd?: string } | undefined
   listWorkspaces(): Array<{ id: string; name: string; cwd?: string }>
@@ -51,7 +61,7 @@ export interface EngineCollabBridge {
     workspaceId?: string
     scope?: 'hot' | 'cold' | 'all'
     limit?: number
-  }): Promise<{ items: any[]; source: string }>
+  }): Promise<{ items: MemorySearchItemLike[]; source: string }>
   readMemoryDetail(ref: string): Promise<string | null>
   commitMemory(input: {
     workspaceId: string

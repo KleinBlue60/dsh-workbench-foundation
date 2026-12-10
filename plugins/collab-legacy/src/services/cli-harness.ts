@@ -7,7 +7,7 @@ import type {
   DispatchRequest,
   DispatchResult,
   LegacyHarnessAdapter,
-} from '@workbench/shared'
+} from '../contracts.js'
 import './collab.js'
 
 declare module 'cordis' {

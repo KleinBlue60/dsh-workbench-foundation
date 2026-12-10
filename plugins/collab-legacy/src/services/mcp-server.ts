@@ -8,7 +8,7 @@ import type {
   MemoryCommitInput,
   MessageArtifact,
   MessageKind,
-} from '@workbench/shared'
+} from '../contracts.js'
 
 declare module 'cordis' {
   interface Context {
