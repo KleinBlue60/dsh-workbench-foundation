@@ -98,11 +98,11 @@
 ## M6 · 技术债与仓库治理（随切片渐进推进 · 详见 [2026-12-10-architecture-hardening.md](./docs/plans/2026-12-10-architecture-hardening.md)）
 
 - [x] **Git 基线提交与测试运行器确定性基线（`3128eb0`）**：新增根级 [vitest.config.ts](./vitest.config.ts)（`maxWorkers: 4` / `30s` 超时）修复无参 `pnpm run test` Windows 17-worker 并发争用假超时（实测 `17/17` 套件 `67/67` 用例全绿），并将已验收的 M0–M5 成果、`.devflow/` 与文档体系落盘为干净 Git 基线快照。
-- [ ] **架构确定性防呆加固（`AH-01` ~ `AH-04`）**：
-  - [ ] `AH-01`：剥离 `@workbench/shared` 中的 `collab-legacy` 领域类型与 `collab:*` RPC，建立支持声明合并的 `WorkbenchRpcRegistry` / `WorkbenchStateRegistry` 并消除 `(ctx as any)`；
-  - [ ] `AH-02`：落地仓库自包含 `pnpm run check:arch`（`scripts/check-arch.mjs`），覆盖 8 条跨包 `archRules`、内核 `services -> components/adapters` 防反向导入、`ComponentManifest` ↔ `Service.inject` 一致性自检与源码 `<= 800` 行门禁；
-  - [ ] `AH-03`：为 `packages/dsh-bridge` 补齐 `tsconfig.json`（`allowJs` + `checkJs`）与 `@workbench/shared` JSDoc 契约绑定，达成 `8/8` 全仓类型检查覆盖；
-  - [ ] `AH-04`：收口唯一权威路径围栏 `safeJoin`（消除内核与插件克隆分叉），并抽离 `plugins/harness-compare/src/shared/` 强类型 RPC 契约消除 ~500 行双端重复 DTO 与 `Promise<any>` 退化；
+- [x] **架构确定性防呆加固（`AH-01` ~ `AH-04` 已全部落地验收）**：
+  - [x] `AH-01`（`a30c15e`）：剥离 `@workbench/shared` 中的 `collab-legacy` 领域类型与 `collab:*` RPC（迁入 [plugins/collab-legacy/src/contracts.ts](./plugins/collab-legacy/src/contracts.ts)），建立支持声明合并的 `WorkbenchRpcRegistry` / `WorkbenchStateRegistry` 并消除 `(ctx as any)`；
+  - [x] `AH-02`（`878211e`）：落地仓库自包含 `pnpm run check:arch`（[scripts/check-arch.mjs](./scripts/check-arch.mjs)），覆盖 8 条跨包 `archRules`、内核 `services -> components/adapters` 防反向导入、`ComponentManifest` ↔ `Service.inject` 一致性自检（修复 `comp-slot-gateway` 漏声明的 `rulePack`/`handoff`/`syncLog`）、全包 `typecheck` 脚本覆盖与源码 `<= 800` 行棘轮门禁；
+  - [x] `AH-03`（`b4b7484`）：为 `packages/dsh-bridge` 补齐 [tsconfig.json](./packages/dsh-bridge/tsconfig.json)（`allowJs` + `checkJs`）与 `@workbench/shared` `HostBridgeWireFrame` / `ComponentManifest` JSDoc 契约绑定，达成全仓 100% 类型检查覆盖；
+  - [x] `AH-04`：将唯一权威路径围栏 `safeJoin` 收口至 [fs-fence.ts](./packages/kernel/src/services/fs-fence.ts)（消除内核与插件克隆分叉），升级 `client-sdk` / `kernel` `rpc()` 消费 `WorkbenchRpcRegistry`（未知方法回退 `unknown` 严禁退化 `any`），并抽离 [plugins/harness-compare/src/shared/](./plugins/harness-compare/src/shared/types.ts) 消除 ~500 行双端重复 DTO（同步修正 `hc:memory.commitSummary` / `hc:isolation.applyWinner` 双端契约错位）；
   - [ ] `AH-05`（后续运行时切片）：将 `dsh-bridge/client.js` 原生槽位 HTTP 轮询升级为事件推送，并将 `PluginPendingView` 猜测定时器收敛为 `entry:sync` 确定性状态机。
 - [ ] **超大文件渐进拆分（`.devflow/audit/2026-12-07-health.md` 12 处 `>800` 行）**：
   - [x] `packages/dsh-bridge/index.js`（943 行 → `245` 行）—— 已随 **Slice 2** 拆出 `process-tree.js` / `kernel-controller.js` / `host-proxy.js` / `host-proxy-ws.js`；

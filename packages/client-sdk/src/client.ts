@@ -10,9 +10,10 @@ import {
   type Ref,
 } from 'vue'
 import type {
-  BuiltinRpcContracts,
   ClientEntryDescriptor,
   ClientToServerFrame,
+  RpcParamsFor,
+  RpcResultFor,
   ServerToClientFrame,
   ThemeMode,
 } from '@workbench/shared'
@@ -62,7 +63,7 @@ interface StateBucket {
 }
 
 interface PendingRpc {
-  resolve: (value: any) => void
+  resolve: (value: unknown) => void
   reject: (err: Error) => void
   timer: ReturnType<typeof setTimeout>
 }
@@ -124,19 +125,23 @@ export function createWorkbenchClient(options: CreateWorkbenchClientOptions): Wo
 
   const rpc = <M extends string>(
     method: M,
-    params?: M extends keyof BuiltinRpcContracts ? BuiltinRpcContracts[M]['params'] : unknown,
-  ): Promise<M extends keyof BuiltinRpcContracts ? BuiltinRpcContracts[M]['result'] : any> => {
+    params?: RpcParamsFor<M>,
+  ): Promise<RpcResultFor<M>> => {
     if (!ws || ws.readyState !== WebSocket.OPEN) {
       return Promise.reject(new Error('WebSocket is not connected'))
     }
     const id = `rpc_${++rpcSeq}_${Date.now()}`
-    return new Promise((resolve, reject) => {
+    return new Promise<RpcResultFor<M>>((resolve, reject) => {
       const timer = setTimeout(() => {
         pendingRpcs.delete(id)
         reject(new Error(`RPC timeout for "${method}"`))
       }, 20000)
 
-      pendingRpcs.set(id, { resolve, reject, timer })
+      pendingRpcs.set(id, {
+        resolve: resolve as (value: unknown) => void,
+        reject,
+        timer,
+      })
       sendFrame({
         type: 'rpc:req',
         id,

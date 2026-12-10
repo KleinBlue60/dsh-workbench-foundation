@@ -1,6 +1,7 @@
 export type { TimerService } from '@cordisjs/plugin-timer'
 
 export * from './bootstrap.js'
+export * from './services/fs-fence.js'
 export * from './services/logger.js'
 export * from './services/storage.js'
 export * from './services/auth-pairing.js'

@@ -14,13 +14,10 @@ import {
   getBlindCandidateLabel,
 } from './telemetry.js'
 import type {
-  AttachmentItem,
   ColumnConfig,
   CompareSession,
-  ExperimentConfig,
-  IsolationMode,
+  HcMemorySearchHit,
   PluginCompareConfig,
-  ProviderSaveInput,
   RunnerEngine,
 } from './types.js'
 
@@ -35,7 +32,7 @@ interface OptionalCollabLike {
     workspaceId?: string
     scope?: 'hot' | 'cold' | 'all'
     limit?: number
-  }): Promise<{ items: Array<Record<string, unknown>>; source: string }>
+  }): Promise<{ items: HcMemorySearchHit[]; source: string }>
 }
 
 function getOptionalCollab(ctx: Context): OptionalCollabLike | undefined {
@@ -325,25 +322,25 @@ export async function apply(ctx: Context, config: PluginCompareConfig) {
     return db.listProviders().map(toPublicProvider)
   })
 
-  ctx.workbench.rpc<ProviderSaveInput>('hc:providers.save', (params) => {
+  ctx.workbench.rpc('hc:providers.save', (params) => {
     const saved = db.saveProvider(params)
     statusHandle?.refresh()
     return toPublicProvider(saved)
   })
 
-  ctx.workbench.rpc<{ id: string }>('hc:providers.delete', ({ id }) => {
+  ctx.workbench.rpc('hc:providers.delete', ({ id }) => {
     const deleted = db.deleteProvider(id)
     statusHandle?.refresh()
     return { deleted }
   })
 
-  ctx.workbench.rpc<{ id: string }>('hc:providers.test', async ({ id }) => {
+  ctx.workbench.rpc('hc:providers.test', async ({ id }) => {
     const p = db.getProvider(id)
     if (!p) throw new Error(`Provider "${id}" not found`)
     return await testProviderConnection(p, config.dshCommand)
   })
 
-  ctx.workbench.rpc<{ id: string }>('hc:providers.fetchModels', async ({ id }) => {
+  ctx.workbench.rpc('hc:providers.fetchModels', async ({ id }) => {
     const p = db.getProvider(id)
     if (!p) throw new Error(`Provider "${id}" not found`)
     const models = await fetchProviderModels(p)
@@ -363,20 +360,7 @@ export async function apply(ctx: Context, config: PluginCompareConfig) {
 
   ctx.workbench.rpc('hc:sessions.list', () => db.listSessions(60))
 
-  ctx.workbench.rpc<{
-    title?: string
-    workspaceId?: string
-    cwd?: string
-    defaultEngine?: RunnerEngine
-    isolationMode?: IsolationMode
-    memoryEnabled?: boolean
-    blindMode?: boolean
-    temporary?: boolean
-    reuseEmpty?: boolean
-    tags?: string[]
-    columns?: ColumnConfig[]
-    experiment?: Partial<ExperimentConfig>
-  }>('hc:sessions.create', (params) => {
+  ctx.workbench.rpc('hc:sessions.create', (params) => {
     const validWsId = engine.resolveValidWorkspaceId(params?.workspaceId)
     const ws = validWsId ? getOptionalCollab(ctx)?.getWorkspace(validWsId) : undefined
     const resolvedCwd = params?.cwd?.trim() || ws?.cwd || ctx.server.config.workspaceRoot
@@ -428,7 +412,7 @@ export async function apply(ctx: Context, config: PluginCompareConfig) {
     return session
   })
 
-  ctx.workbench.rpc<{ id: string }>('hc:sessions.get', ({ id }) => {
+  ctx.workbench.rpc('hc:sessions.get', ({ id }) => {
     const session = db.getSession(id)
     if (!session) throw new Error(`Session "${id}" not found`)
     const turns = db.listTurnsBySession(id)
@@ -441,24 +425,7 @@ export async function apply(ctx: Context, config: PluginCompareConfig) {
     return { session, turns, runs, stepsByRun, verdicts }
   })
 
-  ctx.workbench.rpc<{
-    id: string
-    patch: Partial<
-      Pick<
-        CompareSession,
-        | 'title'
-        | 'workspaceId'
-        | 'cwd'
-        | 'defaultEngine'
-        | 'isolationMode'
-        | 'memoryEnabled'
-        | 'blindMode'
-        | 'tags'
-        | 'columns'
-        | 'experiment'
-      >
-    >
-  }>('hc:sessions.update', async ({ id, patch }) => {
+  ctx.workbench.rpc('hc:sessions.update', async ({ id, patch }) => {
     const prev = db.getSession(id)
     if (!prev) throw new Error(`Session "${id}" not found`)
 
@@ -494,14 +461,14 @@ export async function apply(ctx: Context, config: PluginCompareConfig) {
     return updated
   })
 
-  ctx.workbench.rpc<{ id: string }>('hc:sessions.persistTemp', ({ id }) => {
+  ctx.workbench.rpc('hc:sessions.persistTemp', ({ id }) => {
     const persisted = db.persistTemporarySession(id)
     if (!persisted) throw new Error(`Session "${id}" not found`)
     statusHandle?.refresh()
     return persisted
   })
 
-  ctx.workbench.rpc<{ id: string }>('hc:sessions.delete', async ({ id }) => {
+  ctx.workbench.rpc('hc:sessions.delete', async ({ id }) => {
     engine.abort({ sessionId: id })
     await isolation.cleanupSession(id)
     const deleted = db.deleteSession(id)
@@ -509,39 +476,33 @@ export async function apply(ctx: Context, config: PluginCompareConfig) {
     return { deleted }
   })
 
-  ctx.workbench.rpc<{
-    sessionId: string
-    prompt: string
-    attachments?: AttachmentItem[]
-    memoryContext?: string
-    targetColumnId?: string
-  }>('hc:run.send', async (params) => {
+  ctx.workbench.rpc('hc:run.send', async (params) => {
     return await engine.sendTurn(params)
   })
 
-  ctx.workbench.rpc<{ sessionId: string; runId: string }>('hc:run.retryColumn', async (params) => {
+  ctx.workbench.rpc('hc:run.retryColumn', async (params) => {
     return await engine.retryColumnRun(params)
   })
 
-  ctx.workbench.rpc<{ sessionId?: string; runId?: string }>('hc:run.abort', (params) => {
+  ctx.workbench.rpc('hc:run.abort', (params) => {
     return { abortedCount: engine.abort(params ?? {}) }
   })
 
-  ctx.workbench.rpc<{ engine?: RunnerEngine; tag?: string } | undefined>(
+  ctx.workbench.rpc(
     'hc:stats.leaderboard',
     (params) => db.queryLeaderboard(params),
   )
 
-  ctx.workbench.rpc<{ leftRunId: string; rightRunId: string }>('hc:diff.text', (params) => {
+  ctx.workbench.rpc('hc:diff.text', (params) => {
     return engine.computeTextDiff(params)
   })
 
-  ctx.workbench.rpc<{ sessionId: string; columnId: string }>(
+  ctx.workbench.rpc(
     'hc:diff.workspace',
     async ({ sessionId, columnId }) => {
       const handle = isolation.getHandle(sessionId, columnId)
       if (!handle || handle.kind === 'direct') {
-        return { kind: 'direct', files: [], skippedLargeFiles: [] }
+        return { kind: 'direct' as const, files: [], skippedLargeFiles: [] }
       }
       const files = await isolation.computeFileDiff(handle)
       const skippedLargeFiles = handle.skippedLargeFiles
@@ -556,7 +517,7 @@ export async function apply(ctx: Context, config: PluginCompareConfig) {
     },
   )
 
-  ctx.workbench.rpc<{ sessionId: string; columnId: string }>(
+  ctx.workbench.rpc(
     'hc:isolation.applyWinner',
     async ({ sessionId, columnId }) => {
       const handle = isolation.getHandle(sessionId, columnId)
@@ -567,7 +528,7 @@ export async function apply(ctx: Context, config: PluginCompareConfig) {
     },
   )
 
-  ctx.workbench.rpc<{ sessionId: string }>('hc:isolation.cleanup', async ({ sessionId }) => {
+  ctx.workbench.rpc('hc:isolation.cleanup', async ({ sessionId }) => {
     const cleaned = await isolation.cleanupSession(sessionId)
     if (cleaned > 0) {
       const sess = db.getSession(sessionId)
@@ -580,17 +541,11 @@ export async function apply(ctx: Context, config: PluginCompareConfig) {
     return { cleaned }
   })
 
-  ctx.workbench.rpc<{
-    sessionId: string
-    turnId: string
-    winnerColumnId?: string
-    ratings: Record<string, number>
-    notes: string
-  }>('hc:verdict.save', (params) => {
+  ctx.workbench.rpc('hc:verdict.save', (params) => {
     return db.saveVerdict(params)
   })
 
-  ctx.workbench.rpc<{ sessionId: string; turnId?: string }>('hc:memory.draft', ({ sessionId, turnId }) => {
+  ctx.workbench.rpc('hc:memory.draft', ({ sessionId, turnId }) => {
     const session = db.getSession(sessionId)
     if (!session) throw new Error(`Session "${sessionId}" not found`)
     const turns = db.listTurnsBySession(sessionId)
@@ -606,11 +561,7 @@ export async function apply(ctx: Context, config: PluginCompareConfig) {
     return buildMemoryCommitDraft({ session, turn, runs, allSessionRuns, verdict })
   })
 
-  ctx.workbench.rpc<{
-    query: string
-    workspaceId?: string
-    limit?: number
-  }>('hc:memory.search', async (params) => {
+  ctx.workbench.rpc('hc:memory.search', async (params) => {
     try {
       const validWsId = engine.resolveValidWorkspaceId(params?.workspaceId)
       const collab = getOptionalCollab(ctx)
@@ -626,34 +577,19 @@ export async function apply(ctx: Context, config: PluginCompareConfig) {
     }
   })
 
-  ctx.workbench.rpc<{
-    sessionId: string
-    turnId?: string
-    kind?: 'decision' | 'pitfall' | 'verified'
-    title?: string
-    content?: string
-    tags?: string[]
-  }>('hc:memory.commitSummary', async (params) => {
+  ctx.workbench.rpc('hc:memory.commitSummary', async (params) => {
     return await engine.commitSummaryToMemory(params)
   })
 
   ctx.workbench.rpc('hc:presets.list', () => db.listPresets())
 
-  ctx.workbench.rpc<{
-    id?: string
-    name: string
-    description: string
-    prompt: string
-    tags: string[]
-    isolationMode: IsolationMode
-    memoryEnabled: boolean
-  }>('hc:presets.save', (params) => db.savePreset(params))
+  ctx.workbench.rpc('hc:presets.save', (params) => db.savePreset(params))
 
-  ctx.workbench.rpc<{ id: string }>('hc:presets.delete', ({ id }) => ({
+  ctx.workbench.rpc('hc:presets.delete', ({ id }) => ({
     deleted: db.deletePreset(id),
   }))
 
-  ctx.workbench.rpc<{ cwd: string; relPath: string }>('hc:fs.readContextFile', ({ cwd, relPath }) => {
+  ctx.workbench.rpc('hc:fs.readContextFile', ({ cwd, relPath }) => {
     const abs = safeJoin(cwd || ctx.server.config.workspaceRoot, relPath)
     if (!abs || !existsSync(abs)) {
       throw new Error(`找不到文件: ${relPath}`)

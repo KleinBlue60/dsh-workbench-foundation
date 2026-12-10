@@ -10,6 +10,7 @@ import type {
   PluginNodeInfo,
   ServerToClientFrame,
   SystemOverviewState,
+  WorkbenchRpcRegistry,
 } from '@workbench/shared'
 
 declare module 'cordis' {
@@ -30,7 +31,7 @@ export interface RpcMeta {
   pluginName: string
 }
 
-export type RpcHandler<P = any, R = any> = (params: P, meta: RpcMeta) => R | Promise<R>
+export type RpcHandler<P = unknown, R = unknown> = (params: P, meta: RpcMeta) => R | Promise<R>
 
 export interface StateProviderHandle {
   refresh: () => void
@@ -39,7 +40,7 @@ export interface StateProviderHandle {
 
 interface RegisteredRpc {
   pluginName: string
-  handler: RpcHandler
+  handler: RpcHandler<any, any>
 }
 
 interface RegisteredState {
@@ -474,7 +475,12 @@ export class WorkbenchService extends Service {
   /**
    * Register an RPC handler bound to the calling plugin's Fiber lifecycle.
    */
-  rpc<P = unknown, R = unknown>(method: string, handler: RpcHandler<P, R>): () => void {
+  rpc<M extends keyof WorkbenchRpcRegistry & string>(
+    method: M,
+    handler: RpcHandler<WorkbenchRpcRegistry[M]['params'], WorkbenchRpcRegistry[M]['result']>,
+  ): () => void
+  rpc<P = unknown, R = unknown>(method: string, handler: RpcHandler<P, R>): () => void
+  rpc(method: string, handler: RpcHandler<any, any>): () => void {
     const callerCtx = this.ctx
     const pluginName = callerCtx.fiber.name || 'root'
 

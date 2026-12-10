@@ -182,6 +182,24 @@ for (const relFile of allFiles) {
     }
   }
 
+  // Rule: Single canonical safeJoin path-fencing SSOT (`packages/kernel/src/services/fs-fence.ts`)
+  if (!isTest && relFile !== 'packages/kernel/src/services/fs-fence.ts') {
+    if (/\bfunction\s+safeJoin\b/.test(stripComments(raw))) {
+      errors.push(
+        `[single-fs-fence-ssot] ${relFile} defines a duplicate "safeJoin" implementation. Import the canonical "safeJoin" from "@workbench/kernel" (fs-fence.ts).`,
+      )
+    }
+  }
+
+  // Rule: Client SDK must never fall back to `any` on RPC return types
+  if (relFile.startsWith('packages/client-sdk/src/')) {
+    if (/:\s*any\b|\bas\s+any\b|<any>/.test(stripComments(raw))) {
+      errors.push(
+        `[no-client-sdk-any] ${relFile} contains "any". Use WorkbenchRpcRegistry / unknown instead.`,
+      )
+    }
+  }
+
   // Rule: C9 DSH-decoupling in capability components & non-DSH adapters
   if (
     relFile.startsWith('packages/kernel/src/components/') ||

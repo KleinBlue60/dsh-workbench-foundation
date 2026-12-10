@@ -5,5 +5,5 @@
     "jsx": "preserve",
     "noEmit": true
   },
-  "include": ["src/client/**/*.ts", "src/client/**/*.vue"]
+  "include": ["src/client/**/*.ts", "src/client/**/*.vue", "src/shared/**/*.ts"]
 }

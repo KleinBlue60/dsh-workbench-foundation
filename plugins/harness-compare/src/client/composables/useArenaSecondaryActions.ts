@@ -96,15 +96,10 @@ export function useArenaSecondaryActions(opts: {
       return { kind: 'decision' as const, title: '', content: '', tags: [] }
     }
     try {
-      return (await workbench.rpc('hc:memory.draft', {
+      return await workbench.rpc('hc:memory.draft', {
         sessionId: activeSession.value.id,
         turnId,
-      })) as {
-        kind: 'decision' | 'pitfall' | 'verified'
-        title: string
-        content: string
-        tags: string[]
-      }
+      })
     } catch (err) {
       workbench.notify.error(err instanceof Error ? err.message : String(err))
       return { kind: 'decision' as const, title: '', content: '', tags: [] }
@@ -120,18 +115,18 @@ export function useArenaSecondaryActions(opts: {
   }) => {
     if (!activeSession.value) return
     try {
-      const res = (await workbench.rpc('hc:memory.commitSummary', {
+      const res = await workbench.rpc('hc:memory.commitSummary', {
         sessionId: activeSession.value.id,
         ...payload,
-      })) as CompareVerdict & { status?: string; draftOnly?: boolean; note?: string }
-      if (res.draftOnly) {
+      })
+      if ('draftOnly' in res && res.draftOnly) {
         workbench.notify.warn(res.note || '当前会话暂无轮次记录，无法沉淀至远程记忆')
         return
       }
       if (res.id) {
         verdicts.value = [res, ...verdicts.value.filter((v) => v.turnId !== res.turnId)]
       }
-      const st = res.memoryCommitStatus || res.status
+      const st = res.memoryCommitStatus
       if (st === 'published') workbench.notify.success('已自动发布沉淀至 lan-memory')
       else if (st === 'pending') workbench.notify.info('已提交至 lan-memory 待审队列')
       else workbench.notify.warn('lan-memory 当前离线或未绑定工作区，仅保存本地裁决')
@@ -142,10 +137,10 @@ export function useArenaSecondaryActions(opts: {
 
   const readAttachmentFile = async (relPath: string): Promise<AttachmentItem> => {
     try {
-      const res = (await workbench.rpc('hc:fs.readContextFile', {
+      const res = await workbench.rpc('hc:fs.readContextFile', {
         cwd: activeSession.value?.cwd || defaultCwd.value,
         relPath,
-      })) as { path: string; textContent: string; truncated: boolean }
+      })
       return {
         id: `file_${Date.now()}`,
         kind: 'file',
@@ -162,11 +157,11 @@ export function useArenaSecondaryActions(opts: {
 
   const searchMemoryHits = async (query: string) => {
     try {
-      const res = (await workbench.rpc('hc:memory.search', {
+      const res = await workbench.rpc('hc:memory.search', {
         query,
         workspaceId: activeSession.value?.workspaceId,
         limit: 6,
-      })) as { items: Array<{ id: string; title: string; summary: string }> }
+      })
       return res.items ?? []
     } catch (err) {
       workbench.notify.error(err instanceof Error ? err.message : String(err))
@@ -178,14 +173,14 @@ export function useArenaSecondaryActions(opts: {
     if (!activeSession.value) return
     try {
       const title = promptText.replace(/\s+/g, ' ').slice(0, 28)
-      const saved = (await workbench.rpc('hc:presets.save', {
+      const saved = await workbench.rpc('hc:presets.save', {
         name: title,
         description: `来自 ${activeSession.value.title}`,
         prompt: promptText,
         tags: activeSession.value.tags,
         isolationMode: activeSession.value.isolationMode,
         memoryEnabled: activeSession.value.memoryEnabled,
-      })) as PromptPreset
+      })
       presets.value = [saved, ...presets.value.filter((p) => p.id !== saved.id)]
       workbench.notify.success('已保存为复测模板')
     } catch (err) {
@@ -224,29 +219,27 @@ export function useArenaSecondaryActions(opts: {
 
   const saveProvider = async (input: ProviderSaveInput) => {
     await workbench.rpc('hc:providers.save', input)
-    providers.value = (await workbench.rpc('hc:providers.list')) as PublicProviderProfile[]
+    providers.value = await workbench.rpc('hc:providers.list')
     workbench.notify.success('渠道配置已保存')
   }
 
   const deleteProvider = async (id: string) => {
     try {
       await workbench.rpc('hc:providers.delete', { id })
-      providers.value = (await workbench.rpc('hc:providers.list')) as PublicProviderProfile[]
+      providers.value = await workbench.rpc('hc:providers.list')
     } catch (err) {
       workbench.notify.error(err instanceof Error ? err.message : String(err))
     }
   }
 
   const testProvider = async (id: string) => {
-    return (await workbench.rpc('hc:providers.test', { id })) as { ok: boolean; detail: string }
+    return await workbench.rpc('hc:providers.test', { id })
   }
 
   const fetchProviderModelsRpc = async (id: string) => {
     try {
-      const res = (await workbench.rpc('hc:providers.fetchModels', { id })) as {
-        models: Array<{ id: string }>
-      }
-      providers.value = (await workbench.rpc('hc:providers.list')) as PublicProviderProfile[]
+      const res = await workbench.rpc('hc:providers.fetchModels', { id })
+      providers.value = await workbench.rpc('hc:providers.list')
       workbench.notify.success(`成功同步 ${res.models.length} 个模型`)
     } catch (err) {
       workbench.notify.error(err instanceof Error ? err.message : String(err))
@@ -255,10 +248,10 @@ export function useArenaSecondaryActions(opts: {
 
   const computeTextDiffRpc = async (leftRunId: string, rightRunId: string): Promise<TextDiffResult> => {
     try {
-      return (await workbench.rpc('hc:diff.text', {
+      return await workbench.rpc('hc:diff.text', {
         leftRunId,
         rightRunId,
-      })) as TextDiffResult
+      })
     } catch (err) {
       workbench.notify.error(err instanceof Error ? err.message : String(err))
       throw err
@@ -267,10 +260,10 @@ export function useArenaSecondaryActions(opts: {
 
   const loadWorkspaceDiffRpc = async (columnId: string): Promise<WorkspaceDiffResponse> => {
     try {
-      return (await workbench.rpc('hc:diff.workspace', {
+      return await workbench.rpc('hc:diff.workspace', {
         sessionId: activeSession.value!.id,
         columnId,
-      })) as WorkspaceDiffResponse
+      })
     } catch (err) {
       workbench.notify.error(err instanceof Error ? err.message : String(err))
       throw err
@@ -306,8 +299,7 @@ export function useArenaSecondaryActions(opts: {
     if (session.isolationMode === 'isolated-worktree') {
       void workbench
         .rpc('hc:diff.workspace', { sessionId: session.id, columnId })
-        .then((raw) => {
-          const live = raw as WorkspaceDiffResponse
+        .then((live) => {
           const current = confirmApplyState.value
           if (!current || current.columnId !== columnId) return
           const merged = new Set<string>(current.largeFileWarnings)
@@ -334,10 +326,10 @@ export function useArenaSecondaryActions(opts: {
     if (!pending || !activeSession.value || applyingWinner.value) return
     applyingWinner.value = true
     try {
-      const res = (await workbench.rpc('hc:isolation.applyWinner', {
+      const res = await workbench.rpc('hc:isolation.applyWinner', {
         sessionId: activeSession.value.id,
         columnId: pending.columnId,
-      })) as { appliedFiles: string[] }
+      })
       confirmApplyState.value = null
       workbench.notify.success(`已将 ${res.appliedFiles.length} 个文件改动应用回原目录`)
     } catch (err) {
@@ -350,9 +342,9 @@ export function useArenaSecondaryActions(opts: {
   const cleanupIsolation = async () => {
     if (!activeSession.value) return
     try {
-      const res = (await workbench.rpc('hc:isolation.cleanup', {
+      const res = await workbench.rpc('hc:isolation.cleanup', {
         sessionId: activeSession.value.id,
-      })) as { cleaned: number }
+      })
       if (res.cleaned > 0 && activeSession.value) {
         activeSession.value = {
           ...activeSession.value,

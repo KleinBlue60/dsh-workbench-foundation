@@ -111,7 +111,7 @@ export function useArenaController(opts: {
   }
 
   const loadSessionDetail = async (id: string) => {
-    const bundle = (await workbench.rpc('hc:sessions.get', { id })) as SessionDetailBundle
+    const bundle = await workbench.rpc('hc:sessions.get', { id })
     activeSession.value = bundle.session
     turns.value = bundle.turns
     runs.value = bundle.runs
@@ -132,12 +132,12 @@ export function useArenaController(opts: {
     createOpts?: { workspaceId?: string; cwd?: string; reuseEmpty?: boolean },
   ) => {
     try {
-      const created = (await workbench.rpc('hc:sessions.create', {
+      const created = await workbench.rpc('hc:sessions.create', {
         temporary,
         workspaceId: createOpts?.workspaceId,
         cwd: createOpts?.cwd || defaultCwd.value,
         reuseEmpty: createOpts?.reuseEmpty,
-      })) as CompareSession
+      })
       sessions.value = [created, ...sessions.value.filter((s) => s.id !== created.id)]
       await loadSessionDetail(created.id)
     } catch (err) {
@@ -189,7 +189,7 @@ export function useArenaController(opts: {
 
     bootstrapPromise = (async () => {
       try {
-        const boot = (await workbench.rpc('hc:bootstrap')) as BootstrapPayload
+          const boot = await workbench.rpc('hc:bootstrap')
         applyBootstrapPayload(boot)
 
         const qWsId =
@@ -224,7 +224,7 @@ export function useArenaController(opts: {
 
   const resyncAfterReconnect = async () => {
     try {
-      const boot = (await workbench.rpc('hc:bootstrap')) as BootstrapPayload
+        const boot = await workbench.rpc('hc:bootstrap')
       applyBootstrapPayload(boot)
       const currentId = activeSession.value?.id
       if (currentId) {
@@ -407,10 +407,10 @@ export function useArenaController(opts: {
 
     const runPatch = async () => {
       try {
-        const updated = (await workbench.rpc('hc:sessions.update', {
+        const updated = await workbench.rpc('hc:sessions.update', {
           id: sessionId,
           patch,
-        })) as CompareSession
+        })
         if (latestPatchSeqBySession.get(sessionId) === seq) {
           sessions.value = sessions.value.map((s) => (s.id === updated.id ? updated : s))
           if (activeSession.value?.id === updated.id) {
@@ -432,7 +432,7 @@ export function useArenaController(opts: {
 
   const persistTemporary = async (id: string) => {
     try {
-      const persisted = (await workbench.rpc('hc:sessions.persistTemp', { id })) as CompareSession
+      const persisted = await workbench.rpc('hc:sessions.persistTemp', { id })
       if (activeSession.value?.id === persisted.id) {
         activeSession.value = persisted
       }
@@ -486,12 +486,12 @@ export function useArenaController(opts: {
       flushAllPendingEdits()
       await flushPendingSessionUpdates()
 
-      const res = (await workbench.rpc('hc:run.send', {
+      const res = await workbench.rpc('hc:run.send', {
         sessionId: activeSession.value.id,
         prompt: payload.prompt,
         attachments: payload.attachments,
         targetColumnId: payload.targetColumnId,
-      })) as { turn: CompareTurn; runs: ColumnRun[] }
+      })
       upsertTurn(res.turn)
       for (const r of res.runs) {
         upsertRun(r, false)
@@ -524,10 +524,10 @@ export function useArenaController(opts: {
       flushAllPendingEdits()
       await flushPendingSessionUpdates()
 
-      const nextRun = (await workbench.rpc('hc:run.retryColumn', {
+      const nextRun = await workbench.rpc('hc:run.retryColumn', {
         sessionId: activeSession.value.id,
         runId,
-      })) as ColumnRun
+      })
       upsertRun(nextRun, false)
     } catch (err) {
       workbench.notify.error(err instanceof Error ? err.message : String(err))

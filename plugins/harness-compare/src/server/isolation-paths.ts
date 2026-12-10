@@ -1,11 +1,14 @@
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { createReadStream, type Dirent, lstatSync, readdirSync, realpathSync, type Stats } from 'node:fs'
+import { createReadStream, type Dirent, lstatSync, readdirSync } from 'node:fs'
 import { readdir } from 'node:fs/promises'
-import { basename, dirname, join, normalize, relative, resolve, sep } from 'node:path'
+import { join, relative, sep } from 'node:path'
 import { promisify } from 'node:util'
+import { safeJoin } from '@workbench/kernel'
 import { computeLineDiff } from './telemetry.js'
 import type { FileDiffSummary } from './types.js'
+
+export { isWithinPath, resolveRealRoot, safeJoin } from '@workbench/kernel'
 
 const execFileAsync = promisify(execFile)
 
@@ -30,100 +33,6 @@ export interface GitWorktreeChangeItem {
   displayPath: string
   status: 'modified' | 'added' | 'deleted'
   untracked: boolean
-}
-
-function isWithinPath(targetPath: string, rootPath: string): boolean {
-  const norm = (p: string) => (process.platform === 'win32' ? p.toLowerCase() : p)
-  const t = norm(targetPath)
-  const r = norm(rootPath)
-  const prefix = r.endsWith(sep) ? r : r + sep
-  return t === r || t.startsWith(prefix)
-}
-
-function resolveRealRoot(absRoot: string): string | null {
-  try {
-    lstatSync(absRoot)
-    return realpathSync(absRoot)
-  } catch (err: any) {
-    if (err?.code !== 'ENOENT') return null
-    try {
-      lstatSync(absRoot)
-      // lstatSync succeeded while realpathSync threw ENOENT -> dangling symlink at root
-      return null
-    } catch {
-      // absRoot itself does not exist yet; resolve deepest existing ancestor
-    }
-    const parts: string[] = []
-    let cur = absRoot
-    while (true) {
-      const parent = dirname(cur)
-      if (parent === cur) return absRoot
-      parts.unshift(basename(cur))
-      cur = parent
-      try {
-        lstatSync(cur)
-        const realParent = realpathSync(cur)
-        return join(realParent, ...parts)
-      } catch (e: any) {
-        if (e?.code !== 'ENOENT') return null
-        try {
-          lstatSync(cur)
-          return null
-        } catch {
-          // Walk up further
-        }
-      }
-    }
-  }
-}
-
-/**
- * Resolves `relPath` strictly inside `rootDir` with both lexical prefix check
- * and segment-by-segment `realpathSync` symlink fencing (blocking valid & dangling escapes).
- */
-export function safeJoin(rootDir: string, relPath: string): string | null {
-  if (!rootDir || typeof relPath !== 'string') return null
-  if (relPath.includes('\0') || /^[a-zA-Z]:/.test(relPath) || /^[/\\]{2}/.test(relPath)) {
-    return null
-  }
-  const absRoot = resolve(rootDir)
-  const cleanRel = normalize(relPath).replace(/^([/\\])+/, '')
-  const lexicalTarget = resolve(absRoot, cleanRel)
-  if (!isWithinPath(lexicalTarget, absRoot)) {
-    return null
-  }
-
-  const realRoot = resolveRealRoot(absRoot)
-  if (!realRoot) return null
-
-  const relSegments = relative(absRoot, lexicalTarget)
-    .split(sep)
-    .filter((s) => s.length > 0 && s !== '.')
-
-  let cur = absRoot
-  for (const seg of relSegments) {
-    cur = join(cur, seg)
-    let lst: Stats
-    try {
-      lst = lstatSync(cur)
-    } catch (err: any) {
-      if (err?.code === 'ENOENT') {
-        break
-      }
-      return null
-    }
-    if (!lst) return null
-    try {
-      const realCur = realpathSync(cur)
-      if (!isWithinPath(realCur, realRoot)) {
-        return null
-      }
-    } catch {
-      return null
-    }
-  }
-
-  return lexicalTarget
 }
 
 export function isRegularFile(filePath: string): boolean {
@@ -178,11 +87,12 @@ export async function runGit(
       maxBuffer: 16 * 1024 * 1024,
     })
     return { ok: true, stdout: res.stdout, stderr: res.stderr }
-  } catch (err: any) {
+  } catch (err: unknown) {
+    const e = err as { stdout?: unknown; stderr?: unknown; message?: unknown } | undefined
     return {
       ok: false,
-      stdout: String(err?.stdout ?? ''),
-      stderr: String(err?.stderr ?? err?.message ?? ''),
+      stdout: String(e?.stdout ?? ''),
+      stderr: String(e?.stderr ?? e?.message ?? ''),
     }
   }
 }

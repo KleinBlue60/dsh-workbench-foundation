@@ -1,9 +1,10 @@
 import type { Component, Ref } from 'vue'
 import type {
-  BuiltinRpcContracts,
   ClientEntryDescriptor,
   CommandMeta,
   PageMeta,
+  RpcParamsFor,
+  RpcResultFor,
   SlotMeta,
   ThemeMode,
   WorkbenchSlotName,
@@ -75,8 +76,8 @@ export interface ScopedClient {
   effect: (disposer: ClientDisposer) => ClientDisposer
   rpc: <M extends string>(
     method: M,
-    params?: M extends keyof BuiltinRpcContracts ? BuiltinRpcContracts[M]['params'] : unknown,
-  ) => Promise<M extends keyof BuiltinRpcContracts ? BuiltinRpcContracts[M]['result'] : any>
+    params?: RpcParamsFor<M>,
+  ) => Promise<RpcResultFor<M>>
   useState: <T = unknown>(key: string, initialValue?: T) => {
     data: Ref<T | undefined>
     loading: Ref<boolean>
@@ -118,8 +119,8 @@ export interface WorkbenchHostClient {
   disconnect: () => void
   rpc: <M extends string>(
     method: M,
-    params?: M extends keyof BuiltinRpcContracts ? BuiltinRpcContracts[M]['params'] : unknown,
-  ) => Promise<M extends keyof BuiltinRpcContracts ? BuiltinRpcContracts[M]['result'] : any>
+    params?: RpcParamsFor<M>,
+  ) => Promise<RpcResultFor<M>>
   useState: <T = unknown>(key: string, initialValue?: T) => {
     data: Ref<T | undefined>
     loading: Ref<boolean>
