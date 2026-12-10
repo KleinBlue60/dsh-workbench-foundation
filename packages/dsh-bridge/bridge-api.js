@@ -137,7 +137,7 @@ export function createBridgeSlotsHandler({ slotsPrefix, getTarget, getConnection
       return jsonResp({ ok: false, error: 'Connection admission failed' }, 403)
     }
 
-    const csrf = verifyBridgeCsrf(request, { requireCustomHeader: method !== 'GET' || true })
+    const csrf = verifyBridgeCsrf(request, { requireCustomHeader: true })
     if (!csrf.ok) {
       return jsonResp({ ok: false, error: csrf.error }, 403)
     }

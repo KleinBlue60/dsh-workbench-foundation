@@ -272,6 +272,23 @@ function verifyManifestServiceSync() {
 
 verifyManifestServiceSync()
 
+// 3. Full workspace typecheck script coverage (8/8 packages, zero blind spots)
+for (const group of ['packages', 'plugins']) {
+  const groupDir = path.join(ROOT, group)
+  if (!fs.existsSync(groupDir)) continue
+  for (const ent of fs.readdirSync(groupDir, { withFileTypes: true })) {
+    if (!ent.isDirectory()) continue
+    const pkgJsonPath = path.join(groupDir, ent.name, 'package.json')
+    if (!fs.existsSync(pkgJsonPath)) continue
+    const pkgJson = JSON.parse(fs.readFileSync(pkgJsonPath, 'utf8'))
+    if (!pkgJson?.scripts?.typecheck) {
+      errors.push(
+        `[workspace-typecheck-coverage] ${group}/${ent.name}/package.json is missing "scripts.typecheck". Every workspace package must be covered by "pnpm run typecheck".`,
+      )
+    }
+  }
+}
+
 if (errors.length > 0) {
   console.error(`\n❌ Architecture & boundary check failed with ${errors.length} violation(s):\n`)
   for (const err of errors) {

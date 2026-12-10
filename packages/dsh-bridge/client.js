@@ -161,7 +161,12 @@ window.__ModuleLoader__.load({
         offline: false, loading: false, error: '', stepChainOpen: false,
         activeFlowId: null, drawerSessionId: null, targetRoutePath: '', hostSessionStatuses: new Map(),
         data: {
-          hostBridgeConnected: false, sessions: [], flows: [], approvals: [], mergeReviews: [], harnesses: [],
+          hostBridgeConnected: false,
+          /** @type {Array<Record<string, any>>} */ sessions: [],
+          /** @type {Array<Record<string, any>>} */ flows: [],
+          /** @type {Array<Record<string, any>>} */ approvals: [],
+          /** @type {Array<Record<string, any>>} */ mergeReviews: [],
+          /** @type {Array<Record<string, any>>} */ harnesses: [],
           compare: { componentId: 'comp-compare', available: false, path: '/plugins/harness-compare', embedPath: '/plugins/harness-compare?embed=1' },
         },
       }

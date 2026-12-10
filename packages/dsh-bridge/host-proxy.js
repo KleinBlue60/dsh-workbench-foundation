@@ -14,6 +14,7 @@
 
 import { createHostBridgeTunnel } from './host-proxy-ws.js'
 
+/** @type {import('@workbench/shared').ComponentManifest} */
 export const HOST_PROXY_MANIFEST = {
   id: 'comp-dsh-host-proxy',
   name: 'DSH Host Proxy',
@@ -35,7 +36,7 @@ const DEFAULT_SLOTS = [
 ]
 
 function makeCodedError(code, message) {
-  const err = new Error(message)
+  const err = /** @type {Error & { code?: string }} */ (new Error(message))
   err.code = code
   return err
 }
@@ -57,12 +58,14 @@ function normalizePermissionFromPreset(presetName) {
 
 export function createDshHostProxy(ctx, options = {}) {
   const log = options.log || console
+  /** @type {{ sessionController: any, sessions: any, workspaceRegistry: any, tools: any }} */
   const required = {
     sessionController: null,
     sessions: null,
     workspaceRegistry: null,
     tools: null,
   }
+  /** @type {{ permissionPresets: any, worktrees: any, approval: any, sessionData: any }} */
   const optional = {
     permissionPresets: null,
     worktrees: null,
@@ -96,6 +99,10 @@ export function createDshHostProxy(ctx, options = {}) {
     WebSocketImpl: options.WebSocketImpl,
   })
 
+  /**
+   * @param {import('@workbench/shared').HostBridgeEventTopic} event
+   * @param {unknown} payload
+   */
   function emitEvent(event, payload) {
     for (const fn of localListeners) {
       try {
@@ -105,6 +112,11 @@ export function createDshHostProxy(ctx, options = {}) {
     tunnel.emitEvent(event, payload)
   }
 
+  /**
+   * @param {string} sessionId
+   * @param {import('@workbench/shared').SessionRunState} state
+   * @param {string} [error]
+   */
   function setSessionState(sessionId, state, error) {
     if (!sessionId) return
     sessionStates.set(sessionId, state)
@@ -115,6 +127,7 @@ export function createDshHostProxy(ctx, options = {}) {
     })
   }
 
+  /** @returns {import('@workbench/shared').HostBridgeCapabilities} */
   function getCapabilities() {
     const slotsAvailable = Array.isArray(options.availableSlots)
       ? options.availableSlots
@@ -142,6 +155,10 @@ export function createDshHostProxy(ctx, options = {}) {
     }
   }
 
+  /**
+   * @param {string} sessionId
+   * @param {import('@workbench/shared').ExecutionPermission} permission
+   */
   function applySessionPermission(sessionId, permission) {
     if (!['readonly', 'ask', 'auto'].includes(permission)) {
       throw makeCodedError('INVALID_PARAMS', `Unsupported permission "${permission}"`)

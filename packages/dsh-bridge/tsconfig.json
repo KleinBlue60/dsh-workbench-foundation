@@ -1,0 +1,18 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "allowJs": true,
+    "checkJs": true,
+    "noEmit": true,
+    "noImplicitAny": false,
+    "useUnknownInCatchVariables": false,
+    "lib": ["ES2023", "DOM"],
+    "typeRoots": ["../kernel/node_modules/@types"],
+    "types": ["node"],
+    "baseUrl": ".",
+    "paths": {
+      "@workbench/shared": ["../shared/src/index.ts"]
+    }
+  },
+  "include": ["./*.js", "./*.d.ts"]
+}

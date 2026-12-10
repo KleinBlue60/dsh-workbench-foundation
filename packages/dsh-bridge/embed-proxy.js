@@ -163,7 +163,15 @@ export function createEmbedProxy({
   })
 }
 
+/**
+ * @param {import('node:http').IncomingHttpHeaders} headers
+ * @param {string} upstreamHost
+ * @param {number} upstreamPort
+ * @param {string} authToken
+ * @returns {import('node:http').OutgoingHttpHeaders}
+ */
 function forwardHeaders(headers, upstreamHost, upstreamPort, authToken) {
+  /** @type {import('node:http').OutgoingHttpHeaders} */
   const next = {}
   for (const [key, value] of Object.entries(headers)) {
     if (value === undefined) continue

@@ -8,6 +8,16 @@
 
 const WS_OPEN = 1
 
+/**
+ * @param {{
+ *   getTarget: () => { host?: string, port?: number, token?: string } | null,
+ *   getCapabilities: () => import('@workbench/shared').HostBridgeCapabilities,
+ *   onRequest: (method: import('@workbench/shared').HostBridgeRpcMethod, params: any) => Promise<unknown>,
+ *   onHandshakeAck?: (frame: import('@workbench/shared').HostBridgeHelloAckFrame) => void,
+ *   log?: { info?: (...args: any[]) => void, warn?: (...args: any[]) => void, error?: (...args: any[]) => void },
+ *   WebSocketImpl?: typeof WebSocket,
+ * }} options
+ */
 export function createHostBridgeTunnel({
   getTarget,
   getCapabilities,
@@ -54,6 +64,7 @@ export function createHostBridgeTunnel({
     }
   }
 
+  /** @param {import('@workbench/shared').HostBridgeWireFrame} frame */
   function sendJson(frame) {
     if (!socket || socket.readyState !== WS_OPEN) return false
     try {
@@ -115,6 +126,7 @@ export function createHostBridgeTunnel({
     if (disposed) return
     const target = getTarget()
     if (!target || !target.token || !target.host || !target.port) return
+    const launchToken = target.token
     if (typeof WebSocketImpl !== 'function') {
       log?.warn?.('global WebSocket unavailable; host-bridge tunnel skipped')
       return
@@ -124,7 +136,7 @@ export function createHostBridgeTunnel({
     const wsUrl = `ws://${target.host}:${target.port}/host-bridge`
     let ws
     try {
-      ws = new WebSocketImpl(wsUrl, ['workbench.v1', `wb-token.${target.token}`])
+      ws = new WebSocketImpl(wsUrl, ['workbench.v1', `wb-token.${launchToken}`])
     } catch (err) {
       log?.warn?.('failed to open host-bridge WS', err?.message || err)
       scheduleReconnect()
@@ -142,7 +154,7 @@ export function createHostBridgeTunnel({
       sendJson({
         type: 'host-bridge:hello',
         handshake: {
-          token: target.token,
+          token: launchToken,
           hostCapabilities: getCapabilities(),
         },
       })
@@ -166,6 +178,10 @@ export function createHostBridgeTunnel({
     })
   }
 
+  /**
+   * @param {import('@workbench/shared').HostBridgeEventTopic} event
+   * @param {unknown} payload
+   */
   function emitEvent(event, payload) {
     if (!authenticated || disposed) return false
     return sendJson({

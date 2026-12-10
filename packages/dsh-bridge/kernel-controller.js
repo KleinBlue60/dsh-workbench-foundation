@@ -191,6 +191,7 @@ export function createController({ cfg, state, log, workspaceRoot, onLaunchToken
         )
       }
 
+      /** @type {NodeJS.ProcessEnv} */
       const childEnv = {
         ...process.env,
         NODE_ENV: 'production',
@@ -228,11 +229,13 @@ export function createController({ cfg, state, log, workspaceRoot, onLaunchToken
       })
 
       // Receive one-time 256-bit launch token over IPC (NEVER exposed in URL query or status JSON)
-      proc.on('message', (msg) => {
+      proc.on('message', (rawMsg) => {
+        const msg = /** @type {Record<string, any> | null} */ (
+          rawMsg && typeof rawMsg === 'object' ? rawMsg : null
+        )
         if (
           child === proc &&
           msg &&
-          typeof msg === 'object' &&
           msg.type === 'workbench:ready' &&
           typeof msg.token === 'string' &&
           msg.token.length >= 32
@@ -242,7 +245,7 @@ export function createController({ cfg, state, log, workspaceRoot, onLaunchToken
       })
 
       let failed = false
-      proc.on('error', (error) => {
+      proc.on('error', (/** @type {NodeJS.ErrnoException} */ error) => {
         if (failed) return
         failed = true
         if (child === proc) {

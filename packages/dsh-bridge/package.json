@@ -26,6 +26,9 @@
     "README.md",
     "icon.svg"
   ],
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
