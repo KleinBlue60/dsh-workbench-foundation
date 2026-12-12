@@ -17,6 +17,7 @@ import { pathToFileURL } from 'node:url'
 import yaml from 'js-yaml'
 import { describe, expect, it } from 'vitest'
 import { createWorkbench } from '../src/bootstrap.js'
+import { createFakeDshWebServer } from './helpers/dsh-webserver-mock.js'
 
 async function getFreePort(): Promise<number> {
   return await new Promise((res, rej) => {
@@ -245,6 +246,33 @@ describe('Host Security & Reliability Baseline (RT-01..RT-03, RT-10, RT-14..RT-1
       const res304 = await fetch(`http://127.0.0.1:${proxyPort}/not-modified`)
       expect(res304.status).toBe(304)
       expect(await res304.text()).toBe('')
+
+      // 4. Upstream WS close MUST tear down client socket promptly
+      let seenUpstreamToken = ''
+      upstreamServer.on('upgrade', (req, upSock) => {
+        seenUpstreamToken = String(req.headers['x-workbench-token'] || '')
+        upSock.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n')
+        setTimeout(() => upSock.destroy(), 50)
+      })
+      const clientClosed = await new Promise<boolean>((resolveClose) => {
+        const wsSock = net.connect(proxyPort, '127.0.0.1', () => {
+          wsSock.write(
+            `GET /ws HTTP/1.1\r\nHost: 127.0.0.1:${proxyPort}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n`,
+          )
+        })
+        wsSock.resume()
+        const timer = setTimeout(() => {
+          wsSock.destroy()
+          resolveClose(false)
+        }, 1500)
+        wsSock.on('close', () => {
+          clearTimeout(timer)
+          resolveClose(true)
+        })
+        wsSock.on('error', () => {})
+      })
+      expect(seenUpstreamToken).toBe('tok-test')
+      expect(clientClosed).toBe(true)
     } finally {
       proxyResult.server.close()
       await new Promise<void>((r) => upstreamServer.close(() => r()))
@@ -327,9 +355,9 @@ await import(${JSON.stringify(pathToFileURL(cliDist).href)})
         pathToFileURL(resolve(workspaceRoot, 'packages/dsh-bridge/index.js')).href
       )
 
-      const makeFakeCtx = () => {
-        const routes = new Map<string, any>()
-        const disposers: Array<() => any> = []
+      const makeFakeCtx = async () => {
+        const webSrv = await createFakeDshWebServer()
+        const disposers: Array<() => any> = [() => webSrv.close()]
         const ctx = {
           effect(fn: () => any) {
             const cleanup = fn()
@@ -344,10 +372,7 @@ await import(${JSON.stringify(pathToFileURL(cliDist).href)})
                 return () => {}
               },
               webServer: {
-                register(spec: any) {
-                  routes.set(spec.path, spec)
-                  return () => routes.delete(spec.path)
-                },
+                register: (spec: any) => webSrv.register(spec),
               },
             })
           },
@@ -355,10 +380,10 @@ await import(${JSON.stringify(pathToFileURL(cliDist).href)})
             return { info() {}, warn() {}, error() {} }
           },
         }
-        return { ctx, routes, disposers }
+        return { ctx, routes: webSrv.routes, baseUrl: webSrv.baseUrl, origin: webSrv.origin, disposers }
       }
 
-      const mainBridge = makeFakeCtx()
+      const mainBridge = await makeFakeCtx()
 
       try {
         bridgeMod.apply(mainBridge.ctx, {
@@ -374,12 +399,15 @@ await import(${JSON.stringify(pathToFileURL(cliDist).href)})
 
         const statusSpec = mainBridge.routes.get('/workbench-bridge/status')
         const restartSpec = mainBridge.routes.get('/workbench-bridge/restart')
+        const slotsSpec = mainBridge.routes.get('/workbench-bridge/slots')
         expect(statusSpec).toBeTruthy()
         expect(restartSpec).toBeTruthy()
+        expect(slotsSpec?.kind).toBe('prefix')
+        expect(slotsSpec?.path).toBe('/workbench-bridge/slots')
 
         let st: any = null
         for (let i = 0; i < 60; i += 1) {
-          const res = (await statusSpec.resource()) as Response
+          const res = await fetch(`${mainBridge.baseUrl}/workbench-bridge/status`)
           st = await res.json()
           if (st.running && st.phase === 'ready') break
           await sleep(250)
@@ -405,42 +433,38 @@ await import(${JSON.stringify(pathToFileURL(cliDist).href)})
         const getHtml = await (await fetch(`http://127.0.0.1:${embedPort}/?theme=system`)).text()
         expect(getHtml).toContain("mode==='system'?'system'")
 
-        // GET /workbench-bridge/restart -> 405
-        const badMethodRes = (await restartSpec.handler(
-          new Request('http://127.0.0.1/workbench-bridge/restart', { method: 'GET' }),
-        )) as Response
+        // GET /workbench-bridge/restart -> 405 (real Node HTTP req/res contract)
+        const badMethodRes = await fetch(`${mainBridge.baseUrl}/workbench-bridge/restart`, {
+          method: 'GET',
+        })
         expect(badMethodRes.status).toBe(405)
         expect(badMethodRes.headers.get('allow')).toBe('POST')
 
         // RT-01: POST /workbench-bridge/restart WITHOUT X-Workbench-Bridge: 1 -> 403 CSRF block
-        const noCsrfRes = (await restartSpec.handler(
-          new Request('http://127.0.0.1/workbench-bridge/restart', { method: 'POST' }),
-        )) as Response
+        const noCsrfRes = await fetch(`${mainBridge.baseUrl}/workbench-bridge/restart`, {
+          method: 'POST',
+        })
         expect(noCsrfRes.status).toBe(403)
 
         // RT-01: POST with cross-site Origin -> 403 CSRF block
-        const evilOriginRes = (await restartSpec.handler(
-          new Request('http://127.0.0.1/workbench-bridge/restart', {
-            method: 'POST',
-            headers: {
-              'X-Workbench-Bridge': '1',
-              Origin: 'https://evil.example',
-            },
-          }),
-        )) as Response
+        const evilOriginRes = await fetch(`${mainBridge.baseUrl}/workbench-bridge/restart`, {
+          method: 'POST',
+          headers: {
+            'X-Workbench-Bridge': '1',
+            Origin: 'https://evil.example',
+          },
+        })
         expect(evilOriginRes.status).toBe(403)
 
         // RT-01: Valid POST with X-Workbench-Bridge: 1 + same-origin -> 200 restart
-        const restartRes = (await restartSpec.handler(
-          new Request('http://127.0.0.1/workbench-bridge/restart', {
-            method: 'POST',
-            headers: {
-              'X-Workbench-Bridge': '1',
-              Origin: 'http://127.0.0.1',
-              'Sec-Fetch-Site': 'same-origin',
-            },
-          }),
-        )) as Response
+        const restartRes = await fetch(`${mainBridge.baseUrl}/workbench-bridge/restart`, {
+          method: 'POST',
+          headers: {
+            'X-Workbench-Bridge': '1',
+            Origin: mainBridge.origin,
+            'Sec-Fetch-Site': 'same-origin',
+          },
+        })
         expect(restartRes.status).toBe(200)
         const restartJson = (await restartRes.json()) as any
         expect(restartJson.restarted).toBe(true)
@@ -465,35 +489,39 @@ await import(${JSON.stringify(pathToFileURL(cliDist).href)})
         expect(newlyAdded.every((l) => l.split(':')[0] !== gcPid1)).toBe(true)
 
         // RT-14: A second bridge adopting the running workbench as `external` MUST return 409 on restart
-        const externalBridge = makeFakeCtx()
-        bridgeMod.apply(externalBridge.ctx, {
-          host: '127.0.0.1',
-          port: basePort,
-          cliPath: cliShimPath,
-          autoStart: false,
-          embedProxy: false,
-        })
-        let extSt: any = null
-        for (let i = 0; i < 30; i += 1) {
-          extSt = await (await externalBridge.routes.get('/workbench-bridge/status').resource()).json()
-          if (extSt.phase === 'ready') break
-          await sleep(100)
-        }
-        expect(extSt?.mode).toBe('external')
-        const extRestartRes = (await externalBridge.routes.get('/workbench-bridge/restart').handler(
-          new Request('http://127.0.0.1/workbench-bridge/restart', {
+        // and use same-origin frameUrl directly (no unauthenticated embed-proxy WS 403 loop).
+        const externalBridge = await makeFakeCtx()
+        try {
+          bridgeMod.apply(externalBridge.ctx, {
+            host: '127.0.0.1',
+            port: basePort,
+            cliPath: cliShimPath,
+            autoStart: false,
+            embedProxy: true,
+          })
+          let extSt: any = null
+          for (let i = 0; i < 30; i += 1) {
+            extSt = await (await fetch(`${externalBridge.baseUrl}/workbench-bridge/status`)).json()
+            if (extSt.phase === 'ready') break
+            await sleep(100)
+          }
+          expect(extSt?.mode).toBe('external')
+          expect(extSt?.embedPort).toBeNull()
+          expect(extSt?.frameUrl).toBe(`http://127.0.0.1:${basePort}/`)
+          const extRestartRes = await fetch(`${externalBridge.baseUrl}/workbench-bridge/restart`, {
             method: 'POST',
             headers: { 'X-Workbench-Bridge': '1' },
-          }),
-        )) as Response
-        expect(extRestartRes.status).toBe(409)
-        const extRestartJson = (await extRestartRes.json()) as any
-        expect(extRestartJson.restarted).toBe(false)
-        expect(extRestartJson.reason).toBe('external-not-managed')
-        for (const d of externalBridge.disposers.reverse()) await d()
+          })
+          expect(extRestartRes.status).toBe(409)
+          const extRestartJson = (await extRestartRes.json()) as any
+          expect(extRestartJson.restarted).toBe(false)
+          expect(extRestartJson.reason).toBe('external-not-managed')
+        } finally {
+          for (const d of [...externalBridge.disposers].reverse()) await Promise.resolve(d()).catch(() => {})
+        }
 
         // Dispose main bridge -> must await graceful IPC shutdown and terminate the new grandchild too
-        for (const dispose of mainBridge.disposers.reverse()) {
+        for (const dispose of [...mainBridge.disposers].reverse()) {
           await dispose()
         }
         const countAfterDispose = readFileSync(heartbeatFile, 'utf8')
@@ -511,30 +539,32 @@ await import(${JSON.stringify(pathToFileURL(cliDist).href)})
         const crashScript = join(tmpDir, 'crash-cli.mjs')
         writeFileSync(crashScript, 'process.exit(42)\n', 'utf8')
         const crashPort = await getFreePort()
-        const crashBridge = makeFakeCtx()
-
-        const t0 = Date.now()
-        bridgeMod.apply(crashBridge.ctx, {
-          host: '127.0.0.1',
-          port: crashPort,
-          cliPath: crashScript,
-          autoStart: true,
-          embedProxy: false,
-          startupTimeoutMs: 25000,
-        })
-        let crashStatus: any = null
-        for (let i = 0; i < 40; i += 1) {
-          crashStatus = await (await crashBridge.routes.get('/workbench-bridge/status').resource()).json()
-          if (crashStatus.phase === 'error') break
-          await sleep(100)
+        const crashBridge = await makeFakeCtx()
+        try {
+          const t0 = Date.now()
+          bridgeMod.apply(crashBridge.ctx, {
+            host: '127.0.0.1',
+            port: crashPort,
+            cliPath: crashScript,
+            autoStart: true,
+            embedProxy: false,
+            startupTimeoutMs: 25000,
+          })
+          let crashStatus: any = null
+          for (let i = 0; i < 40; i += 1) {
+            crashStatus = await (await fetch(`${crashBridge.baseUrl}/workbench-bridge/status`)).json()
+            if (crashStatus.phase === 'error') break
+            await sleep(100)
+          }
+          const elapsed = Date.now() - t0
+          expect(crashStatus?.phase).toBe('error')
+          expect(crashStatus?.error).toContain('42')
+          expect(elapsed).toBeLessThan(6000)
+        } finally {
+          for (const d of [...crashBridge.disposers].reverse()) await Promise.resolve(d()).catch(() => {})
         }
-        const elapsed = Date.now() - t0
-        expect(crashStatus?.phase).toBe('error')
-        expect(crashStatus?.error).toContain('42')
-        expect(elapsed).toBeLessThan(6000)
-        for (const d of crashBridge.disposers.reverse()) await d()
       } finally {
-        for (const d of mainBridge.disposers) {
+        for (const d of [...mainBridge.disposers].reverse()) {
           try {
             await d()
           } catch {}

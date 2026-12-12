@@ -80,6 +80,14 @@ async function startServer(argv: string[]) {
     }
   }
 
+  process.on('unhandledRejection', (reason) => {
+    const detail = reason instanceof Error ? reason.stack || reason.message : String(reason)
+    console.error('[workbench-kernel] Unhandled promise rejection (isolated to keep kernel alive):', detail)
+  })
+  process.on('uncaughtExceptionMonitor', (err) => {
+    console.error('[workbench-kernel] Uncaught exception observed:', err?.stack || err?.message || err)
+  })
+
   process.on('SIGINT', () => void shutdown('SIGINT'))
   process.on('SIGTERM', () => void shutdown('SIGTERM'))
   process.on('message', (msg: unknown) => {

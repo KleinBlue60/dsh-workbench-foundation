@@ -26,7 +26,151 @@ export const ALLOWED_SLOT_SUBPATHS = new Set([
 function readHeader(headers, name) {
   if (!headers) return ''
   if (typeof headers.get === 'function') return String(headers.get(name) || '')
-  return String(headers[name] ?? headers[name.toLowerCase()] ?? '')
+  const raw = headers[name] ?? headers[name.toLowerCase()]
+  if (Array.isArray(raw)) return String(raw[0] ?? '')
+  return String(raw ?? '')
+}
+
+export function resolveRequestUrl(request) {
+  const rawUrl = String(request?.url || '/')
+  if (/^https?:\/\//i.test(rawUrl)) return new URL(rawUrl)
+  const host = readHeader(request?.headers, 'host').trim() || '127.0.0.1'
+  const proto = request?.socket?.encrypted ? 'https' : 'http'
+  return new URL(rawUrl, `${proto}://${host}`)
+}
+
+export function sendNodeJson(res, payload, status = 200, extraHeaders = {}) {
+  if (!res || res.writableEnded || res.destroyed) return
+  const body = JSON.stringify(payload)
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+    'content-length': String(Buffer.byteLength(body, 'utf8')),
+    ...extraHeaders,
+  })
+  res.end(body)
+}
+
+export async function checkConnectionAdmission(conn, req) {
+  if (!conn || typeof conn.admit !== 'function') return { ok: true }
+  try {
+    const admitted = await conn.admit(req)
+    if (admitted === false) {
+      return { ok: false, status: 403, error: 'Connection admission rejected' }
+    }
+    if (admitted && typeof admitted === 'object') {
+      if (admitted.ok === false) {
+        return { ok: false, status: 403, error: 'Connection admission rejected' }
+      }
+      if (admitted.rejection !== undefined && admitted.rejection !== null) {
+        const status = Number(admitted.rejection)
+        return {
+          ok: false,
+          status: status === 401 || status === 403 ? status : 403,
+          error: status === 401 ? 'Authentication required' : 'Connection admission rejected',
+        }
+      }
+      const kind = admitted.peer?.principal?.kind
+      if (kind && kind !== 'owner') {
+        return { ok: false, status: 403, error: 'Owner access required' }
+      }
+    }
+    return { ok: true }
+  } catch {
+    return { ok: false, status: 403, error: 'Connection admission failed' }
+  }
+}
+
+function readNodeBody(req, maxBytes = MAX_BODY_BYTES) {
+  return new Promise((resolve, reject) => {
+    if (typeof req?.text === 'function') {
+      req
+        .text()
+        .then((text) => {
+          if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+            const err = /** @type {Error & { status?: number }} */ (
+              new Error('Request body exceeds 256KB limit')
+            )
+            err.status = 413
+            reject(err)
+            return
+          }
+          resolve(text)
+        })
+        .catch(reject)
+      return
+    }
+    const chunks = []
+    let total = 0
+    let done = false
+
+    const cleanup = () => {
+      req.removeListener?.('data', onData)
+      req.removeListener?.('end', onEnd)
+      req.removeListener?.('error', onError)
+      req.removeListener?.('aborted', onAborted)
+      req.removeListener?.('close', onClose)
+    }
+
+    const fail = (err) => {
+      if (done) return
+      done = true
+      chunks.length = 0
+      cleanup()
+      reject(err)
+    }
+
+    const onData = (chunk) => {
+      if (done) return
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+      total += buf.length
+      if (total > maxBytes) {
+        done = true
+        chunks.length = 0
+        cleanup()
+        // Pause rather than destroy() here: IncomingMessage.destroy() tears down the shared
+        // HTTP/1.1 socket before the handler can write the 413 response; handler destroys on finish.
+        req.pause?.()
+        const err = /** @type {Error & { status?: number }} */ (
+          new Error('Request body exceeds 256KB limit')
+        )
+        err.status = 413
+        reject(err)
+        return
+      }
+      chunks.push(buf)
+    }
+
+    const onEnd = () => {
+      if (done) return
+      done = true
+      cleanup()
+      resolve(Buffer.concat(chunks).toString('utf8'))
+    }
+
+    const onError = (err) => {
+      fail(err)
+    }
+
+    const onAborted = () => {
+      const err = /** @type {Error & { status?: number }} */ (
+        new Error('Request aborted before body completed')
+      )
+      err.status = 499
+      fail(err)
+    }
+
+    const onClose = () => {
+      if (done || req.complete) return
+      onAborted()
+    }
+
+    req.on('data', onData)
+    req.on('end', onEnd)
+    req.on('error', onError)
+    req.on('aborted', onAborted)
+    req.on('close', onClose)
+  })
 }
 
 export function verifyBridgeCsrf(request, options = {}) {
@@ -43,7 +187,7 @@ export function verifyBridgeCsrf(request, options = {}) {
   const origin = readHeader(request?.headers, 'origin').trim()
   if (origin) {
     try {
-      const reqUrl = new URL(request.url)
+      const reqUrl = resolveRequestUrl(request)
       if (origin.toLowerCase() !== reqUrl.origin.toLowerCase()) {
         return { ok: false, error: `Origin mismatch (${origin} !== ${reqUrl.origin})` }
       }
@@ -55,18 +199,15 @@ export function verifyBridgeCsrf(request, options = {}) {
   return { ok: true }
 }
 
-function jsonResp(payload, status = 200) {
-  return new Response(JSON.stringify(payload), {
-    status,
-    headers: {
-      'content-type': 'application/json; charset=utf-8',
-      'cache-control': 'no-store',
-    },
-  })
-}
-
 function forwardToKernel({ host, port, token, method, path, bodyText, timeoutMs = 15000 }) {
   return new Promise((resolve) => {
+    let settled = false
+    const finish = (value) => {
+      if (settled) return
+      settled = true
+      resolve(value)
+    }
+
     const payloadBuf = bodyText ? Buffer.from(bodyText, 'utf8') : null
     const headers = {
       accept: 'application/json',
@@ -90,12 +231,28 @@ function forwardToKernel({ host, port, token, method, path, bodyText, timeoutMs 
         const chunks = []
         res.on('data', (chunk) => chunks.push(Buffer.from(chunk)))
         res.on('end', () => {
-          resolve({
+          finish({
             ok: true,
             status: res.statusCode || 200,
             body: Buffer.concat(chunks).toString('utf8'),
             contentType: String(res.headers['content-type'] || 'application/json; charset=utf-8'),
           })
+        })
+        res.on('error', (err) => {
+          finish({
+            ok: false,
+            status: 502,
+            error: String(err?.message || err || 'Upstream kernel response error'),
+          })
+        })
+        res.on('close', () => {
+          if (!res.complete) {
+            finish({
+              ok: false,
+              status: 502,
+              error: 'Upstream kernel closed response prematurely',
+            })
+          }
         })
       },
     )
@@ -104,7 +261,7 @@ function forwardToKernel({ host, port, token, method, path, bodyText, timeoutMs 
       req.destroy(new Error('Kernel slots request timed out'))
     })
     req.on('error', (err) => {
-      resolve({
+      finish({
         ok: false,
         status: 503,
         error: String(err?.message || err || 'Kernel unreachable'),
@@ -116,56 +273,65 @@ function forwardToKernel({ host, port, token, method, path, bodyText, timeoutMs 
 }
 
 export function createBridgeSlotsHandler({ slotsPrefix, getTarget, getConnection, state }) {
-  const normPrefix = slotsPrefix.endsWith('/') ? slotsPrefix : `${slotsPrefix}/`
+  const normBase = String(slotsPrefix || '/workbench-bridge/slots').replace(/\/+$/, '') || '/workbench-bridge/slots'
 
-  return async (request) => {
-    const method = String(request?.method || 'GET').toUpperCase()
+  /**
+   * Real DSH `webServer.register` route handler using Node HTTP `(req, res)`.
+   *
+   * @param {import('node:http').IncomingMessage} req
+   * @param {import('node:http').ServerResponse} res
+   */
+  return async (req, res) => {
+    const method = String(req?.method || 'GET').toUpperCase()
     if (method !== 'GET' && method !== 'POST') {
-      return jsonResp({ ok: false, error: 'Method Not Allowed' }, 405)
+      sendNodeJson(res, { ok: false, error: 'Method Not Allowed' }, 405, { allow: 'GET, POST' })
+      return
     }
 
     // Optional DSH remote-access admission guard (Pitfall #1: never call conn.rpc.handle directly)
-    try {
-      const conn = typeof getConnection === 'function' ? getConnection() : null
-      if (conn && typeof conn.admit === 'function') {
-        const admitted = await conn.admit(request)
-        if (admitted === false || (admitted && typeof admitted === 'object' && admitted.ok === false)) {
-          return jsonResp({ ok: false, error: 'Connection admission rejected' }, 403)
-        }
-      }
-    } catch {
-      return jsonResp({ ok: false, error: 'Connection admission failed' }, 403)
+    const conn = typeof getConnection === 'function' ? getConnection() : null
+    const admit = await checkConnectionAdmission(conn, req)
+    if (!admit.ok) {
+      sendNodeJson(res, { ok: false, error: admit.error }, admit.status || 403)
+      return
     }
 
-    const csrf = verifyBridgeCsrf(request, { requireCustomHeader: true })
+    const csrf = verifyBridgeCsrf(req, { requireCustomHeader: true })
     if (!csrf.ok) {
-      return jsonResp({ ok: false, error: csrf.error }, 403)
+      sendNodeJson(res, { ok: false, error: csrf.error }, 403)
+      return
     }
 
     let pathname = ''
     try {
-      pathname = new URL(request.url).pathname
+      pathname = resolveRequestUrl(req).pathname
     } catch {
-      return jsonResp({ ok: false, error: 'Invalid request URL' }, 400)
+      sendNodeJson(res, { ok: false, error: 'Invalid request URL' }, 400)
+      return
     }
 
-    if (!pathname.startsWith(normPrefix)) {
-      return jsonResp({ ok: false, error: 'Invalid slots route prefix' }, 404)
+    if (pathname !== normBase && !pathname.startsWith(`${normBase}/`)) {
+      sendNodeJson(res, { ok: false, error: 'Invalid slots route prefix' }, 404)
+      return
     }
-    const subpath = pathname.slice(normPrefix.length).replace(/^\/+|\/+$/g, '')
+    const subpath = pathname.slice(normBase.length).replace(/^\/+|\/+$/g, '')
     if (!ALLOWED_SLOT_SUBPATHS.has(subpath)) {
-      return jsonResp({ ok: false, error: `Unknown slots route "${subpath}"` }, 404)
+      sendNodeJson(res, { ok: false, error: `Unknown slots route "${subpath}"` }, 404)
+      return
     }
     if (method === 'GET' && subpath !== 'state') {
-      return jsonResp({ ok: false, error: 'Method Not Allowed' }, 405)
+      sendNodeJson(res, { ok: false, error: 'Method Not Allowed' }, 405, { allow: 'POST' })
+      return
     }
     if (method === 'POST' && subpath === 'state') {
-      return jsonResp({ ok: false, error: 'Method Not Allowed' }, 405)
+      sendNodeJson(res, { ok: false, error: 'Method Not Allowed' }, 405, { allow: 'GET' })
+      return
     }
 
     const target = typeof getTarget === 'function' ? getTarget() : null
     if (!target || !target.token || !target.host || !target.port) {
-      return jsonResp(
+      sendNodeJson(
+        res,
         {
           ok: false,
           offline: true,
@@ -174,17 +340,38 @@ export function createBridgeSlotsHandler({ slotsPrefix, getTarget, getConnection
         },
         503,
       )
+      return
     }
 
     let bodyText = ''
     if (method === 'POST') {
       try {
-        bodyText = typeof request.text === 'function' ? await request.text() : ''
-      } catch {
-        return jsonResp({ ok: false, error: 'Failed to read request body' }, 400)
-      }
-      if (Buffer.byteLength(bodyText, 'utf8') > MAX_BODY_BYTES) {
-        return jsonResp({ ok: false, error: 'Request body exceeds 256KB limit' }, 413)
+        bodyText = await readNodeBody(req, MAX_BODY_BYTES)
+      } catch (err) {
+        const status = err?.status === 413 ? 413 : err?.status === 499 ? 499 : 400
+        if (status === 413) {
+          sendNodeJson(
+            res,
+            { ok: false, error: String(err?.message || 'Failed to read request body') },
+            413,
+            { connection: 'close' },
+          )
+          // Drain unread chunks without buffering (listeners already removed by cleanup())
+          // so Node sends a clean FIN rather than a Windows TCP RST while client reads 413.
+          const forceCloseTimer = setTimeout(() => {
+            try {
+              if (!req.destroyed) req.destroy?.()
+            } catch {}
+          }, 1000)
+          forceCloseTimer.unref?.()
+          const clearForceClose = () => clearTimeout(forceCloseTimer)
+          req.on?.('error', clearForceClose)
+          req.once?.('close', clearForceClose)
+          req.resume?.()
+          return
+        }
+        sendNodeJson(res, { ok: false, error: String(err?.message || 'Failed to read request body') }, status)
+        return
       }
     }
 
@@ -198,15 +385,17 @@ export function createBridgeSlotsHandler({ slotsPrefix, getTarget, getConnection
     })
 
     if (!upstream.ok) {
-      return jsonResp({ ok: false, offline: true, error: upstream.error }, upstream.status || 503)
+      sendNodeJson(res, { ok: false, offline: true, error: upstream.error }, upstream.status || 503)
+      return
     }
 
-    return new Response(upstream.body, {
-      status: upstream.status,
-      headers: {
+    if (!res.writableEnded && !res.destroyed) {
+      res.writeHead(upstream.status, {
         'content-type': upstream.contentType,
         'cache-control': 'no-store',
-      },
-    })
+        'content-length': String(Buffer.byteLength(upstream.body, 'utf8')),
+      })
+      res.end(upstream.body)
+    }
   }
 }

@@ -78,7 +78,6 @@ export class AuthPairingService extends Service {
       "'self'",
       'http://127.0.0.1:*',
       'http://localhost:*',
-      'http://[::1]:*',
       'app:',
       'dsh:',
     ]

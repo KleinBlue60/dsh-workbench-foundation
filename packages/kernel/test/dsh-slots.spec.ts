@@ -1,3 +1,4 @@
+import { EventEmitter } from 'node:events'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -8,6 +9,7 @@ import type { AssistantTextEvent, ExecutionPermission, HarnessAdapter, HarnessSe
 import { createWorkbench, type WorkbenchInstance } from '../src/bootstrap.js'
 import { STAGE1_COMPONENT_MANIFESTS, validateComponentGraph } from '../src/components/manifests.js'
 import { collectFilesRecursive } from './helpers/dsh-relay-fixtures.js'
+import { createFakeDshWebServer } from './helpers/dsh-webserver-mock.js'
 
 const WORKSPACE_ROOT = resolve(import.meta.dirname, '../../..')
 
@@ -233,192 +235,252 @@ describe('M4 Slice 4: DSH Native React Slots, Host Bridge Slots Proxy & comp-com
     const unauth = await fetch(`${wb.baseUrl}/api/slots/state`)
     expect(unauth.status).toBe(401)
 
-    // 2. Host-side bridge-api.js proxy security checks
+    // 2. Host-side bridge-api.js proxy security checks over real Node HTTP (req, res)
     const { createBridgeSlotsHandler } = await import(
       pathToFileURL(resolve(WORKSPACE_ROOT, 'packages/dsh-bridge/bridge-api.js')).href
     )
 
     let activeTarget: { host: string; port: number; token: string } | null = null
-    let admitDecision = true
-    const handler = createBridgeSlotsHandler({
-      slotsPrefix: '/workbench-bridge/slots/',
-      getTarget: () => activeTarget,
-      getConnection: () => ({ admit: async () => admitDecision }),
-      state: { mode: 'managed' },
+    let admitResult: any = { peer: { principal: { kind: 'owner' } } }
+    const fakeDshWeb = await createFakeDshWebServer()
+    fakeDshWeb.register({
+      kind: 'prefix',
+      path: '/workbench-bridge/slots',
+      handler: createBridgeSlotsHandler({
+        slotsPrefix: '/workbench-bridge/slots',
+        getTarget: () => activeTarget,
+        getConnection: () => ({ admit: async () => admitResult }),
+        state: { mode: 'managed' },
+      }),
     })
 
-    // Missing CSRF header -> 403
-    const noCsrf = await handler(new Request('http://127.0.0.1:4100/workbench-bridge/slots/state'))
-    expect(noCsrf.status).toBe(403)
+    try {
+      // Missing CSRF header -> 403
+      const noCsrf = await fetch(`${fakeDshWeb.baseUrl}/workbench-bridge/slots/state`)
+      expect(noCsrf.status).toBe(403)
 
-    // Cross-site Sec-Fetch-Site -> 403
-    const crossSite = await handler(
-      new Request('http://127.0.0.1:4100/workbench-bridge/slots/state', {
+      // Cross-site Sec-Fetch-Site -> 403
+      const crossSite = await fetch(`${fakeDshWeb.baseUrl}/workbench-bridge/slots/state`, {
         headers: { 'X-Workbench-Bridge': '1', 'Sec-Fetch-Site': 'cross-site' },
-      }),
-    )
-    expect(crossSite.status).toBe(403)
+      })
+      expect(crossSite.status).toBe(403)
 
-    // Connection admit rejected -> 403
-    admitDecision = false
-    const denied = await handler(
-      new Request('http://127.0.0.1:4100/workbench-bridge/slots/state', {
+      // Real DSH connection.admit rejection shapes -> 401 / 403
+      admitResult = { rejection: 401 }
+      const unauthAdmit = await fetch(`${fakeDshWeb.baseUrl}/workbench-bridge/slots/state`, {
         headers: { 'X-Workbench-Bridge': '1' },
-      }),
-    )
-    expect(denied.status).toBe(403)
-    admitDecision = true
+      })
+      expect(unauthAdmit.status).toBe(401)
 
-    // Disallowed route subpath -> 404
-    const badPath = await handler(
-      new Request('http://127.0.0.1:4100/workbench-bridge/slots/secret-route', {
+      admitResult = { peer: { principal: { kind: 'guest' } } }
+      const nonOwnerAdmit = await fetch(`${fakeDshWeb.baseUrl}/workbench-bridge/slots/state`, {
         headers: { 'X-Workbench-Bridge': '1' },
-      }),
-    )
-    expect(badPath.status).toBe(404)
+      })
+      expect(nonOwnerAdmit.status).toBe(403)
 
-    // Offline target -> fail-open 503 JSON
-    const offlineResp = await handler(
-      new Request('http://127.0.0.1:4100/workbench-bridge/slots/state', {
+      admitResult = false
+      const denied = await fetch(`${fakeDshWeb.baseUrl}/workbench-bridge/slots/state`, {
         headers: { 'X-Workbench-Bridge': '1' },
-      }),
-    )
-    expect(offlineResp.status).toBe(503)
-    const offlineJson = await offlineResp.json()
-    expect(offlineJson.offline).toBe(true)
+      })
+      expect(denied.status).toBe(403)
 
-    // Wire real IPC launch target into host proxy (never sent to client!)
-    activeTarget = { host: wb.host, port: wb.port, token: wb.launchToken }
+      // rejection: null must NOT coerce to Number(null) === 0 -> false 403
+      admitResult = { peer: { principal: { kind: 'owner' } }, rejection: null }
+      const nullRejOffline = await fetch(`${fakeDshWeb.baseUrl}/workbench-bridge/slots/state`, {
+        headers: { 'X-Workbench-Bridge': '1' },
+      })
+      expect(nullRejOffline.status).toBe(503)
 
-    const callBridge = async (method: 'GET' | 'POST', subpath: string, body?: unknown) => {
-      const resp = await handler(
-        new Request(`http://127.0.0.1:4100/workbench-bridge/slots/${subpath}`, {
+      admitResult = { ok: true, rejection: null }
+      const nullRejOkTrue = await fetch(`${fakeDshWeb.baseUrl}/workbench-bridge/slots/state`, {
+        headers: { 'X-Workbench-Bridge': '1' },
+      })
+      expect(nullRejOkTrue.status).toBe(503)
+      admitResult = { peer: { principal: { kind: 'owner' } } }
+
+      // Disallowed route subpath -> 404
+      const badPath = await fetch(`${fakeDshWeb.baseUrl}/workbench-bridge/slots/secret-route`, {
+        headers: { 'X-Workbench-Bridge': '1' },
+      })
+      expect(badPath.status).toBe(404)
+
+      // Offline target -> fail-open 503 JSON
+      const offlineResp = await fetch(`${fakeDshWeb.baseUrl}/workbench-bridge/slots/state`, {
+        headers: { 'X-Workbench-Bridge': '1' },
+      })
+      expect(offlineResp.status).toBe(503)
+      const offlineJson = await offlineResp.json()
+      expect(offlineJson.offline).toBe(true)
+
+      // Wire real IPC launch target into host proxy (never sent to client!)
+      activeTarget = { host: wb.host, port: wb.port, token: wb.launchToken }
+
+      const callBridge = async (method: 'GET' | 'POST', subpath: string, body?: unknown) => {
+        const resp = await fetch(`${fakeDshWeb.baseUrl}/workbench-bridge/slots/${subpath}`, {
           method,
           headers: {
             'X-Workbench-Bridge': '1',
-            Origin: 'http://127.0.0.1:4100',
+            Origin: fakeDshWeb.origin,
             'Sec-Fetch-Site': 'same-origin',
             ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
           },
           ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-        }),
+        })
+        const text = await resp.text()
+        // Security invariant: 256-bit launchToken must NEVER appear in any bridge response
+        expect(text).not.toContain(wb.launchToken)
+        return { status: resp.status, json: JSON.parse(text) }
+      }
+
+      // 3. Initial state + scan + harness settings (3 items only)
+      const st0 = await callBridge('GET', 'state')
+      expect(st0.status).toBe(200)
+      expect(st0.json.compare.componentId).toBe('comp-compare')
+      expect(st0.json.compare.available).toBe(false)
+      expect(st0.json.harnesses.map((h: any) => h.harnessId)).toEqual(['dsh', 'claude', 'codex'])
+
+      const upd = await callBridge('POST', 'settings/harnesses', {
+        harnessId: 'claude',
+        enabled: true,
+        defaultPermission: 'ask',
+        avatarColor: '#C15F3C',
+      })
+      expect(upd.status).toBe(200)
+      expect(upd.json.harness.defaultPermission).toBe('ask')
+      expect(upd.json.harness.avatarColor).toBe('#C15F3C')
+
+      const badColor = await callBridge('POST', 'settings/harnesses', {
+        harnessId: 'claude',
+        avatarColor: 'not-a-hex',
+      })
+      expect(badColor.status).toBe(400)
+
+      // 4. Anti-silent-escalation on permission grant
+      const silentEscalation = await callBridge('POST', 'permission/grant', {
+        sessionId: 'sess-demo-1',
+        harnessId: 'claude',
+        level: 'auto',
+        grantedByHuman: false,
+      })
+      expect(silentEscalation.status).toBe(403)
+
+      const humanGrant = await callBridge('POST', 'permission/grant', {
+        sessionId: 'sess-demo-1',
+        harnessId: 'claude',
+        level: 'auto',
+        grantedByHuman: true,
+      })
+      expect(humanGrant.status).toBe(200)
+      expect(humanGrant.json.effectivePermission).toBe('auto')
+
+      // 5. Flow draft -> clamped step detection -> execution -> ephemeral preview (zero SQLite text-delta) -> followup
+      const workDir = mkTmp('wb-m4-work-')
+      const draft = await callBridge('POST', 'flow/draft', {
+        name: 'DSH出方案→Claude编码',
+        sourceCwd: workDir,
+        dshSessionId: 'dsh-main-1',
+        dshTurn: 1,
+        steps: [
+          {
+            stepId: 'plan',
+            title: '只读出方案',
+            harnessId: 'dsh',
+            instruction: '给出实现方案',
+            permission: 'readonly',
+            isolation: 'readonly-session',
+          },
+          {
+            stepId: 'code',
+            title: '隔离编码',
+            harnessId: 'claude',
+            instruction: '按方案修改代码',
+            permission: 'auto', // > globalDefault 'ask' -> must clamp!
+            isolation: 'temp-sandbox',
+            handoffFromStepIds: ['plan'],
+          },
+        ],
+      })
+      expect(draft.status).toBe(200)
+      expect(draft.json.flow.steps[1].clamped).toBe(true)
+      expect(draft.json.flow.steps[1].effectivePermission).toBe('ask')
+
+      const ran = await callBridge('POST', 'flow/run', {
+        flowId: draft.json.flow.flowId,
+        wait: true,
+      })
+      expect(ran.status).toBe(200)
+      expect(ran.json.flow.status).toBe('completed')
+      expect(ran.json.flow.steps[1].outputPreview).toContain('[claude] reply to:')
+
+      // Verify ephemeral text-delta was cached in-memory for comp-session-drawer, NEVER written to SQLite sync_events
+      const stAfter = await callBridge('GET', 'state')
+      const claudeSess = stAfter.json.sessions.find((s: any) => s.harnessId === 'claude')
+      expect(claudeSess).toBeDefined()
+      expect(claudeSess.streamText).toContain('[claude] reply to:')
+      const persistedEvents = wb.ctx.syncLog.resume({ channelId: claudeSess.channelId, afterChannelSeq: 0, limit: 100 })
+      expect(persistedEvents.some((e) => e.type.includes('text-delta'))).toBe(false)
+
+      // Isolated follow-up from comp-session-drawer
+      const follow = await callBridge('POST', 'session/followup', {
+        sessionId: claudeSess.managedSessionId,
+        text: '补充边界单测',
+        wait: true,
+      })
+      expect(follow.status).toBe(200)
+      expect(follow.json.outputText).toContain('补充边界单测')
+
+      // 6. Verify comp-compare descriptor dynamically turns available when real harness-compare plugin is enabled
+      const loadedCompare = await wb.ctx.pluginManager.addPlugin(
+        '@workbench/plugin-harness-compare',
+        { defaultEngine: 'api-harness', defaultIsolationMode: 'read-only' },
+        true,
       )
-      const text = await resp.text()
-      // Security invariant: 256-bit launchToken must NEVER appear in any bridge response
-      expect(text).not.toContain(wb.launchToken)
-      return { status: resp.status, json: JSON.parse(text) }
+      expect(loadedCompare.status).toBe('active')
+      const stWithCompare = await callBridge('GET', 'state')
+      expect(stWithCompare.status).toBe(200)
+      expect(stWithCompare.json.compare.componentId).toBe('comp-compare')
+      expect(stWithCompare.json.compare.available).toBe(true)
+      expect(stWithCompare.json.compare.path).toBe('/plugins/harness-compare')
+      expect(stWithCompare.json.compare.embedPath).toBe('/plugins/harness-compare?embed=1')
+
+      // 7. readNodeBody > 256KB returns 413 and client abort resolves cleanly without hanging
+      const oversized = await fetch(`${fakeDshWeb.baseUrl}/workbench-bridge/slots/settings/harnesses`, {
+        method: 'POST',
+        headers: { 'X-Workbench-Bridge': '1', Origin: fakeDshWeb.origin, 'content-type': 'application/json' },
+        body: JSON.stringify({ pad: 'x'.repeat(270 * 1024) }),
+      })
+      expect(oversized.status).toBe(413)
+
+      const abortHandler = createBridgeSlotsHandler({
+        slotsPrefix: '/workbench-bridge/slots',
+        getTarget: () => activeTarget,
+        getConnection: null,
+        state: { mode: 'managed' },
+      })
+      const mockReq: any = Object.assign(new EventEmitter(), {
+        method: 'POST',
+        url: '/workbench-bridge/slots/settings/harnesses',
+        headers: { 'x-workbench-bridge': '1', host: '127.0.0.1' },
+        complete: false,
+      })
+      let abortStatus = 0
+      const mockRes: any = {
+        writableEnded: false,
+        destroyed: false,
+        writeHead(status: number) { abortStatus = status },
+        end() { this.writableEnded = true },
+      }
+      const abortPromise = abortHandler(mockReq, mockRes)
+      await Promise.resolve()
+      mockReq.emit('data', Buffer.from('{"partial":'))
+      mockReq.emit('aborted')
+      await abortPromise
+      expect(abortStatus).toBe(499)
+      expect(mockReq.listenerCount('data')).toBe(0)
+      expect(mockReq.listenerCount('close')).toBe(0)
+    } finally {
+      await fakeDshWeb.close()
     }
-
-    // 3. Initial state + scan + harness settings (3 items only)
-    const st0 = await callBridge('GET', 'state')
-    expect(st0.status).toBe(200)
-    expect(st0.json.compare.componentId).toBe('comp-compare')
-    expect(st0.json.compare.available).toBe(false)
-    expect(st0.json.harnesses.map((h: any) => h.harnessId)).toEqual(['dsh', 'claude', 'codex'])
-
-    const upd = await callBridge('POST', 'settings/harnesses', {
-      harnessId: 'claude',
-      enabled: true,
-      defaultPermission: 'ask',
-      avatarColor: '#C15F3C',
-    })
-    expect(upd.status).toBe(200)
-    expect(upd.json.harness.defaultPermission).toBe('ask')
-    expect(upd.json.harness.avatarColor).toBe('#C15F3C')
-
-    const badColor = await callBridge('POST', 'settings/harnesses', {
-      harnessId: 'claude',
-      avatarColor: 'not-a-hex',
-    })
-    expect(badColor.status).toBe(400)
-
-    // 4. Anti-silent-escalation on permission grant
-    const silentEscalation = await callBridge('POST', 'permission/grant', {
-      sessionId: 'sess-demo-1',
-      harnessId: 'claude',
-      level: 'auto',
-      grantedByHuman: false,
-    })
-    expect(silentEscalation.status).toBe(403)
-
-    const humanGrant = await callBridge('POST', 'permission/grant', {
-      sessionId: 'sess-demo-1',
-      harnessId: 'claude',
-      level: 'auto',
-      grantedByHuman: true,
-    })
-    expect(humanGrant.status).toBe(200)
-    expect(humanGrant.json.effectivePermission).toBe('auto')
-
-    // 5. Flow draft -> clamped step detection -> execution -> ephemeral preview (zero SQLite text-delta) -> followup
-    const workDir = mkTmp('wb-m4-work-')
-    const draft = await callBridge('POST', 'flow/draft', {
-      name: 'DSH出方案→Claude编码',
-      sourceCwd: workDir,
-      dshSessionId: 'dsh-main-1',
-      dshTurn: 1,
-      steps: [
-        {
-          stepId: 'plan',
-          title: '只读出方案',
-          harnessId: 'dsh',
-          instruction: '给出实现方案',
-          permission: 'readonly',
-          isolation: 'readonly-session',
-        },
-        {
-          stepId: 'code',
-          title: '隔离编码',
-          harnessId: 'claude',
-          instruction: '按方案修改代码',
-          permission: 'auto', // > globalDefault 'ask' -> must clamp!
-          isolation: 'temp-sandbox',
-          handoffFromStepIds: ['plan'],
-        },
-      ],
-    })
-    expect(draft.status).toBe(200)
-    expect(draft.json.flow.steps[1].clamped).toBe(true)
-    expect(draft.json.flow.steps[1].effectivePermission).toBe('ask')
-
-    const ran = await callBridge('POST', 'flow/run', {
-      flowId: draft.json.flow.flowId,
-      wait: true,
-    })
-    expect(ran.status).toBe(200)
-    expect(ran.json.flow.status).toBe('completed')
-    expect(ran.json.flow.steps[1].outputPreview).toContain('[claude] reply to:')
-
-    // Verify ephemeral text-delta was cached in-memory for comp-session-drawer, NEVER written to SQLite sync_events
-    const stAfter = await callBridge('GET', 'state')
-    const claudeSess = stAfter.json.sessions.find((s: any) => s.harnessId === 'claude')
-    expect(claudeSess).toBeDefined()
-    expect(claudeSess.streamText).toContain('[claude] reply to:')
-    const persistedEvents = wb.ctx.syncLog.resume({ channelId: claudeSess.channelId, afterChannelSeq: 0, limit: 100 })
-    expect(persistedEvents.some((e) => e.type.includes('text-delta'))).toBe(false)
-
-    // Isolated follow-up from comp-session-drawer
-    const follow = await callBridge('POST', 'session/followup', {
-      sessionId: claudeSess.managedSessionId,
-      text: '补充边界单测',
-      wait: true,
-    })
-    expect(follow.status).toBe(200)
-    expect(follow.json.outputText).toContain('补充边界单测')
-
-    // 6. Verify comp-compare descriptor dynamically turns available when real harness-compare plugin is enabled
-    const loadedCompare = await wb.ctx.pluginManager.addPlugin(
-      '@workbench/plugin-harness-compare',
-      { defaultEngine: 'api-harness', defaultIsolationMode: 'read-only' },
-      true,
-    )
-    expect(loadedCompare.status).toBe('active')
-    const stWithCompare = await callBridge('GET', 'state')
-    expect(stWithCompare.status).toBe(200)
-    expect(stWithCompare.json.compare.componentId).toBe('comp-compare')
-    expect(stWithCompare.json.compare.available).toBe(true)
-    expect(stWithCompare.json.compare.path).toBe('/plugins/harness-compare')
-    expect(stWithCompare.json.compare.embedPath).toBe('/plugins/harness-compare?embed=1')
   })
 
   it('loads packages/dsh-bridge/client.js under DSH __ModuleLoader__, injects [uiSession, uiSession.sessionStatus], and renders all 4 native React Slots cleanly', async () => {
@@ -612,84 +674,100 @@ describe('M4 Slice 4: DSH Native React Slots, Host Bridge Slots Proxy & comp-com
       },
     }
 
-    plugin.apply(fakeCtx)
-    await new Promise((r) => setTimeout(r, 25))
+    try {
+      plugin.apply(fakeCtx)
+      await new Promise((r) => setTimeout(r, 25))
 
-    // Verify explicit ['uiSession', 'uiSession.sessionStatus'] injection + all 4 native slots + panel slots
-    expect(injectedServiceSets).toContainEqual(['uiSession', 'uiSession.sessionStatus'])
-    expect(registeredRightTabTypes.some((t) => t.kind === 'workbench.step-chain')).toBe(true)
-    for (const slotName of [
-      'sidebar.panellist',
-      'main',
-      'conversation.input.dock',
-      'conversation.chat.turnTail',
-      'sidebar.right.pane.tab',
-      'sidebar.right.pane.tab.title',
-      'shell.overlay',
-      'settings.section',
-    ]) {
-      expect(registeredSlots.has(slotName), `Slot ${slotName} not registered`).toBe(true)
+      // Verify explicit ['uiSession', 'uiSession.sessionStatus'] injection + all 4 native slots + panel slots
+      expect(injectedServiceSets).toContainEqual(['uiSession', 'uiSession.sessionStatus'])
+      expect(registeredRightTabTypes.some((t) => t.kind === 'workbench.step-chain')).toBe(true)
+      for (const slotName of [
+        'sidebar.panellist',
+        'main',
+        'conversation.input.dock',
+        'conversation.chat.turnTail',
+        'sidebar.right.pane.tab',
+        'sidebar.right.pane.tab.title',
+        'shell.overlay',
+        'settings.section',
+      ]) {
+        expect(registeredSlots.has(slotName), `Slot ${slotName} not registered`).toBe(true)
+      }
+
+      // 1. Render conversation.input.dock (no iframe, no second chat input)
+      const dockEntry = registeredSlots.get('conversation.input.dock')!
+      React.__resetRender()
+      const dockTree = renderTree(dockEntry.render(dockEntry.desc.inject('dsh-s1')))
+      expect(collectTags(dockTree)).not.toContain('iframe')
+      expect(collectTags(dockTree)).not.toContain('textarea')
+      expect(collectText(dockTree).join(' ')).toContain('接力:')
+      expect(collectText(dockTree).join(' ')).toContain('收紧为只读')
+
+      // Zero-intrusion invariant: empty single-turn chat must hide dock even when bridge is offline
+      const idleStore = {
+        getSnapshot: () => ({
+          offline: true,
+          hostSessionStatuses: new Map(),
+          data: { flows: [], sessions: [], approvals: [], mergeReviews: [], harnesses: [] },
+        }),
+        subscribe: () => () => {},
+      }
+      React.__resetRender()
+      const idleDockTree = renderTree(
+        dockEntry.render({ ...dockEntry.desc.inject('idle-s1'), slotsStore: idleStore }),
+      )
+      expect(idleDockTree).toBeNull()
+
+      // 2. Render conversation.chat.turnTail: single-turn returns null, multi-step renders bubble + relay + clamped
+      const tailEntry = registeredSlots.get('conversation.chat.turnTail')!
+      React.__resetRender()
+      const singleTurnTree = renderTree(tailEntry.render({ ...tailEntry.desc.inject('other-session'), turn: 99 }))
+      expect(singleTurnTree).toBeNull()
+
+      React.__resetRender()
+      const multiStepTree = renderTree(tailEntry.render({ ...tailEntry.desc.inject('dsh-s1'), turn: 1 }))
+      expect(collectTags(multiStepTree)).not.toContain('iframe')
+      const tailText = collectText(multiStepTree).join(' ')
+      expect(tailText).toContain('↪ 接力自 第1步')
+      expect(tailText).toContain('已钳制')
+      expect(tailText).toContain('待合并审阅')
+
+      // 3. Render sidebar.right.pane.tab (comp-step-chain) & trigger comp-compare open
+      const rightEntry = registeredSlots.get('sidebar.right.pane.tab')!
+      const rightInjected = rightEntry.desc.inject()
+      React.__resetRender()
+      const stepChainTree = renderTree(rightEntry.render(rightInjected))
+      expect(collectTags(stepChainTree)).not.toContain('iframe')
+      expect(collectText(stepChainTree).join(' ')).toContain('打开对比台 ↗')
+      rightInjected.slotsStore.openCompareView()
+      expect(openedPanels).toEqual(['workbench'])
+      expect(rightInjected.slotsStore.getSnapshot().targetRoutePath).toBe('/plugins/harness-compare')
+
+      // 4. Open comp-session-drawer in shell.overlay and verify isolated stream + merge buttons
+      const overlayEntry = registeredSlots.get('shell.overlay')!
+      const overlayInjected = overlayEntry.desc.inject()
+      overlayInjected.slotsStore.openSessionDrawer('ms_claude_1')
+      React.__resetRender()
+      const drawerTree = renderTree(overlayEntry.render(overlayInjected))
+      const drawerText = collectText(drawerTree).join(' ')
+      expect(drawerText).toContain('wb/ms_claude_1')
+      expect(drawerText).toContain('3 passed (120ms)')
+      expect(drawerText).toContain('确认合并')
+      overlayInjected.slotsStore.closeSessionDrawer()
+
+      // 5. Render settings.section (3 per-harness controls only, no theme toggle)
+      const settingsEntry = registeredSlots.get('settings.section')!
+      React.__resetRender()
+      const settingsTree = renderTree(settingsEntry.render(settingsEntry.desc.inject()))
+      const settingsText = collectText(settingsTree).join(' ')
+      expect(settingsText).toContain('DeepSeek Harness (dsh)')
+      expect(settingsText).toContain('Claude Code (claude)')
+      expect(settingsText).toContain('Codex CLI (codex)')
+      expect(settingsText).toContain('自动扫描本机执行端')
+      expect(settingsText).not.toMatch(/深色模式|浅色模式|主题切换/)
+    } finally {
+      for (const off of [...disposers].reverse()) off()
     }
-
-    // 1. Render conversation.input.dock (no iframe, no second chat input)
-    const dockEntry = registeredSlots.get('conversation.input.dock')!
-    React.__resetRender()
-    const dockTree = renderTree(dockEntry.render(dockEntry.desc.inject('dsh-s1')))
-    expect(collectTags(dockTree)).not.toContain('iframe')
-    expect(collectTags(dockTree)).not.toContain('textarea')
-    expect(collectText(dockTree).join(' ')).toContain('接力:')
-    expect(collectText(dockTree).join(' ')).toContain('收紧为只读')
-
-    // 2. Render conversation.chat.turnTail: single-turn returns null, multi-step renders bubble + relay + clamped
-    const tailEntry = registeredSlots.get('conversation.chat.turnTail')!
-    React.__resetRender()
-    const singleTurnTree = renderTree(tailEntry.render({ ...tailEntry.desc.inject('other-session'), turn: 99 }))
-    expect(singleTurnTree).toBeNull()
-
-    React.__resetRender()
-    const multiStepTree = renderTree(tailEntry.render({ ...tailEntry.desc.inject('dsh-s1'), turn: 1 }))
-    expect(collectTags(multiStepTree)).not.toContain('iframe')
-    const tailText = collectText(multiStepTree).join(' ')
-    expect(tailText).toContain('↪ 接力自 第1步')
-    expect(tailText).toContain('已钳制')
-    expect(tailText).toContain('待合并审阅')
-
-    // 3. Render sidebar.right.pane.tab (comp-step-chain) & trigger comp-compare open
-    const rightEntry = registeredSlots.get('sidebar.right.pane.tab')!
-    const rightInjected = rightEntry.desc.inject()
-    React.__resetRender()
-    const stepChainTree = renderTree(rightEntry.render(rightInjected))
-    expect(collectTags(stepChainTree)).not.toContain('iframe')
-    expect(collectText(stepChainTree).join(' ')).toContain('打开对比台 ↗')
-    rightInjected.slotsStore.openCompareView()
-    expect(openedPanels).toEqual(['workbench'])
-    expect(rightInjected.slotsStore.getSnapshot().targetRoutePath).toBe('/plugins/harness-compare')
-
-    // 4. Open comp-session-drawer in shell.overlay and verify isolated stream + merge buttons
-    const overlayEntry = registeredSlots.get('shell.overlay')!
-    const overlayInjected = overlayEntry.desc.inject()
-    overlayInjected.slotsStore.openSessionDrawer('ms_claude_1')
-    React.__resetRender()
-    const drawerTree = renderTree(overlayEntry.render(overlayInjected))
-    const drawerText = collectText(drawerTree).join(' ')
-    expect(drawerText).toContain('wb/ms_claude_1')
-    expect(drawerText).toContain('3 passed (120ms)')
-    expect(drawerText).toContain('确认合并')
-    overlayInjected.slotsStore.closeSessionDrawer()
-
-    // 5. Render settings.section (3 per-harness controls only, no theme toggle)
-    const settingsEntry = registeredSlots.get('settings.section')!
-    React.__resetRender()
-    const settingsTree = renderTree(settingsEntry.render(settingsEntry.desc.inject()))
-    const settingsText = collectText(settingsTree).join(' ')
-    expect(settingsText).toContain('DeepSeek Harness (dsh)')
-    expect(settingsText).toContain('Claude Code (claude)')
-    expect(settingsText).toContain('Codex CLI (codex)')
-    expect(settingsText).toContain('自动扫描本机执行端')
-    expect(settingsText).not.toMatch(/深色模式|浅色模式|主题切换/)
-
-    // 6. Clean disposal
-    for (const off of disposers.reverse()) off()
     expect(registeredSlots.size).toBe(0)
   })
 })

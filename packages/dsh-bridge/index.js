@@ -11,7 +11,12 @@
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { createBridgeSlotsHandler, verifyBridgeCsrf } from './bridge-api.js'
+import {
+  checkConnectionAdmission,
+  createBridgeSlotsHandler,
+  sendNodeJson,
+  verifyBridgeCsrf,
+} from './bridge-api.js'
 import { registerDshHostProxy } from './host-proxy.js'
 import { createController } from './kernel-controller.js'
 
@@ -34,8 +39,10 @@ const DEFAULTS = {
   themeSync: true,
   statusPath: '/workbench-bridge/status',
   restartPath: '/workbench-bridge/restart',
-  slotsPath: '/workbench-bridge/slots/',
+  slotsPath: '/workbench-bridge/slots',
   logLines: 40,
+  healthCheckMs: 5000,
+  crashRestartBaseMs: 1000,
 }
 
 export function apply(ctx, config) {
@@ -96,38 +103,31 @@ export function apply(ctx, config) {
         scoped.webServer.register({
           kind: 'exact',
           path: cfg.restartPath,
-          handler: async (request) => {
-            const method = String(request?.method || 'GET').toUpperCase()
+          handler: async (req, res) => {
+            const method = String(req?.method || 'GET').toUpperCase()
             if (method !== 'POST') {
-              return new Response(JSON.stringify({ ok: false, error: 'Method Not Allowed' }), {
-                status: 405,
-                headers: {
-                  allow: 'POST',
-                  'content-type': 'application/json; charset=utf-8',
-                  'cache-control': 'no-store',
-                },
-              })
+              sendNodeJson(res, { ok: false, error: 'Method Not Allowed' }, 405, { allow: 'POST' })
+              return
+            }
+
+            const admit = await checkConnectionAdmission(ctx.get?.('connection') ?? null, req)
+            if (!admit.ok) {
+              sendNodeJson(res, { ok: false, restarted: false, error: admit.error }, admit.status || 403)
+              return
             }
 
             // RT-01: CSRF protection via custom header + Origin / Sec-Fetch-Site validation
-            const csrfCheck = verifyBridgeCsrf(request)
+            const csrfCheck = verifyBridgeCsrf(req)
             if (!csrfCheck.ok) {
-              return new Response(
-                JSON.stringify({ ok: false, restarted: false, error: csrfCheck.error }),
-                {
-                  status: 403,
-                  headers: {
-                    'content-type': 'application/json; charset=utf-8',
-                    'cache-control': 'no-store',
-                  },
-                },
-              )
+              sendNodeJson(res, { ok: false, restarted: false, error: csrfCheck.error }, 403)
+              return
             }
 
             const result = await controller.restart()
             // RT-14: External adopted instances are not managed -> return 409 Conflict
             if (result.reason === 'external-not-managed') {
-              return jsonResponse(
+              sendNodeJson(
+                res,
                 {
                   ...publicStatus(state),
                   restarted: false,
@@ -135,8 +135,9 @@ export function apply(ctx, config) {
                 },
                 409,
               )
+              return
             }
-            return jsonResponse({
+            sendNodeJson(res, {
               ...publicStatus(state),
               restarted: Boolean(result.ok),
               ...(result.reason ? { reason: result.reason } : {}),
@@ -177,6 +178,8 @@ function normalize(config) {
   cfg.embedPort = Number(cfg.embedPort) || 0
   cfg.startupTimeoutMs = Number(cfg.startupTimeoutMs) || DEFAULTS.startupTimeoutMs
   cfg.logLines = Math.max(10, Number(cfg.logLines) || DEFAULTS.logLines)
+  cfg.healthCheckMs = Math.max(200, Number(cfg.healthCheckMs) || DEFAULTS.healthCheckMs)
+  cfg.crashRestartBaseMs = Math.max(50, Number(cfg.crashRestartBaseMs) || DEFAULTS.crashRestartBaseMs)
   cfg.autoStart = cfg.autoStart !== false
   cfg.embedProxy = cfg.embedProxy !== false
   cfg.themeSync = cfg.themeSync !== false
@@ -184,7 +187,7 @@ function normalize(config) {
   if (!cfg.statusPath.startsWith('/')) cfg.statusPath = `/${cfg.statusPath}`
   if (!cfg.restartPath.startsWith('/')) cfg.restartPath = `/${cfg.restartPath}`
   if (!cfg.slotsPath.startsWith('/')) cfg.slotsPath = `/${cfg.slotsPath}`
-  if (!cfg.slotsPath.endsWith('/')) cfg.slotsPath = `${cfg.slotsPath}/`
+  cfg.slotsPath = cfg.slotsPath.replace(/\/+$/, '') || '/workbench-bridge/slots'
   return cfg
 }
 

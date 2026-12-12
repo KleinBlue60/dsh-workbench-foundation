@@ -83,7 +83,16 @@ export function createEmbedProxy({
             statusCode !== 304
 
           if (themeSync && hasResponseBody && contentType.includes('text/html')) {
-            collect(upstreamRes, (body) => {
+            collect(upstreamRes, (err, body) => {
+              if (err) {
+                if (!res.headersSent && !res.destroyed) {
+                  respondBadGateway(res, err)
+                } else if (!res.destroyed) {
+                  res.destroy()
+                }
+                return
+              }
+              if (res.headersSent || res.destroyed) return
               const html = injectTheme(body)
               const headers = { ...upstreamRes.headers }
               delete headers['content-encoding']
@@ -95,6 +104,9 @@ export function createEmbedProxy({
             })
             return
           }
+          upstreamRes.on('error', () => {
+            if (!res.destroyed) res.destroy()
+          })
           res.writeHead(statusCode, upstreamRes.headers)
           upstreamRes.pipe(res)
         },
@@ -104,8 +116,15 @@ export function createEmbedProxy({
       return
     }
     upstream.on('error', (error) => respondBadGateway(res, error))
+    req.on('error', () => upstream.destroy())
+    res.on('error', () => upstream.destroy())
+    res.on('close', () => {
+      if (!res.writableFinished) upstream.destroy()
+    })
     req.pipe(upstream)
   })
+  // Prevent Node's default 5-minute requestTimeout from dropping long-lived proxied streams
+  server.requestTimeout = 0
 
   server.on('connection', (socket) => {
     sockets.add(socket)
@@ -116,21 +135,44 @@ export function createEmbedProxy({
   // with `Host` rewritten to the upstream address (RT-15) and IPC auth token injected.
   server.on('upgrade', (req, socket, head) => {
     const authToken = typeof getAuthToken === 'function' ? getAuthToken() : ''
+    if (socket instanceof net.Socket) {
+      socket.setTimeout(0)
+      socket.setNoDelay(true)
+      socket.setKeepAlive(true, 30000)
+    }
     const upstream = net.connect(upstreamPort, upstreamHost, () => {
+      if (socket.destroyed || upstream.destroyed) {
+        if (!socket.destroyed) socket.destroy()
+        if (!upstream.destroyed) upstream.destroy()
+        return
+      }
       try {
+        upstream.setTimeout(0)
+        upstream.setNoDelay(true)
+        upstream.setKeepAlive(true, 30000)
         upstream.write(serializeRequest(req, upstreamHost, upstreamPort, authToken))
         if (head && head.length) upstream.write(head)
         upstream.pipe(socket)
         socket.pipe(upstream)
       } catch {
-        socket.destroy()
+        if (!socket.destroyed) socket.destroy()
+        if (!upstream.destroyed) upstream.destroy()
       }
     })
     sockets.add(upstream)
-    upstream.on('close', () => sockets.delete(upstream))
-    upstream.on('error', () => socket.destroy())
-    socket.on('error', () => upstream.destroy())
-    socket.on('close', () => upstream.destroy())
+    upstream.on('close', () => {
+      sockets.delete(upstream)
+      if (!socket.destroyed) socket.destroy()
+    })
+    upstream.on('error', () => {
+      if (!socket.destroyed) socket.destroy()
+    })
+    socket.on('error', () => {
+      if (!upstream.destroyed) upstream.destroy()
+    })
+    socket.on('close', () => {
+      if (!upstream.destroyed) upstream.destroy()
+    })
   })
 
   return new Promise((resolve) => {
@@ -209,9 +251,20 @@ export function serializeRequest(req, upstreamHost, upstreamPort, authToken) {
 
 function collect(stream, done) {
   const chunks = []
+  let settled = false
+  const finish = (err, body) => {
+    if (settled) return
+    settled = true
+    done(err, body)
+  }
   stream.on('data', (chunk) => chunks.push(Buffer.from(chunk)))
-  stream.on('end', () => done(Buffer.concat(chunks).toString('utf8')))
-  stream.on('error', () => done(''))
+  stream.on('end', () => finish(null, Buffer.concat(chunks).toString('utf8')))
+  stream.on('error', (err) => finish(err || new Error('upstream response error'), ''))
+  stream.on('close', () => {
+    if (!stream.complete) {
+      finish(new Error('upstream response closed prematurely'), '')
+    }
+  })
 }
 
 export function injectTheme(html) {
@@ -226,6 +279,7 @@ export function injectTheme(html) {
 }
 
 function respondBadGateway(res, error) {
+  if (res.destroyed || res.writableEnded) return
   if (res.headersSent) {
     try {
       res.end()

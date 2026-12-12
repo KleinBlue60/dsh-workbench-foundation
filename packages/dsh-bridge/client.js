@@ -265,7 +265,7 @@ window.__ModuleLoader__.load({
         snap.data.sessions[0]
       const pendingApprovals = snap.data.approvals.length + snap.data.mergeReviews.length
       const hostPending = snap.hostStatus?.pendingInteraction
-      if (!snap.offline && !activeFlow && !activeSession && !pendingApprovals && !hostPending) return null
+      if (!activeFlow && !activeSession && !pendingApprovals && !hostPending) return null
 
       const currentPerm = activeSession?.effectivePermission || 'ask'
       const nextElevate = currentPerm === 'readonly' ? 'ask' : 'auto'
@@ -592,16 +592,21 @@ window.__ModuleLoader__.load({
             const value = await response.json()
             if (cancelled) return
             setInfo(value)
-            if (value.phase === 'restarting' || restartingRef.current) { setPhase('starting'); schedule(700); return }
+            if (value.phase === 'restarting' || restartingRef.current || (sawReady && (value.phase === 'spawning' || value.phase === 'probing'))) {
+              setPhase('starting'); schedule(700); return
+            }
             if (value.running && value.frameUrl) {
               if (value.pid && lastPid && value.pid !== lastPid) {
                 themeForLoad.current = darkRef.current ? 'dark' : 'light'
                 setReloadKey((c) => c + 1)
               }
-              lastPid = value.pid ?? lastPid; sawReady = true; setPhase('ready'); schedule(8000); return
+              lastPid = value.pid ?? lastPid; sawReady = true; setError(''); setPhase('ready'); schedule(8000); return
             }
-            if (sawReady || value.phase === 'error' || value.mode === 'blocked' || value.mode === 'crashed') {
+            if (value.mode === 'blocked') {
               setError(value.error || t('failed')); setPhase('error'); return
+            }
+            if (sawReady || value.phase === 'error' || value.mode === 'crashed') {
+              setError(value.error || t('failed')); setPhase('error'); schedule(4000); return
             }
             setPhase(tries > 4 ? 'starting' : 'probing')
           } catch {
@@ -610,7 +615,7 @@ window.__ModuleLoader__.load({
             if (tries >= 3) { setInfo({ running: true, frameUrl: FALLBACK_FRAME, themeSync: false, logs: [] }); sawReady = true; setPhase('ready'); return }
             setPhase('probing')
           }
-          if (!sawReady && tries >= 30) { setError(t('timeout')); setPhase('error'); return }
+          if (!sawReady && tries >= 40) { setError(t('timeout')); setPhase('error'); schedule(4000); return }
           schedule(sawReady ? 8000 : 700)
         }
         poll()

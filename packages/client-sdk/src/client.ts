@@ -72,6 +72,9 @@ export interface CreateWorkbenchClientOptions {
   wsUrl: string
   theme: ThemeController
   onNavigate?: (path: string) => void
+  heartbeatIntervalMs?: number
+  pongTimeoutMs?: number
+  reconnectBaseMs?: number
 }
 
 export function createWorkbenchClient(options: CreateWorkbenchClientOptions): WorkbenchHostClient {
@@ -84,10 +87,21 @@ export function createWorkbenchClient(options: CreateWorkbenchClientOptions): Wo
   const entryErrors = ref<Record<string, string>>({})
   const toasts = ref<ToastItem[]>([])
 
+  const heartbeatIntervalMs = Math.max(50, options.heartbeatIntervalMs ?? 15000)
+  const pongTimeoutMs = Math.max(50, options.pongTimeoutMs ?? 10000)
+  const reconnectBaseMs = Math.max(50, options.reconnectBaseMs ?? 500)
+
+  const WAKE_COOLDOWN_MS = 300
+
   let navigatorFn: (path: string) => void = options.onNavigate ?? (() => {})
   let ws: WebSocket | null = null
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null
   let heartbeatTimer: ReturnType<typeof setInterval> | null = null
+  let pongTimer: ReturnType<typeof setTimeout> | null = null
+  let pongDeadlineAt = 0
+  let lastWakeAt = -Infinity
+  let reconnectAttempt = 0
+  let lifecycleBound = false
   let manuallyClosed = false
   let rpcSeq = 0
   let toastSeq = 0
@@ -422,19 +436,177 @@ export function createWorkbenchClient(options: CreateWorkbenchClientOptions): Wo
     }
   }
 
+  const clearPongTimer = () => {
+    if (pongTimer) {
+      clearTimeout(pongTimer)
+      pongTimer = null
+    }
+    pongDeadlineAt = 0
+  }
+
+  const clearTimers = () => {
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer)
+      reconnectTimer = null
+    }
+    if (heartbeatTimer) {
+      clearInterval(heartbeatTimer)
+      heartbeatTimer = null
+    }
+    clearPongTimer()
+  }
+
+  const rejectPendingRpcs = (reason: string) => {
+    for (const [id, pending] of pendingRpcs.entries()) {
+      clearTimeout(pending.timer)
+      pending.reject(new Error(reason))
+      pendingRpcs.delete(id)
+    }
+  }
+
+  const scheduleReconnect = () => {
+    if (manuallyClosed) return
+    const delayMs = Math.min(4000, reconnectBaseMs * Math.pow(2, Math.min(reconnectAttempt, 4)))
+    reconnectAttempt += 1
+    if (reconnectTimer) clearTimeout(reconnectTimer)
+    reconnectTimer = setTimeout(connect, delayMs)
+  }
+
+  const teardownSocket = (
+    target: WebSocket,
+    reason: string,
+    shouldReconnect: boolean,
+    closeCode?: number,
+  ) => {
+    if (ws === target) {
+      ws = null
+    }
+    if (heartbeatTimer) {
+      clearInterval(heartbeatTimer)
+      heartbeatTimer = null
+    }
+    clearPongTimer()
+    connected.value = false
+    connecting.value = false
+    rejectPendingRpcs(reason)
+
+    if (closeCode !== undefined) {
+      try {
+        target.close(closeCode, reason)
+      } catch {
+        // Ignore close errors
+      }
+    }
+
+    if (shouldReconnect && !manuallyClosed) {
+      scheduleReconnect()
+    }
+  }
+
+  const armPongTimer = (active: WebSocket, deadlineMs: number, deadlineAt: number) => {
+    if (pongTimer) {
+      clearTimeout(pongTimer)
+    }
+    pongDeadlineAt = deadlineAt
+    pongTimer = setTimeout(() => {
+      pongTimer = null
+      pongDeadlineAt = 0
+      if (ws === active && active.readyState === WebSocket.OPEN) {
+        // Half-open TCP socket (e.g. after OS sleep/suspend): force close and reconnect immediately
+        teardownSocket(active, 'Heartbeat pong timeout', true, 4000)
+      }
+    }, deadlineMs)
+  }
+
+  const probeSocketLiveness = (deadlineMs = pongTimeoutMs) => {
+    const active = ws
+    if (!active || active.readyState !== WebSocket.OPEN) return
+
+    const now = Date.now()
+    const nextDeadlineAt = now + deadlineMs
+    if (pongTimer) {
+      if (nextDeadlineAt < pongDeadlineAt) {
+        armPongTimer(active, deadlineMs, nextDeadlineAt)
+      }
+      return
+    }
+
+    if (!sendFrame({ type: 'ping', ts: now })) return
+    armPongTimer(active, deadlineMs, nextDeadlineAt)
+  }
+
+  const handleWakeEvent = () => {
+    if (manuallyClosed) return
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+    const now = Date.now()
+    if (now - lastWakeAt < WAKE_COOLDOWN_MS) return
+    lastWakeAt = now
+    if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+      reconnectAttempt = 0
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer)
+        reconnectTimer = null
+      }
+      connect()
+      return
+    }
+    if (ws.readyState === WebSocket.OPEN) {
+      probeSocketLiveness(Math.min(5000, pongTimeoutMs))
+    }
+  }
+
+  const bindLifecycleListeners = () => {
+    if (lifecycleBound) return
+    lifecycleBound = true
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('online', handleWakeEvent)
+    }
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', handleWakeEvent)
+    }
+  }
+
+  const unbindLifecycleListeners = () => {
+    if (!lifecycleBound) return
+    lifecycleBound = false
+    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+      window.removeEventListener('online', handleWakeEvent)
+    }
+    if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+      document.removeEventListener('visibilitychange', handleWakeEvent)
+    }
+  }
+
   const connect = () => {
     if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
       return
     }
+    if (ws) {
+      teardownSocket(ws, 'WebSocket replaced', false)
+    }
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer)
+      reconnectTimer = null
+    }
     manuallyClosed = false
     connecting.value = true
+    bindLifecycleListeners()
 
     const socket = new WebSocket(options.wsUrl)
     ws = socket
 
     socket.onopen = () => {
+      if (ws !== socket) {
+        try {
+          socket.close()
+        } catch {
+          // Ignore stale socket close
+        }
+        return
+      }
       connected.value = true
       connecting.value = false
+      clearPongTimer()
 
       // Re-subscribe all active state buckets upon reconnect
       for (const [key, bucket] of stateBuckets.entries()) {
@@ -445,13 +617,19 @@ export function createWorkbenchClient(options: CreateWorkbenchClientOptions): Wo
 
       if (heartbeatTimer) clearInterval(heartbeatTimer)
       heartbeatTimer = setInterval(() => {
-        sendFrame({ type: 'ping', ts: Date.now() })
-      }, 25000)
+        probeSocketLiveness()
+      }, heartbeatIntervalMs)
     }
 
     socket.onmessage = (evt) => {
+      if (ws !== socket) return
       try {
         const frame = JSON.parse(String(evt.data)) as ServerToClientFrame
+        if (!frame || typeof frame !== 'object' || typeof frame.type !== 'string') {
+          return
+        }
+        clearPongTimer()
+        reconnectAttempt = 0
         handleServerFrame(frame)
       } catch {
         // Ignore malformed frames
@@ -459,21 +637,8 @@ export function createWorkbenchClient(options: CreateWorkbenchClientOptions): Wo
     }
 
     socket.onclose = () => {
-      connected.value = false
-      connecting.value = false
-      if (heartbeatTimer) {
-        clearInterval(heartbeatTimer)
-        heartbeatTimer = null
-      }
-      for (const [id, pending] of pendingRpcs.entries()) {
-        clearTimeout(pending.timer)
-        pending.reject(new Error('WebSocket disconnected'))
-        pendingRpcs.delete(id)
-      }
-      if (!manuallyClosed) {
-        if (reconnectTimer) clearTimeout(reconnectTimer)
-        reconnectTimer = setTimeout(connect, 1500)
-      }
+      if (ws !== socket) return
+      teardownSocket(socket, 'WebSocket disconnected', true)
     }
 
     socket.onerror = () => {
@@ -483,16 +648,23 @@ export function createWorkbenchClient(options: CreateWorkbenchClientOptions): Wo
 
   const disconnect = () => {
     manuallyClosed = true
-    if (reconnectTimer) {
-      clearTimeout(reconnectTimer)
-      reconnectTimer = null
+    reconnectAttempt = 0
+    lastWakeAt = -Infinity
+    unbindLifecycleListeners()
+    clearTimers()
+    const current = ws
+    if (current) {
+      teardownSocket(current, 'WebSocket disconnected', false)
+      try {
+        current.close()
+      } catch {
+        // Ignore close errors
+      }
+    } else {
+      connected.value = false
+      connecting.value = false
+      rejectPendingRpcs('WebSocket disconnected')
     }
-    if (heartbeatTimer) {
-      clearInterval(heartbeatTimer)
-      heartbeatTimer = null
-    }
-    ws?.close()
-    ws = null
   }
 
   return {

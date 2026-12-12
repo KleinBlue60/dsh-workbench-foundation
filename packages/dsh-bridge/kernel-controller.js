@@ -23,6 +23,8 @@ import {
 
 /** RT-03: Must strictly exceed kernel cli.ts 6000ms fail-safe timer. */
 export const GRACEFUL_SHUTDOWN_MS = 7000
+const MAX_AUTO_RECOVERIES = 5
+const HEALTHY_STREAK_RESET_MS = 30000
 
 export function createController({ cfg, state, log, workspaceRoot, onLaunchToken }) {
   /** @type {import('node:child_process').ChildProcess | null} */
@@ -36,6 +38,104 @@ export function createController({ cfg, state, log, workspaceRoot, onLaunchToken
   let spawnSettled = false
   let disposed = false
   let exitHook = null
+  let crashStreak = 0
+  /** @type {number | string | null} */
+  let lastExitCode = null
+  /** @type {string | null} */
+  let lastExitSignal = null
+  let spawnFailureKind = ''
+  /** @type {ReturnType<typeof setTimeout> | null} */
+  let recoveryTimer = null
+  /** @type {ReturnType<typeof setTimeout> | null} */
+  let externalWatchTimer = null
+  /** @type {ReturnType<typeof setTimeout> | null} */
+  let healthyResetTimer = null
+
+  const clearWatchdogs = () => {
+    if (recoveryTimer) {
+      clearTimeout(recoveryTimer)
+      recoveryTimer = null
+    }
+    if (externalWatchTimer) {
+      clearTimeout(externalWatchTimer)
+      externalWatchTimer = null
+    }
+    if (healthyResetTimer) {
+      clearTimeout(healthyResetTimer)
+      healthyResetTimer = null
+    }
+  }
+
+  const scheduleHealthyReset = () => {
+    if (healthyResetTimer) clearTimeout(healthyResetTimer)
+    healthyResetTimer = setTimeout(() => {
+      healthyResetTimer = null
+      if (state.running && state.mode === 'managed') {
+        crashStreak = 0
+      }
+    }, HEALTHY_STREAK_RESET_MS)
+    healthyResetTimer.unref?.()
+  }
+
+  const startExternalWatchdog = () => {
+    if (externalWatchTimer) clearTimeout(externalWatchTimer)
+    const intervalMs = Math.max(200, Number(cfg.healthCheckMs) || 5000)
+    const tick = async () => {
+      externalWatchTimer = null
+      if (disposed || state.mode !== 'external' || !state.running) return
+      const probe = await probeWorkbench(cfg.host, cfg.port, 1500)
+      if (disposed || state.mode !== 'external') return
+      if (probe.up && probe.isWorkbench) {
+        externalWatchTimer = setTimeout(() => void tick(), intervalMs)
+        externalWatchTimer.unref?.()
+        return
+      }
+      log.warn(`external workbench on ${cfg.host}:${cfg.port} went offline`)
+      state.running = false
+      if (cfg.autoStart) {
+        state.mode = 'stopped'
+        state.error = ''
+        setPhase('restarting')
+        log.info('promoting bridge from offline external mode to managed mode')
+        void start()
+      } else {
+        state.mode = 'stopped'
+        state.error = `外部工作台基座（${cfg.host}:${cfg.port}）已停止运行。`
+        setPhase('error')
+      }
+    }
+    externalWatchTimer = setTimeout(() => void tick(), intervalMs)
+    externalWatchTimer.unref?.()
+  }
+
+  const scheduleCrashRecovery = (code, signal) => {
+    if (disposed || !cfg.autoStart || crashStreak >= MAX_AUTO_RECOVERIES) {
+      state.running = false
+      state.mode = 'crashed'
+      state.error = `工作台基座进程已退出（code=${code}${signal ? `, signal=${signal}` : ''}）。`
+      setPhase('error')
+      return
+    }
+    crashStreak += 1
+    const baseMs = Math.max(50, Number(cfg.crashRestartBaseMs) || 1000)
+    const delayMs = Math.min(8000, baseMs * Math.pow(2, crashStreak - 1))
+    state.running = false
+    state.mode = 'crashed'
+    state.error = `工作台基座进程意外退出（code=${code}${signal ? `, signal=${signal}` : ''}），将在 ${delayMs}ms 后自动拉起（第 ${crashStreak}/${MAX_AUTO_RECOVERIES} 次）。`
+    setPhase('restarting')
+    state.logs.push(
+      truncateLine(
+        `[bridge] base crashed (code=${code}, signal=${signal}); auto-recovering in ${delayMs}ms (${crashStreak}/${MAX_AUTO_RECOVERIES})`,
+      ),
+    )
+    log.warn(`workbench base crashed, auto-recovering in ${delayMs}ms (attempt ${crashStreak}/${MAX_AUTO_RECOVERIES})`)
+    if (recoveryTimer) clearTimeout(recoveryTimer)
+    recoveryTimer = setTimeout(() => {
+      recoveryTimer = null
+      if (!disposed) void start()
+    }, delayMs)
+    recoveryTimer.unref?.()
+  }
 
   const setPhase = (phase) => {
     state.phase = phase
@@ -52,6 +152,24 @@ export function createController({ cfg, state, log, workspaceRoot, onLaunchToken
     } catch {}
   }
 
+  const adoptExternal = () => {
+    // External instances do not share an IPC launchToken with this bridge:
+    // connect directly to the kernel's same-origin URL (cookie auth + postMessage theme sync)
+    // instead of routing through an unauthenticated embed-proxy port (which would trigger WS 403 loops).
+    closeProxy()
+    crashStreak = 0
+    state.mode = 'external'
+    state.running = true
+    state.error = ''
+    state.embedPort = null
+    state.themeSync = false
+    state.frameUrl = `http://${cfg.host}:${cfg.port}/`
+    log.info(`adopted the workbench already listening on ${cfg.host}:${cfg.port}`)
+    setPhase('ready')
+    startExternalWatchdog()
+    return { ok: true }
+  }
+
   async function start() {
     if (disposed) return { ok: false, reason: 'disposed' }
     if (state.running) return { ok: true }
@@ -65,18 +183,7 @@ export function createController({ cfg, state, log, workspaceRoot, onLaunchToken
       if (disposed) return { ok: false, reason: 'disposed' }
 
       if (probe.up && probe.isWorkbench) {
-        state.mode = 'external'
-        state.running = true
-        state.error = ''
-        state.frameUrl = `http://${cfg.host}:${cfg.port}/`
-        log.info(`adopted the workbench already listening on ${cfg.host}:${cfg.port}`)
-        await startProxy()
-        if (disposed) {
-          closeProxy()
-          return { ok: false, reason: 'disposed' }
-        }
-        setPhase('ready')
-        return { ok: true }
+        return adoptExternal()
       }
       if (probe.up && !probe.isWorkbench) {
         state.mode = 'blocked'
@@ -110,6 +217,16 @@ export function createController({ cfg, state, log, workspaceRoot, onLaunchToken
       }
       if (!ready) {
         await stopChild()
+        if (disposed) return { ok: false, reason: 'disposed' }
+        const reprobe = await probeWorkbench(cfg.host, cfg.port, 1500)
+        if (disposed) return { ok: false, reason: 'disposed' }
+        if (reprobe.up && reprobe.isWorkbench) {
+          return adoptExternal()
+        }
+        if (crashStreak > 0 && !stopping && !restarting && spawnFailureKind !== 'no-runtime') {
+          scheduleCrashRecovery(lastExitCode, lastExitSignal)
+          return { ok: false, reason: 'crash-recovery-retry' }
+        }
         state.error =
           state.error ||
           `工作台基座在 ${Math.round(cfg.startupTimeoutMs / 1000)}s 内没有响应 ${cfg.host}:${cfg.port}。`
@@ -117,22 +234,49 @@ export function createController({ cfg, state, log, workspaceRoot, onLaunchToken
         return { ok: false, reason: 'timeout' }
       }
 
-      state.mode = 'managed'
-      state.running = true
-      state.error = ''
-      state.frameUrl = `http://${cfg.host}:${cfg.port}/`
       await startProxy()
       if (disposed) {
         closeProxy()
         await stopChild()
         return { ok: false, reason: 'disposed' }
       }
+      if (!child || !isAlive(child)) {
+        closeProxy()
+        await stopChild()
+        state.running = false
+        if (disposed) return { ok: false, reason: 'disposed' }
+        const reprobe = await probeWorkbench(cfg.host, cfg.port, 1500)
+        if (disposed) return { ok: false, reason: 'disposed' }
+        if (reprobe.up && reprobe.isWorkbench) {
+          return adoptExternal()
+        }
+        if (!stopping && !restarting) {
+          scheduleCrashRecovery(lastExitCode, lastExitSignal)
+          return { ok: false, reason: 'crashed-during-proxy-start' }
+        }
+        setPhase('error')
+        return { ok: false, reason: 'crashed-during-proxy-start' }
+      }
+
+      state.mode = 'managed'
+      state.running = true
+      state.error = ''
+      if (!proxy) {
+        state.frameUrl = `http://${cfg.host}:${cfg.port}/`
+      }
       setPhase('ready')
+      scheduleHealthyReset()
       log.info(`spawned the workbench base (pid ${state.pid}) on ${cfg.host}:${cfg.port}`)
       return { ok: true }
     })()
       .catch(async (error) => {
+        closeProxy()
         await stopChild().catch(() => {})
+        if (disposed) return { ok: false, reason: 'disposed' }
+        if (crashStreak > 0 && !stopping && !restarting) {
+          scheduleCrashRecovery('ERR', null)
+          return { ok: false, reason: 'crash-recovery-retry' }
+        }
         state.error = String(error?.message || error)
         setPhase('error')
         log.error('bridge start failed', error)
@@ -149,6 +293,9 @@ export function createController({ cfg, state, log, workspaceRoot, onLaunchToken
     const candidates = nodeCandidates(cfg)
     let index = 0
     spawnSettled = false
+    lastExitCode = null
+    lastExitSignal = null
+    spawnFailureKind = ''
 
     const targetEmbedPort = cfg.embedProxy
       ? cfg.embedPort && cfg.embedPort > 0
@@ -163,9 +310,9 @@ export function createController({ cfg, state, log, workspaceRoot, onLaunchToken
       }
       if (index >= candidates.length) {
         spawnSettled = true
+        spawnFailureKind = 'no-runtime'
         state.error =
           '未找到可用的 Node >= 22 运行时（PATH 与 DSH 运行时都不可用），请在工作台桥接配置里设置 nodePath。'
-        setPhase('error')
         return
       }
 
@@ -262,9 +409,15 @@ export function createController({ cfg, state, log, workspaceRoot, onLaunchToken
           return
         }
         spawnSettled = true
+        spawnFailureKind =
+          error?.code === 'ENOENT' || error?.code === 'EACCES' ? 'no-runtime' : 'spawn-error'
+        lastExitCode = error?.code || 'ERR'
+        lastExitSignal = null
         state.error = `无法启动工作台基座：${error?.message || error}`
         log.error('spawn error', error)
-        setPhase('error')
+        if (!disposed && state.phase !== 'spawning' && state.running && !stopping && !restarting) {
+          scheduleCrashRecovery(lastExitCode, null)
+        }
       })
 
       proc.on('exit', (code, signal) => {
@@ -274,6 +427,8 @@ export function createController({ cfg, state, log, workspaceRoot, onLaunchToken
           state.pid = null
           updateLaunchToken('', cfg.host, cfg.port)
         }
+        lastExitCode = code
+        lastExitSignal = signal
         if (!disposed && state.phase === 'spawning') {
           if (code !== 0 && index < candidates.length && isNodeRuntimeIncompatError(attemptStderr)) {
             state.logs.push(
@@ -285,17 +440,14 @@ export function createController({ cfg, state, log, workspaceRoot, onLaunchToken
             return
           }
           spawnSettled = true
+          spawnFailureKind = 'early-exit'
           state.error =
             state.error ||
             `工作台基座启动即退出（code=${code}${signal ? `, signal=${signal}` : ''}）。`
-          setPhase('error')
           return
         }
-        if (!disposed && state.running) {
-          state.running = false
-          state.mode = 'crashed'
-          state.error = `工作台基座进程已退出（code=${code}${signal ? `, signal=${signal}` : ''}）。`
-          setPhase('error')
+        if (!disposed && state.running && !stopping && !restarting) {
+          scheduleCrashRecovery(code, signal)
         }
       })
 
@@ -357,15 +509,32 @@ export function createController({ cfg, state, log, workspaceRoot, onLaunchToken
       }
       return
     }
-    const embedPort = cfg.embedPort && cfg.embedPort > 0 ? cfg.embedPort : cfg.port + 1
-    const result = await createEmbedProxy({
+    const preferredPort = cfg.embedPort && cfg.embedPort > 0 ? cfg.embedPort : cfg.port + 1
+    let result = await createEmbedProxy({
       listenHost: cfg.host,
-      listenPort: embedPort,
+      listenPort: preferredPort,
       upstreamHost: cfg.host,
       upstreamPort: cfg.port,
       themeSync: cfg.themeSync,
       getAuthToken: () => launchToken,
     })
+    // Auto-fallback to an OS-assigned free loopback port if default `port + 1` is occupied
+    // (e.g. DSH Desktop and DSH Web running concurrently on the same machine).
+    if (!result.ok && !(cfg.embedPort && cfg.embedPort > 0) && !disposed) {
+      state.logs.push(
+        truncateLine(
+          `[bridge] embed proxy port ${preferredPort} unavailable (${result.error}), retrying on ephemeral port`,
+        ),
+      )
+      result = await createEmbedProxy({
+        listenHost: cfg.host,
+        listenPort: 0,
+        upstreamHost: cfg.host,
+        upstreamPort: cfg.port,
+        themeSync: cfg.themeSync,
+        getAuthToken: () => launchToken,
+      })
+    }
     if (disposed) {
       if (result.ok) {
         try {
@@ -435,6 +604,8 @@ export function createController({ cfg, state, log, workspaceRoot, onLaunchToken
         return { ok: false, reason: 'external-not-managed' }
       }
 
+      clearWatchdogs()
+      crashStreak = 0
       setPhase('restarting')
       state.running = false
       await stopChild()
@@ -472,6 +643,7 @@ export function createController({ cfg, state, log, workspaceRoot, onLaunchToken
   function dispose() {
     if (disposePromise) return disposePromise
     disposed = true
+    clearWatchdogs()
     setPhase('stopped')
     state.running = false
 
