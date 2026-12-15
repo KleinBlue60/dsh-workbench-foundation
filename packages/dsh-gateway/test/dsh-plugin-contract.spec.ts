@@ -63,8 +63,9 @@ describe('@workbench/dsh-gateway DSH 0.3.0 plugin contract', () => {
     const cleanups: Array<() => void> = []
     const toolDisposed: string[] = []
     let registeredRouteHandler:
-      | ((req: IncomingMessage, res: ServerResponse) => Promise<void> | void)
+      | ((req: IncomingMessage, res: ServerResponse, peer?: unknown) => Promise<void> | void)
       | undefined
+    let registeredRouteAuth: string | undefined
     let routeDisposed = false
     let admitReturn: unknown = { rejection: 401 }
 
@@ -92,7 +93,7 @@ describe('@workbench/dsh-gateway DSH 0.3.0 plugin contract', () => {
             },
           })
         }
-        if (deps.includes('connection') && deps.includes('webServer')) {
+        if (deps.includes('webServer')) {
           cb({
             inject: mockCtx.inject,
             effect: mockCtx.effect,
@@ -102,6 +103,7 @@ describe('@workbench/dsh-gateway DSH 0.3.0 plugin contract', () => {
             webServer: {
               register(opts) {
                 registeredRouteHandler = opts.handler
+                registeredRouteAuth = opts.auth
                 return () => {
                   routeDisposed = true
                 }
@@ -114,6 +116,7 @@ describe('@workbench/dsh-gateway DSH 0.3.0 plugin contract', () => {
 
     mod.apply(mockCtx, { wsEnabled: false })
     expect(registeredRouteHandler).toBeDefined()
+    expect(registeredRouteAuth).toBe('required')
 
     const fakeReq = { headers: {} } as IncomingMessage
 
@@ -140,12 +143,19 @@ describe('@workbench/dsh-gateway DSH 0.3.0 plugin contract', () => {
     await registeredRouteHandler!(fakeReq, rNull.res)
     expect(rNull.getStatus()).toBe(403)
 
-    // 4. Valid { peer } succeeds
+    // 4. Valid { peer } from connection.admit succeeds
     admitReturn = { peer: { id: 'owner' } }
     const rOk = makeMockRes()
     await registeredRouteHandler!(fakeReq, rOk.res)
     expect(rOk.getStatus()).toBe(200)
     expect(rOk.getBody()).toMatchObject({ ok: true, nodes: [] })
+
+    // 4b. Pre-verified PeerScope from DSH 0.3.0 webServer (auth: 'required') succeeds directly
+    admitReturn = { rejection: 401 }
+    const rPeerOk = makeMockRes()
+    await registeredRouteHandler!(fakeReq, rPeerOk.res, { principal: { kind: 'owner' } })
+    expect(rPeerOk.getStatus()).toBe(200)
+    expect(rPeerOk.getBody()).toMatchObject({ ok: true, nodes: [] })
 
     // 5. Missing admit -> 503 Fail-Closed
     const { admitDshRequest } = await import(pathToFileURL(builtPath).href)

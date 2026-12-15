@@ -17,14 +17,20 @@ export interface GatewayPluginConfig {
 }
 
 export interface DshConnectionLike {
-  admit?: (req: { headers: IncomingMessage['headers'] }) => Promise<unknown> | unknown
+  admit?: (req: {
+    headers: IncomingMessage['headers']
+    method?: string
+    url?: string
+    socket?: unknown
+  }) => Promise<unknown> | unknown
 }
 
 export interface DshWebServerLike {
   register: (opts: {
     kind: 'prefix' | 'exact'
     path: string
-    handler: (req: IncomingMessage, res: ServerResponse) => Promise<void> | void
+    auth?: 'required' | 'anonymous' | 'deny'
+    handler: (req: IncomingMessage, res: ServerResponse, peer?: unknown) => Promise<void> | void
   }) => () => void
 }
 
@@ -55,7 +61,12 @@ export async function admitDshRequest(
     return false
   }
 
-  const admission = await connection.admit({ headers: req.headers })
+  const admission = await connection.admit({
+    headers: req.headers,
+    method: req.method,
+    url: req.url,
+    socket: req.socket,
+  })
   if (
     admission === false ||
     admission == null ||
@@ -122,14 +133,17 @@ export function apply(ctx: DshCordisContext, config: GatewayPluginConfig = {}): 
     subCtx.effect?.(() => dispose)
   })
 
-  ctx.inject(['connection', 'webServer'], (subCtx) => {
+  ctx.inject(['webServer'], (subCtx) => {
     if (!subCtx.webServer) return
     const dispose = subCtx.webServer.register({
       kind: 'prefix',
       path: '/api/workbench-gateway/nodes',
-      handler: async (req, res) => {
-        const admitted = await admitDshRequest(subCtx.connection, req, res)
-        if (!admitted) return
+      auth: 'required',
+      handler: async (req, res, peer) => {
+        if (peer === undefined) {
+          const admitted = await admitDshRequest(subCtx.connection, req, res)
+          if (!admitted) return
+        }
         res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' })
         res.end(JSON.stringify({ ok: true, nodes: bus.listNodes() }))
       },

@@ -18,5 +18,5 @@
 | 里程碑 | 目标摘要 | 状态 | 验收命令 |
 | :---: | :--- | :---: | :--- |
 | **V2-M1** | 零依赖 `@workbench/protocol` + `@workbench/node-sdk`（`stdio` / WS）+ `@workbench/dsh-gateway`（DSH 0.3.0 Bundle）+ Python 跨语言验证节点与全套测试 | ✅ 已完成 | `pnpm run build; pnpm run check:arch; pnpm run typecheck; pnpm run test` |
-| **V2-M2** | 将 `@workbench/dsh-gateway` 挂载至本机真实 `dsh 0.3.0-rc.1`（`--profile web` / Desktop）验证真机插件装配与工具调用 | 🗓️ 待推进 | 真实 DSH CLI / Desktop 挂载验证 |
+| **V2-M2** | 将 `@workbench/dsh-gateway` 挂载至本机真实 `dsh 0.3.0-rc.1`（`--profile web`），已验证 `--dump-config` 装配、未鉴权 Fail-Closed `401` 与鉴权后 `200 {"ok":true,"nodes":[]}` | ✅ 已完成 | `dsh --profile web --dump-config` + `GET /api/workbench-gateway/nodes`（401 / 200） |
 | **V2-M3** | 扩展传输层与跨端 SDK（Rust / 移动端 / Eclipse Zenoh / iroh P2P 传输适配器与实体设备安全限幅守卫） | 🗓️ 远期规划 | 按独立节点 SDK 包逐步扩展 |

@@ -5187,7 +5187,12 @@ async function admitDshRequest(connection, req, res) {
     res.end(JSON.stringify({ ok: false, error: "admit unavailable (fail-closed)" }));
     return false;
   }
-  const admission = await connection.admit({ headers: req.headers });
+  const admission = await connection.admit({
+    headers: req.headers,
+    method: req.method,
+    url: req.url,
+    socket: req.socket
+  });
   if (admission === false || admission == null || typeof admission === "object" && "rejection" in admission && Boolean(admission.rejection)) {
     const rejectionVal = typeof admission === "object" && admission !== null ? admission.rejection : void 0;
     const status = typeof rejectionVal === "number" ? rejectionVal : 403;
@@ -5234,14 +5239,17 @@ function apply(ctx, config = {}) {
     const dispose = bridge.start();
     subCtx.effect?.(() => dispose);
   });
-  ctx.inject(["connection", "webServer"], (subCtx) => {
+  ctx.inject(["webServer"], (subCtx) => {
     if (!subCtx.webServer) return;
     const dispose = subCtx.webServer.register({
       kind: "prefix",
       path: "/api/workbench-gateway/nodes",
-      handler: async (req, res) => {
-        const admitted = await admitDshRequest(subCtx.connection, req, res);
-        if (!admitted) return;
+      auth: "required",
+      handler: async (req, res, peer) => {
+        if (peer === void 0) {
+          const admitted = await admitDshRequest(subCtx.connection, req, res);
+          if (!admitted) return;
+        }
         res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
         res.end(JSON.stringify({ ok: true, nodes: bus.listNodes() }));
       }
