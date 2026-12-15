@@ -29,120 +29,44 @@
   },
   "archRules": [
     {
-      "id": "shared-is-leaf",
-      "description": "packages/shared 作为最底层跨端协议包，严禁反向依赖内核、前端 SDK/壳、DSH 桥接、业务插件或运行时框架/Node 内置模块",
-      "from": "packages/shared/src/**",
+      "id": "protocol-is-pure-leaf",
+      "description": "packages/protocol 作为零依赖纯设备接口协议叶子包，严禁依赖任何内部包、DSH/Cordis、传输库、前端框架或 Node 内置模块",
+      "from": "packages/protocol/src/**",
       "forbidImports": [
-        "@workbench/kernel",
-        "@workbench/client-sdk",
-        "@workbench/web",
-        "@workbench/dsh-bridge",
-        "@workbench/plugin-*",
+        "@workbench/*",
         "cordis",
-        "hono",
+        "@deepseek-ai/*",
+        "ws",
+        "node:*",
         "vue",
-        "vue-router",
-        "node:*"
+        "react",
+        "hono"
       ],
       "severity": "error"
     },
     {
-      "id": "client-sdk-no-server-or-plugins",
-      "description": "packages/client-sdk 仅依赖 @workbench/shared 与 Vue 浏览器运行时，严禁依赖服务端内核、前端壳、DSH 桥接、业务插件或 Node 内置模块",
-      "from": "packages/client-sdk/src/**",
+      "id": "node-sdk-no-dsh",
+      "description": "packages/node-sdk 作为通用设备接入 SDK，严禁依赖 dsh-gateway、DSH/Cordis 宿主或 UI 框架",
+      "from": "packages/node-sdk/src/**",
       "forbidImports": [
-        "@workbench/kernel",
-        "@workbench/web",
-        "@workbench/dsh-bridge",
-        "@workbench/plugin-*",
+        "@workbench/dsh-gateway",
         "cordis",
-        "hono",
-        "node:*"
-      ],
-      "severity": "error"
-    },
-    {
-      "id": "web-no-kernel-or-plugins",
-      "description": "packages/web 前端壳仅经 @workbench/client-sdk 与 @workbench/shared 通信，严禁直连服务端内核、DSH 桥接、具体业务插件或 Node 服务端模块",
-      "from": "packages/web/src/**",
-      "forbidImports": [
-        "@workbench/kernel",
-        "@workbench/dsh-bridge",
-        "@workbench/plugin-*",
-        "cordis",
-        "hono",
-        "node:*"
-      ],
-      "severity": "error"
-    },
-    {
-      "id": "kernel-domain-agnostic",
-      "description": "packages/kernel 保持领域无关微内核边界，严禁反向依赖前端壳、client-sdk、DSH 宿主桥接或任意具体业务插件",
-      "from": "packages/kernel/src/**",
-      "forbidImports": [
-        "@workbench/web",
-        "@workbench/client-sdk",
-        "@workbench/dsh-bridge",
-        "@workbench/plugin-*",
+        "@deepseek-ai/*",
         "vue",
-        "vue-router"
+        "react",
+        "hono"
       ],
       "severity": "error"
     },
     {
-      "id": "dsh-bridge-process-isolation",
-      "description": "packages/dsh-bridge 运行于 DSH 宿主进程，须经 IPC/HTTP/WS 协议与内核交互，严禁跨进程直引内核、前端壳、插件源码或直连 SQLite",
-      "from": "packages/dsh-bridge/**",
+      "id": "dsh-gateway-no-parallel-kernel",
+      "description": "packages/dsh-gateway 作为极薄 DSH 0.3.0 接入插件，严禁引入平行 Web 服务器/UI/SQLite 底座",
+      "from": "packages/dsh-gateway/src/**",
       "forbidImports": [
-        "@workbench/kernel",
-        "@workbench/web",
-        "@workbench/client-sdk",
-        "@workbench/plugin-*",
         "hono",
         "vue",
         "vue-router",
         "node:sqlite"
-      ],
-      "severity": "error"
-    },
-    {
-      "id": "plugin-client-no-server-leak",
-      "description": "插件前端代码仅经 @workbench/client-sdk 与 @workbench/shared 通信，严禁直引服务端内核、插件服务端代码或 Node 内置模块",
-      "from": "plugins/*/src/client/**",
-      "forbidImports": [
-        "@workbench/kernel",
-        "@workbench/web",
-        "@workbench/dsh-bridge",
-        "cordis",
-        "hono",
-        "node:*",
-        "../server/*"
-      ],
-      "severity": "error"
-    },
-    {
-      "id": "plugin-server-no-ui-or-cross-plugin",
-      "description": "插件服务端禁止反向依赖前端 SDK/壳、插件客户端代码、DSH 桥接或跨插件直接导入",
-      "from": "plugins/*/src/server/**",
-      "forbidImports": [
-        "@workbench/client-sdk",
-        "@workbench/web",
-        "@workbench/dsh-bridge",
-        "@workbench/plugin-*",
-        "vue",
-        "vue-router",
-        "../client/*"
-      ],
-      "severity": "error"
-    },
-    {
-      "id": "plugin-no-cross-plugin-direct-import",
-      "description": "所有插件严禁跨插件直接导入或硬耦合前端壳/DSH 宿主桥接（插件协作须经 Cordis 可选服务注入）",
-      "from": "plugins/*/src/**",
-      "forbidImports": [
-        "@workbench/plugin-*",
-        "@workbench/web",
-        "@workbench/dsh-bridge"
       ],
       "severity": "error"
     }

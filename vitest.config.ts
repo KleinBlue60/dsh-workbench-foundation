@@ -8,6 +8,8 @@ export default defineConfig({
     exclude: [
       '**/node_modules/**',
       '**/dist/**',
+      '**/lib/**',
+      '**/archive/**',
       '**/.devflow/**',
       '**/.worktrees/**',
       '**/.workbench-data/**',

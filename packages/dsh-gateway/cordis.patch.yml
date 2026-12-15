@@ -1,0 +1,10 @@
+- insert:
+    - id: workbench-device-gateway
+      name: '@workbench/dsh-gateway'
+      config:
+        wsEnabled: false
+        host: 127.0.0.1
+        port: 0
+        agentToolMode: lazy
+        accessRules: []
+        stdioNodes: []

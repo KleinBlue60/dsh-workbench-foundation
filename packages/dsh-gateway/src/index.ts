@@ -1,0 +1,144 @@
+import type { IncomingMessage, ServerResponse } from 'node:http'
+import type { AccessPolicy, AccessRule } from '@workbench/protocol'
+import { DeviceCapabilityBus } from './bus.js'
+import { DshToolBridge, type AgentToolExposureMode, type DshToolRegistryLike } from './dsh-tool-bridge.js'
+import { StdioNodeHost, type StdioNodeSpec } from './stdio-host.js'
+import { WsGatewayServer } from './ws-gateway.js'
+
+export interface GatewayPluginConfig {
+  wsEnabled?: boolean
+  host?: string
+  port?: number
+  authToken?: string
+  allowedOrigins?: string[]
+  agentToolMode?: AgentToolExposureMode
+  accessRules?: AccessRule[]
+  stdioNodes?: StdioNodeSpec[]
+}
+
+export interface DshConnectionLike {
+  admit?: (req: { headers: IncomingMessage['headers'] }) => Promise<unknown> | unknown
+}
+
+export interface DshWebServerLike {
+  register: (opts: {
+    kind: 'prefix' | 'exact'
+    path: string
+    handler: (req: IncomingMessage, res: ServerResponse) => Promise<void> | void
+  }) => () => void
+}
+
+export interface DshCordisContext {
+  deviceBus?: DeviceCapabilityBus
+  tools?: DshToolRegistryLike
+  connection?: DshConnectionLike
+  webServer?: DshWebServerLike
+  provide?: (name: string, value: unknown) => void
+  inject: (deps: string[], callback: (subCtx: DshCordisContext) => void) => void
+  effect?: (factory: () => () => void) => void
+}
+
+export const name = 'workbench-device-gateway'
+
+/**
+ * Fail-closed DSH connection admission helper.
+ * Rejects `{ rejection: 401 | 403 }` (truthy object trap!), `false`, `null`, or missing `admit`.
+ */
+export async function admitDshRequest(
+  connection: DshConnectionLike | undefined,
+  req: IncomingMessage,
+  res: ServerResponse,
+): Promise<boolean> {
+  if (typeof connection?.admit !== 'function') {
+    res.writeHead(503, { 'Content-Type': 'application/json; charset=utf-8' })
+    res.end(JSON.stringify({ ok: false, error: 'admit unavailable (fail-closed)' }))
+    return false
+  }
+
+  const admission = await connection.admit({ headers: req.headers })
+  if (
+    admission === false ||
+    admission == null ||
+    (typeof admission === 'object' && 'rejection' in admission && Boolean((admission as { rejection?: unknown }).rejection))
+  ) {
+    const rejectionVal =
+      typeof admission === 'object' && admission !== null
+        ? (admission as { rejection?: unknown }).rejection
+        : undefined
+    const status = typeof rejectionVal === 'number' ? rejectionVal : 403
+    res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' })
+    res.end(JSON.stringify({ ok: false, error: status === 401 ? 'Unauthorized' : 'Forbidden' }))
+    return false
+  }
+
+  return true
+}
+
+/**
+ * DSH 0.3.0 Cordis plugin entry.
+ * Does NOT export top-level `inject` so optional host services never starve headless/CLI profiles.
+ */
+export function apply(ctx: DshCordisContext, config: GatewayPluginConfig = {}): void {
+  const policy: AccessPolicy = {
+    rules: config.accessRules ?? [],
+    allowWildcardAll: false,
+  }
+  const bus = new DeviceCapabilityBus({ policy })
+  if (typeof ctx.provide === 'function') {
+    ctx.provide('deviceBus', bus)
+  } else {
+    ctx.deviceBus = bus
+  }
+
+  const stdioHost = new StdioNodeHost(bus)
+  const wsServer = config.wsEnabled
+    ? new WsGatewayServer(bus, {
+        host: config.host,
+        port: config.port,
+        authToken: config.authToken,
+        allowedOrigins: config.allowedOrigins,
+      })
+    : undefined
+
+  for (const spec of config.stdioNodes ?? []) {
+    void stdioHost.startNode(spec).catch(() => {
+      // Node startup errors are isolated to that node
+    })
+  }
+  if (wsServer) {
+    void wsServer.start().catch(() => {})
+  }
+
+  ctx.effect?.(() => () => {
+    void stdioHost.stopAll()
+    void wsServer?.stop()
+    void bus.dispose()
+  })
+
+  ctx.inject(['tools'], (subCtx) => {
+    if (!subCtx.tools) return
+    const bridge = new DshToolBridge(bus, subCtx.tools, config.agentToolMode ?? 'lazy')
+    const dispose = bridge.start()
+    subCtx.effect?.(() => dispose)
+  })
+
+  ctx.inject(['connection', 'webServer'], (subCtx) => {
+    if (!subCtx.webServer) return
+    const dispose = subCtx.webServer.register({
+      kind: 'prefix',
+      path: '/api/workbench-gateway/nodes',
+      handler: async (req, res) => {
+        const admitted = await admitDshRequest(subCtx.connection, req, res)
+        if (!admitted) return
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' })
+        res.end(JSON.stringify({ ok: true, nodes: bus.listNodes() }))
+      },
+    })
+    subCtx.effect?.(() => dispose)
+  })
+}
+
+export * from './bus.js'
+export * from './stdio-host.js'
+export * from './ws-gateway.js'
+export * from './dsh-tool-bridge.js'

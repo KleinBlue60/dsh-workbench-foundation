@@ -1,18 +1,15 @@
 {
   "name": "dsh-workbench-monorepo",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "tsx packages/kernel/src/cli.ts --mode dev",
-    "build": "pnpm --filter @workbench/shared build && pnpm --filter @workbench/client-sdk build && pnpm --filter @workbench/kernel build && pnpm --filter @workbench/web build && pnpm --filter \"./plugins/*\" build",
-    "start": "node --no-warnings packages/kernel/dist/cli.js --mode prod",
+    "build": "pnpm --filter @workbench/protocol build && pnpm --filter @workbench/node-sdk build && pnpm --filter @workbench/dsh-gateway build",
     "check:arch": "node scripts/check-arch.mjs",
     "typecheck": "pnpm -r typecheck",
     "test": "vitest run"
   },
   "devDependencies": {
-    "tsx": "^4.19.2",
     "typescript": "^5.7.3",
     "vitest": "^3.0.5"
   },

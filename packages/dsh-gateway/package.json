@@ -1,0 +1,46 @@
+{
+  "name": "@workbench/dsh-gateway",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "description": "DSH 0.3.0 Cordis gateway plugin bridging local stdio atomic processes and authenticated remote WebSocket device nodes onto a fail-closed capability bus.",
+  "icon": "./icon.svg",
+  "main": "./lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./icon": "./icon.svg",
+    "./icon.svg": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "icon.svg",
+    "cordis.patch.yml",
+    "lib/index.js",
+    "package.json"
+  ],
+  "engines": {
+    "dsh": "^0.3.0-rc.1",
+    "node": ">=22.0.0"
+  },
+  "dsh": {
+    "manifestVersion": 1,
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "@types/node": "^22.10.5",
+    "@types/ws": "^8.5.14",
+    "@workbench/node-sdk": "workspace:*",
+    "@workbench/protocol": "workspace:*",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.7.3",
+    "ws": "^8.18.0"
+  }
+}

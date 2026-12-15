@@ -1,6 +1,0 @@
-{
-  "meta": {
-    "title": "Workbench base",
-    "description": "Runs the local DSH Workbench base (the Cordis v4 console served from packages/kernel/dist/cli.js on 127.0.0.1:3090) and opens it from a sidebar entry, with no separate terminal to keep open. The Host half adopts a base that is already listening, otherwise starts one when DSH loads, and releases it when this plugin is unloaded or DSH quits. The panel follows the DSH light and dark theme. Open the panel from the 「工作台基座」 button in the left sidebar."
-  }
-}
