@@ -4,11 +4,19 @@
   "private": true,
   "type": "module",
   "description": "DSH 0.3.0 Cordis gateway plugin bridging local stdio atomic processes and authenticated remote WebSocket device nodes onto a fail-closed capability bus.",
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "cordis",
+    "device-gateway",
+    "workbench"
+  ],
   "icon": "./icon.svg",
   "main": "./lib/index.js",
   "exports": {
     ".": "./lib/index.js",
     "./cordis.patch.yml": "./cordis.patch.yml",
+    "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg",
     "./icon.svg": "./icon.svg",
     "./package.json": "./package.json"
@@ -16,6 +24,7 @@
   "files": [
     "icon.svg",
     "cordis.patch.yml",
+    "locale/*.json",
     "lib/index.js",
     "package.json"
   ],

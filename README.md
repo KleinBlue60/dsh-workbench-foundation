@@ -30,14 +30,78 @@
 
 ---
 
-## 快速验证
+## 使用指南（DSH 0.3.0+）
 
-环境要求：Node.js `>= 22.0.0`、pnpm `>= 9.0.0`、Python `>= 3.10`（用于跨语言节点测试）。
+### 1. 构建本仓库并挂载到 DSH Profile
+
+环境要求：Node.js `>= 22.0.0`、pnpm `>= 9.0.0`、Python `>= 3.10`（跨语言节点示例）。
 
 ```powershell
+# 在工作台基座根目录构建打包产物
 pnpm install
-pnpm run check:arch; pnpm run typecheck; pnpm run build; pnpm run test
+pnpm run build; pnpm run check:arch; pnpm run typecheck; pnpm run test
+
+# 挂载到 DSH web Profile（推荐本地联调使用 link: 软链，改码重编即生效）
+dsh plugin --profile web add link:D:/项目文件/antigravity/工作台/工作台基座/packages/dsh-gateway
+
+# 如需挂载到 Desktop 桌面端，须先完全退出 DeepSeek Harness 桌面端后再执行：
+# dsh plugin --profile desktop add link:D:/项目文件/antigravity/工作台/工作台基座/packages/dsh-gateway
 ```
+
+核对挂载是否生效：
+
+```powershell
+dsh --profile web --dump-config
+```
+
+### 2. 在 `cordis.patch.yml` 中配置设备节点与白名单
+
+编辑 `$DSH_HOME/profiles/<name>/cordis.patch.yml`（Windows 默认位于 `%USERPROFILE%\.dsh\profiles\web\cordis.patch.yml`）。注意 DSH 的 `config` 为**整块替换**，覆写 `workbench-device-gateway` 时需写全所需字段：
+
+```yaml
+- id: workbench-device-gateway
+  name: '@workbench/dsh-gateway'
+  config:
+    wsEnabled: true
+    host: 127.0.0.1
+    port: 3190
+    authToken: replace-with-your-secret-token
+    agentToolMode: lazy          # lazy（推荐，防工具列表膨胀）| eager
+    stdioNodes:
+      - id: demo-stdio-echo
+        command: node
+        args:
+          - D:/项目文件/antigravity/工作台/工作台基座/packages/node-sdk/dist/examples/stdio-echo-node.js
+    accessRules:
+      - nodeId: demo-stdio-echo
+        allowActions: []
+        allowAgentTools:
+          - demo.echo            # demo.secret_admin 因 exposeToAgent=false 仍会被拒绝
+      - nodeId: py-sensor-node
+        allowActions: []
+        allowAgentTools:
+          - sensor.read          # 仅显式放行允许大模型调用的命令
+```
+
+### 3. 启动 DSH 并接入远程 Python / 设备节点
+
+1. 启动 DSH Web：
+
+   ```powershell
+   dsh web --no-open
+   ```
+
+2. 如配置了 `wsEnabled: true`，可在任意终端（或局域网内的另一台设备）运行内置 Python 3 示例节点接入网关：
+
+   ```powershell
+   python examples/python-node/device_node.py --url ws://127.0.0.1:3190/ws --token replace-with-your-secret-token
+   ```
+
+3. **在 DSH 对话中使用**：当 `agentToolMode: lazy` 时，大模型会看到 `device__list_capabilities` 与 `device__invoke` 两个工具，可直接对其说「列出当前已连接的设备能力并调用 `sensor.read` / `demo.echo`」。
+4. **在其他 Cordis 插件中使用**：通过 `ctx.inject(['deviceBus'], (subCtx) => ...)` 订阅 `subCtx.deviceBus.onState(...)`、`onEvent(...)`、`onStream(...)` 或调用 `subCtx.deviceBus.invoke(nodeId, method, params)`。
+5. **查看已连接节点状态**：携带 DSH 登录 Cookie 访问 `GET http://127.0.0.1:<dsh-web-port>/api/workbench-gateway/nodes`（未登录请求将由宿主 Fail-Closed 返回 `401`）。
+
+---
 
 ## 开源协议
 

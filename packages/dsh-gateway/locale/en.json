@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Workbench Device Gateway",
+    "description": "Connect local isolated stdio atomic processes and authenticated remote WebSocket device nodes onto a fail-closed DSH capability bus."
+  }
+}

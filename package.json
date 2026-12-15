@@ -3,6 +3,13 @@
   "version": "0.2.0",
   "private": true,
   "type": "module",
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "cordis",
+    "device-bus",
+    "workbench"
+  ],
   "scripts": {
     "build": "pnpm --filter @workbench/protocol build && pnpm --filter @workbench/node-sdk build && pnpm --filter @workbench/dsh-gateway build",
     "check:arch": "node scripts/check-arch.mjs",
