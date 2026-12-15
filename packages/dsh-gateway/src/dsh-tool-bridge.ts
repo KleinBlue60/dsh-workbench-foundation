@@ -130,9 +130,19 @@ export class DshToolBridge {
       parameters: {
         type: 'object',
         properties: {
-          nodeId: { type: 'string' },
-          method: { type: 'string' },
-          params: {},
+          nodeId: {
+            type: 'string',
+            description: 'Target connected device node ID (e.g. demo-stdio-echo or py-sensor-node).',
+          },
+          method: {
+            type: 'string',
+            description: 'Allowlisted command capability ID on the target node.',
+          },
+          params: {
+            type: 'object',
+            description: 'Optional JSON object parameters passed to the command.',
+            additionalProperties: true,
+          },
         },
         required: ['nodeId', 'method'],
       },
