@@ -14,6 +14,8 @@
 │   ├── protocol/      # @workbench/protocol —— 零依赖纯协议叶子包（4 通道帧、能力清单、Fail-Closed 访问控制、单调守卫）
 │   ├── node-sdk/      # @workbench/node-sdk —— TypeScript 设备/原子节点 SDK（stdio NDJSON + 强鉴权 WS 双传输 + 示例节点）
 │   └── dsh-gateway/   # @workbench/dsh-gateway —— DSH 0.3.0 Cordis 插件 Bundle（Bus + StdioHost + WsGateway + ToolBridge）
+├── nodes/
+│   └── android-adb/   # @workbench/node-android-adb —— 真实 Android 手机 ADB 原子节点（状态/截屏/白名单文件/传感器）
 ├── examples/
 │   └── python-node/   # 零第三方依赖的 Python 3 标准库 RFC 6455 WebSocket 跨语言设备节点
 ├── archive/v1/        # v1 归档（含 harness-compare；完整 Stage I 快照见 Git Tag archive/v1-stage1）
@@ -72,6 +74,12 @@ dsh --profile web --dump-config
         command: node
         args:
           - D:/项目文件/antigravity/工作台/工作台基座/packages/node-sdk/dist/examples/stdio-echo-node.js
+      - id: android-adb
+        command: node
+        args:
+          - D:/项目文件/antigravity/工作台/工作台基座/nodes/android-adb/dist/cli.js
+          - --adb
+          - C:/Users/win10/.workbench-tools/platform-tools/adb.exe
     accessRules:
       - nodeId: demo-stdio-echo
         allowActions: []
@@ -81,6 +89,15 @@ dsh --profile web --dump-config
         allowActions: []
         allowAgentTools:
           - sensor.read          # 仅显式放行允许大模型调用的命令
+      - nodeId: android-adb
+        allowActions: []
+        allowAgentTools:
+          - phone.devices
+          - phone.status
+          - phone.screenshot
+          - phone.list_files
+          - phone.read_file
+          - phone.sensors
 ```
 
 ### 3. 启动 DSH 并接入远程 Python / 设备节点

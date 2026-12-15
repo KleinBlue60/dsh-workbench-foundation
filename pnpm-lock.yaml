@@ -15,6 +15,22 @@ importers:
         specifier: ^3.0.5
         version: 3.2.7(@types/node@22.20.7)(tsx@4.23.15)
 
+  nodes/android-adb:
+    dependencies:
+      '@workbench/node-sdk':
+        specifier: workspace:*
+        version: link:../../packages/node-sdk
+      '@workbench/protocol':
+        specifier: workspace:*
+        version: link:../../packages/protocol
+    devDependencies:
+      '@types/node':
+        specifier: ^22.10.5
+        version: 22.20.7
+      typescript:
+        specifier: ^5.7.3
+        version: 5.9.3
+
   packages/dsh-gateway:
     devDependencies:
       '@types/node':

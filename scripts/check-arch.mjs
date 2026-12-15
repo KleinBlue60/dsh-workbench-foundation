@@ -69,7 +69,7 @@ function extractImports(source) {
 }
 
 const errors = []
-const allFiles = walkFiles('packages')
+const allFiles = [...walkFiles('packages'), ...walkFiles('nodes')]
 
 for (const relFile of allFiles) {
   const absFile = path.join(ROOT, relFile)
@@ -112,16 +112,17 @@ for (const relFile of allFiles) {
 }
 
 // Workspace typecheck coverage check
-const packagesDir = path.join(ROOT, 'packages')
-if (fs.existsSync(packagesDir)) {
-  for (const ent of fs.readdirSync(packagesDir, { withFileTypes: true })) {
+for (const group of ['packages', 'nodes']) {
+  const groupDir = path.join(ROOT, group)
+  if (!fs.existsSync(groupDir)) continue
+  for (const ent of fs.readdirSync(groupDir, { withFileTypes: true })) {
     if (!ent.isDirectory()) continue
-    const pkgJsonPath = path.join(packagesDir, ent.name, 'package.json')
+    const pkgJsonPath = path.join(groupDir, ent.name, 'package.json')
     if (!fs.existsSync(pkgJsonPath)) continue
     const pkgJson = JSON.parse(fs.readFileSync(pkgJsonPath, 'utf8'))
     if (!pkgJson?.scripts?.typecheck) {
       errors.push(
-        `[workspace-typecheck-coverage] packages/${ent.name}/package.json is missing "scripts.typecheck".`,
+        `[workspace-typecheck-coverage] ${group}/${ent.name}/package.json is missing "scripts.typecheck".`,
       )
     }
   }

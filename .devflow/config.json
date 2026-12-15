@@ -69,6 +69,20 @@
         "node:sqlite"
       ],
       "severity": "error"
+    },
+    {
+      "id": "nodes-no-dsh",
+      "description": "nodes/* 作为具体真实设备原子节点，严禁反向依赖 DSH 网关、Cordis 或 UI 框架",
+      "from": "nodes/*/src/**",
+      "forbidImports": [
+        "@workbench/dsh-gateway",
+        "cordis",
+        "@deepseek-ai/*",
+        "vue",
+        "react",
+        "hono"
+      ],
+      "severity": "error"
     }
   ],
   "protectedPaths": [
