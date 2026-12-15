@@ -88,7 +88,10 @@ export function apply(ctx, config = {}) {
 
     if (config.memoryEnabled === false || config.mcpEnabled === false) {
       try {
-        const knownSet = targetAgent.ctx.tools.view?.(targetAgent)?.restrictableNames
+        const allToolDefs = targetAgent.ctx.tools.getAll?.(targetAgent)
+        const knownSet = Array.isArray(allToolDefs)
+          ? allToolDefs.map((t) => t?.name).filter((n) => typeof n === 'string' && n)
+          : targetAgent.ctx.tools.view?.(targetAgent)?.restrictableNames
         if (knownSet && typeof knownSet[Symbol.iterator] === 'function') {
           const deny = []
           for (const toolName of knownSet) {
@@ -110,6 +113,7 @@ export function apply(ctx, config = {}) {
 
   if ((typeof config.temperature === 'number' && Number.isFinite(config.temperature)) || config.jsonOutput) {
     let emittedReqParams = false
+    // Note: 'agent/request' is @deprecated in DSH 0.3.0 with no replacement API for per-request temperature.
     ctx.on('agent/request', async (payload, next) => {
       const reqCfg = await next()
       if (rootAgent && payload?.agent && payload.agent !== rootAgent) {

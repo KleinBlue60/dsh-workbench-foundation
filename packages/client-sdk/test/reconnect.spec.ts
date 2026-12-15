@@ -459,4 +459,86 @@ describe('client-sdk WebSocket liveness & half-open recovery', () => {
     await vi.advanceTimersByTimeAsync(1)
     expect(FakeWebSocket.instances).toHaveLength(6)
   })
+
+  it('tracks deterministic entrySyncReady and mountingEntries lifecycle across snapshot, async import, and reconnect reset', async () => {
+    vi.useRealTimers()
+    const client = makeClient({
+      heartbeatIntervalMs: 10_000,
+      pongTimeoutMs: 10_000,
+      reconnectBaseMs: 50,
+    })
+
+    expect(client.entrySyncReady.value).toBe(false)
+    expect(client.mountingEntries.value).toEqual([])
+
+    client.connect()
+    await vi.waitFor(() => {
+      expect(FakeWebSocket.instances[0]?.readyState).toBe(FakeWebSocket.OPEN)
+    })
+    const s1 = FakeWebSocket.instances[0]!
+    expect(client.entrySyncReady.value).toBe(false)
+
+    // Snapshot with a valid data: ESM entry marks entrySyncReady=true and tracks mountingEntries synchronously until import resolves
+    const pluginCode = encodeURIComponent(
+      `export default { __workbenchClientPlugin: true, setup(c) { c.addPage({ path: '/plugins/demo-sse', name: 'demo-sse', title: 'Demo', component: {} }) } }`,
+    )
+    s1.serverSend({
+      type: 'entry:sync',
+      action: 'snapshot',
+      entries: [
+        {
+          id: 'demo-sse-1',
+          pluginId: 'demo-sse',
+          pluginName: 'demo-sse',
+          url: `data:text/javascript,${pluginCode}`,
+          version: 1,
+        },
+      ],
+    })
+
+    expect(client.entrySyncReady.value).toBe(true)
+    expect(client.mountingEntries.value).toEqual(['demo-sse-1'])
+
+    await vi.waitFor(() => {
+      expect(client.mountingEntries.value).toEqual([])
+      expect(client.pages.value.some((p) => p.path === '/plugins/demo-sse')).toBe(true)
+    })
+
+    // Failed import clears mountingEntries and records entryErrors deterministically
+    s1.serverSend({
+      type: 'entry:sync',
+      action: 'add',
+      entries: [
+        {
+          id: 'broken-entry-1',
+          pluginId: 'broken-entry',
+          pluginName: 'broken-entry',
+          url: 'data:text/javascript,export%20default%20123',
+          version: 1,
+        },
+      ],
+    })
+    expect(client.mountingEntries.value).toEqual(['broken-entry-1'])
+    await vi.waitFor(() => {
+      expect(client.mountingEntries.value).toEqual([])
+      expect(client.entryErrors.value['broken-entry-1']).toContain('defineClientPlugin')
+    })
+
+    // Socket disconnect resets entrySyncReady until the reconnected socket delivers a fresh snapshot
+    s1.serverDrop()
+    expect(client.connected.value).toBe(false)
+    expect(client.entrySyncReady.value).toBe(false)
+
+    await vi.waitFor(() => {
+      expect(FakeWebSocket.instances).toHaveLength(2)
+      expect(FakeWebSocket.instances[1]?.readyState).toBe(FakeWebSocket.OPEN)
+    })
+    const s2 = FakeWebSocket.instances[1]!
+    expect(client.entrySyncReady.value).toBe(false)
+
+    s2.serverSend({ type: 'entry:sync', action: 'snapshot', entries: [] })
+    expect(client.entrySyncReady.value).toBe(true)
+    expect(client.mountingEntries.value).toEqual([])
+    expect(client.pages.value).toEqual([])
+  })
 })

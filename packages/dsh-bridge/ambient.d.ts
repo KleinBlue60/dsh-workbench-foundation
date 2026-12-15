@@ -3,6 +3,21 @@ interface DshModuleLoaderPayload {
   factory: (require: <T = any>(id: string) => T) => unknown
 }
 
+interface DshLayoutService {
+  selectPanel?(panelId: string | null): void
+  openPanel?(panelId: string): void
+}
+
+interface DshSidebarRightTabDefinition {
+  id: string
+  kind: string
+  title?: () => string
+}
+
+interface DshSidebarRightTabsService {
+  register?(definition: DshSidebarRightTabDefinition): (() => void) | { dispose?(): void }
+}
+
 interface Window {
   __ModuleLoader__: {
     load(payload: DshModuleLoaderPayload): void

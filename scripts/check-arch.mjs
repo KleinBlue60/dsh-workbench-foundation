@@ -21,15 +21,12 @@ const cfg = JSON.parse(fs.readFileSync(DEVFLOW_CFG_PATH, 'utf8'))
 const MAX_LINES = Number(cfg?.gates?.maxFileLines) || 800
 
 /**
- * Frozen ratchet ceilings for the 5 pre-existing legacy/test files tracked in TODO.md M6.
+ * Frozen ratchet ceilings for pre-existing legacy files tracked in TODO.md M6.
  * These ceilings may ONLY be lowered or deleted as files are split/retired — never raised.
  */
 const FROZEN_LEGACY_CEILINGS = new Map([
   ['plugins/collab-legacy/src/services/collab.ts', 2254],
   ['plugins/collab-legacy/test/collab.spec.ts', 842],
-  ['plugins/harness-compare/test/batch1-regressions.spec.ts', 1937],
-  ['plugins/harness-compare/test/batch2-regressions.spec.ts', 2202],
-  ['plugins/harness-compare/test/harness-compare.spec.ts', 1061],
 ])
 
 const CORDIS_BUILTIN_INJECTS = new Set(['timer'])

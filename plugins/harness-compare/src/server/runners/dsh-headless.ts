@@ -19,12 +19,14 @@ import type { CompareHarnessRunner, RunnerEventHooks, RunnerExecuteInput, Runner
 
 export { buildDshArgs, buildPatchYaml, buildPatchYamlWithMeta, type NormalizedNdjsonEvent, parseDshNdjsonLine }
 
-function isUnadoptableDshSessionError(errText?: string): boolean {
+export function isUnadoptableDshSessionError(errText?: string): boolean {
   if (!errText) return false
   return (
     /does not exist;\s*omit --session-id/i.test(errText) ||
     /was recorded in\s+".*",\s*not\s+"/i.test(errText) ||
-    /recorded no working directory/i.test(errText)
+    /recorded no working directory/i.test(errText) ||
+    /runs under agent preset\s+"[^"]*"/i.test(errText) ||
+    /is a subagent session and cannot be driven directly/i.test(errText)
   )
 }
 

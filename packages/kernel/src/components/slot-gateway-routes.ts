@@ -11,7 +11,86 @@ export function registerSlotGatewayRoutes(ctx: Context, gateway: SlotGatewayServ
   const app = ctx.get('server')?.app
   if (!app) return
 
+  const encoder = new TextEncoder()
+  const activeSseClosers = new Set<() => void>()
+  ctx.effect(() => () => {
+    for (const close of [...activeSseClosers]) {
+      close()
+    }
+    activeSseClosers.clear()
+  }, 'slotGateway.sse.dispose()')
+
   app.get('/api/slots/state', (c) => c.json({ ok: true, ...gateway.getStateSnapshot() }))
+
+  app.get('/api/slots/events', (c) => {
+    let cleanup = () => {}
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        let closed = false
+        let keepalive: ReturnType<typeof setInterval> | null = null
+        let unsubscribe = () => {}
+
+        const close = () => {
+          if (closed) return
+          closed = true
+          activeSseClosers.delete(close)
+          if (keepalive) {
+            clearInterval(keepalive)
+            keepalive = null
+          }
+          unsubscribe()
+          c.req.raw.signal?.removeEventListener?.('abort', close)
+          try {
+            controller.close()
+          } catch {
+            // Stream already closed
+          }
+        }
+        cleanup = close
+        activeSseClosers.add(close)
+
+        const writeRaw = (chunk: string) => {
+          if (closed) return
+          try {
+            controller.enqueue(encoder.encode(chunk))
+          } catch {
+            close()
+          }
+        }
+
+        const sendState = (snapshot: ReturnType<SlotGatewayService['getStateSnapshot']>) => {
+          writeRaw(`event: state\ndata: ${JSON.stringify({ ok: true, ...snapshot })}\n\n`)
+        }
+
+        sendState(gateway.getStateSnapshot())
+        unsubscribe = gateway.subscribeState(sendState)
+
+        keepalive = setInterval(() => {
+          writeRaw(': ping\n\n')
+        }, 20000)
+        keepalive.unref?.()
+
+        if (c.req.raw.signal?.aborted) {
+          close()
+        } else {
+          c.req.raw.signal?.addEventListener?.('abort', close, { once: true })
+        }
+      },
+      cancel() {
+        cleanup()
+      },
+    })
+
+    return new Response(stream, {
+      status: 200,
+      headers: {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache, no-transform',
+        Connection: 'keep-alive',
+        'X-Accel-Buffering': 'no',
+      },
+    })
+  })
 
   app.post('/api/slots/permission/grant', async (c) => {
     const body = (await c.req.json().catch(() => null)) as
@@ -111,7 +190,7 @@ export function registerSlotGatewayRoutes(ctx: Context, gateway: SlotGatewayServ
         reason: body.reason,
         actorId: 'human:dsh-slot',
       })
-      ctx.workbench.refreshState('slots:state')
+      gateway.notifyStateChanged(0)
       return c.json({ ok: true, ...res })
     } catch (err) {
       return c.json({ ok: false, error: err instanceof Error ? err.message : String(err) }, 400)
@@ -133,7 +212,7 @@ export function registerSlotGatewayRoutes(ctx: Context, gateway: SlotGatewayServ
         cleanupSandbox: body.cleanupSandbox,
         actorId: 'human:dsh-slot',
       })
-      ctx.workbench.refreshState('slots:state')
+      gateway.notifyStateChanged(0)
       return c.json({ ok: true, ...res })
     } catch (err) {
       return c.json({ ok: false, error: err instanceof Error ? err.message : String(err) }, 400)

@@ -488,125 +488,137 @@ describe('M4 Slice 4: DSH Native React Slots, Host Bridge Slots Proxy & comp-com
     const React = createMiniReact()
     let loadedModule: { id: string; factory: (req: (id: string) => any) => any } | null = null
 
-    const mockFetch = async (url: string) => {
+    let activeSseRequests = 0
+    let statePollRequests = 0
+    let closeMockStream: (() => void) | null = null
+    const mockSnapshotJson = JSON.stringify({
+      ok: true,
+      hostBridgeConnected: true,
+      sessions: [
+        {
+          managedSessionId: 'ms_claude_1',
+          harnessId: 'claude',
+          adapterSessionId: 'cl_1',
+          channelId: 'session:ms_claude_1',
+          isolation: 'git-worktree',
+          effectiveCwd: '/repo/.worktrees/ms_claude_1',
+          branchName: 'wb/ms_claude_1',
+          effectivePermission: 'ask',
+          runState: 'idle',
+          createdAt: Date.now(),
+          streamText: '3 passed (120ms)',
+          streamPreview: '3 passed (120ms)',
+          hasHumanGrant: false,
+        },
+      ],
+      flows: [
+        {
+          flowId: 'flow_1',
+          name: '多步接力',
+          status: 'completed',
+          dshSessionId: 'dsh-s1',
+          dshTurn: 1,
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+          steps: [
+            {
+              stepId: 's1',
+              index: 1,
+              title: '出方案',
+              harnessId: 'dsh',
+              instruction: 'plan',
+              requestedPermission: 'readonly',
+              effectivePermission: 'readonly',
+              clamped: false,
+              isolation: 'readonly-session',
+              handoffFromStepIds: [],
+              requiresMergeReview: false,
+              status: 'completed',
+              sessionId: 'ms_dsh_1',
+              outputPreview: '方案完成',
+              outputText: '方案完成',
+              durationMs: 1200,
+            },
+            {
+              stepId: 's2',
+              index: 2,
+              title: 'Worktree编码',
+              harnessId: 'claude',
+              instruction: 'code',
+              requestedPermission: 'auto',
+              effectivePermission: 'ask',
+              clamped: true,
+              isolation: 'git-worktree',
+              handoffFromStepIds: ['s1'],
+              requiresMergeReview: true,
+              status: 'completed',
+              sessionId: 'ms_claude_1',
+              branchName: 'wb/ms_claude_1',
+              mergeReviewId: 'mr_1',
+              outputPreview: '已通过单测',
+              outputText: '已通过单测',
+              durationMs: 1400,
+            },
+          ],
+        },
+      ],
+      approvals: [],
+      mergeReviews: [
+        {
+          reviewId: 'mr_1',
+          managedSessionId: 'ms_claude_1',
+          sandboxId: 'sb_1',
+          harnessId: 'claude',
+          channelId: 'session:ms_claude_1',
+          sourceCwd: '/repo',
+          effectiveCwd: '/repo/.worktrees/ms_claude_1',
+          changes: [{ path: 'a.ts', status: 'modified', additions: 2, deletions: 0, patch: '', truncated: false }],
+          status: 'pending',
+          createdAt: Date.now(),
+        },
+      ],
+      harnesses: [
+        { harnessId: 'dsh', displayName: 'DeepSeek Harness', enabled: true, defaultPermission: 'ask', avatarColor: '#2B5B84', detected: true, available: true, detail: '可用' },
+        { harnessId: 'claude', displayName: 'Claude Code', enabled: true, defaultPermission: 'ask', avatarColor: '#C15F3C', detected: true, available: true, detail: '已安装' },
+        { harnessId: 'codex', displayName: 'Codex CLI', enabled: false, defaultPermission: 'readonly', avatarColor: '#5A5D66', detected: false, available: false, detail: '未检测到' },
+      ],
+      compare: { componentId: 'comp-compare', available: true, pluginId: 'harness-compare', path: '/plugins/harness-compare', embedPath: '/plugins/harness-compare?embed=1', status: 'active' },
+    })
+
+    const mockFetch = async (url: string, init?: RequestInit) => {
+      if (url.endsWith('/workbench-bridge/slots/events')) {
+        activeSseRequests += 1
+        const enc = new TextEncoder()
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(enc.encode(`event: state\ndata: ${mockSnapshotJson}\n\n`))
+            const onAbort = () => {
+              try { controller.close() } catch {}
+            }
+            closeMockStream = onAbort
+            init?.signal?.addEventListener('abort', onAbort, { once: true })
+          },
+        })
+        return new Response(stream, {
+          status: 200,
+          headers: { 'content-type': 'text/event-stream; charset=utf-8' },
+        })
+      }
       if (url.endsWith('/workbench-bridge/slots/state')) {
-        return new Response(
-          JSON.stringify({
-            ok: true,
-            hostBridgeConnected: true,
-            sessions: [
-              {
-                managedSessionId: 'ms_claude_1',
-                harnessId: 'claude',
-                adapterSessionId: 'cl_1',
-                channelId: 'session:ms_claude_1',
-                isolation: 'git-worktree',
-                effectiveCwd: '/repo/.worktrees/ms_claude_1',
-                branchName: 'wb/ms_claude_1',
-                effectivePermission: 'ask',
-                runState: 'idle',
-                createdAt: Date.now(),
-                streamText: '3 passed (120ms)',
-                streamPreview: '3 passed (120ms)',
-                hasHumanGrant: false,
-              },
-            ],
-            flows: [
-              {
-                flowId: 'flow_1',
-                name: '多步接力',
-                status: 'completed',
-                dshSessionId: 'dsh-s1',
-                dshTurn: 1,
-                createdAt: Date.now(),
-                updatedAt: Date.now(),
-                steps: [
-                  {
-                    stepId: 's1',
-                    index: 1,
-                    title: '出方案',
-                    harnessId: 'dsh',
-                    instruction: 'plan',
-                    requestedPermission: 'readonly',
-                    effectivePermission: 'readonly',
-                    clamped: false,
-                    isolation: 'readonly-session',
-                    handoffFromStepIds: [],
-                    requiresMergeReview: false,
-                    status: 'completed',
-                    sessionId: 'ms_dsh_1',
-                    outputPreview: '方案完成',
-                    outputText: '方案完成',
-                    durationMs: 1200,
-                  },
-                  {
-                    stepId: 's2',
-                    index: 2,
-                    title: 'Worktree编码',
-                    harnessId: 'claude',
-                    instruction: 'code',
-                    requestedPermission: 'auto',
-                    effectivePermission: 'ask',
-                    clamped: true,
-                    isolation: 'git-worktree',
-                    handoffFromStepIds: ['s1'],
-                    requiresMergeReview: true,
-                    status: 'completed',
-                    sessionId: 'ms_claude_1',
-                    branchName: 'wb/ms_claude_1',
-                    mergeReviewId: 'mr_1',
-                    outputPreview: '已通过单测',
-                    outputText: '已通过单测',
-                    durationMs: 1400,
-                  },
-                ],
-              },
-            ],
-            approvals: [],
-            mergeReviews: [
-              {
-                reviewId: 'mr_1',
-                managedSessionId: 'ms_claude_1',
-                sandboxId: 'sb_1',
-                harnessId: 'claude',
-                channelId: 'session:ms_claude_1',
-                sourceCwd: '/repo',
-                effectiveCwd: '/repo/.worktrees/ms_claude_1',
-                changes: [{ path: 'a.ts', status: 'modified', additions: 2, deletions: 0, patch: '', truncated: false }],
-                status: 'pending',
-                createdAt: Date.now(),
-              },
-            ],
-            harnesses: [
-              { harnessId: 'dsh', displayName: 'DeepSeek Harness', enabled: true, defaultPermission: 'ask', avatarColor: '#2B5B84', detected: true, available: true, detail: '可用' },
-              { harnessId: 'claude', displayName: 'Claude Code', enabled: true, defaultPermission: 'ask', avatarColor: '#C15F3C', detected: true, available: true, detail: '已安装' },
-              { harnessId: 'codex', displayName: 'Codex CLI', enabled: false, defaultPermission: 'readonly', avatarColor: '#5A5D66', detected: false, available: false, detail: '未检测到' },
-            ],
-            compare: { componentId: 'comp-compare', available: true, pluginId: 'harness-compare', path: '/plugins/harness-compare', embedPath: '/plugins/harness-compare?embed=1', status: 'active' },
-          }),
-          { status: 200, headers: { 'content-type': 'application/json' } },
-        )
+        statePollRequests += 1
+        return new Response(mockSnapshotJson, { status: 200, headers: { 'content-type': 'application/json' } })
       }
       return new Response(JSON.stringify({ ok: true }), { status: 200 })
     }
 
     const sandbox: any = {
       window: {
-        __ModuleLoader__: {
-          load(mod: any) {
-            loadedModule = mod
-          },
-        },
+        __ModuleLoader__: { load(mod: any) { loadedModule = mod } },
         addEventListener() {},
         removeEventListener() {},
       },
       fetch: mockFetch,
-      setTimeout,
-      clearTimeout,
-      URL,
-      Map,
-      Set,
-      Promise,
+      AbortController, TextDecoder, setTimeout, clearTimeout, URL, Map, Set, Promise,
     }
     vm.runInNewContext(clientSrc, sandbox)
     expect(loadedModule?.id).toBe('@workbench/dsh-bridge')
@@ -620,9 +632,11 @@ describe('M4 Slice 4: DSH Native React Slots, Host Bridge Slots Proxy & comp-com
     const registeredSlots = new Map<string, { desc: any; render: (props: any) => any }>()
     const injectedServiceSets: string[][] = []
     const disposers: Array<() => void> = []
+    const selectedPanels: string[] = []
     const openedPanels: string[] = []
     const openedRightTabs: any[] = []
     const registeredRightTabTypes: any[] = []
+    let layoutInjectCb: ((scoped: any) => any) | null = null
     const dicts: Record<string, any> = {}
 
     const statusMap = new Map([['dsh-s1', { pendingInteraction: 'approval' }]])
@@ -647,17 +661,13 @@ describe('M4 Slice 4: DSH Native React Slots, Host Bridge Slots Proxy & comp-com
       },
       inject(deps: string[], cb: (scoped: any) => any) {
         injectedServiceSets.push(deps)
+        if (deps.length === 1 && deps[0] === 'layout') layoutInjectCb = cb
         const scoped: any = {
           uiSession: { sessionStatus: sessionStatusStore },
           'uiSession.sessionStatus': sessionStatusStore,
           sidebarRight: { openTab: (...args: any[]) => openedRightTabs.push(args) },
-          sidebarRightTabs: {
-            register: (def: any) => {
-              registeredRightTabTypes.push(def)
-              return () => {}
-            },
-          },
-          layout: { openPanel: (id: string) => openedPanels.push(id) },
+          sidebarRightTabs: { register: (def: any) => { registeredRightTabTypes.push(def); return () => {} } },
+          layout: { selectPanel: (id: string) => selectedPanels.push(id), openPanel: (id: string) => openedPanels.push(id) },
         }
         const off = cb(scoped)
         if (typeof off === 'function') disposers.push(off)
@@ -677,10 +687,12 @@ describe('M4 Slice 4: DSH Native React Slots, Host Bridge Slots Proxy & comp-com
     try {
       plugin.apply(fakeCtx)
       await new Promise((r) => setTimeout(r, 25))
+      expect(activeSseRequests).toBe(1)
+      expect(statePollRequests).toBe(0)
 
       // Verify explicit ['uiSession', 'uiSession.sessionStatus'] injection + all 4 native slots + panel slots
       expect(injectedServiceSets).toContainEqual(['uiSession', 'uiSession.sessionStatus'])
-      expect(registeredRightTabTypes.some((t) => t.kind === 'workbench.step-chain')).toBe(true)
+      expect(registeredRightTabTypes.some((t) => t.id === 'workbench.step-chain' && t.kind === 'workbench.step-chain')).toBe(true)
       for (const slotName of [
         'sidebar.panellist',
         'main',
@@ -740,6 +752,10 @@ describe('M4 Slice 4: DSH Native React Slots, Host Bridge Slots Proxy & comp-com
       expect(collectTags(stepChainTree)).not.toContain('iframe')
       expect(collectText(stepChainTree).join(' ')).toContain('打开对比台 ↗')
       rightInjected.slotsStore.openCompareView()
+      expect(selectedPanels).toEqual(['workbench'])
+      expect(openedPanels).toEqual([])
+      layoutInjectCb?.({ layout: { openPanel: (id: string) => openedPanels.push(id) } })
+      rightInjected.slotsStore.openCompareView()
       expect(openedPanels).toEqual(['workbench'])
       expect(rightInjected.slotsStore.getSnapshot().targetRoutePath).toBe('/plugins/harness-compare')
 
@@ -767,6 +783,7 @@ describe('M4 Slice 4: DSH Native React Slots, Host Bridge Slots Proxy & comp-com
       expect(settingsText).not.toMatch(/深色模式|浅色模式|主题切换/)
     } finally {
       for (const off of [...disposers].reverse()) off()
+      closeMockStream?.()
     }
     expect(registeredSlots.size).toBe(0)
   })

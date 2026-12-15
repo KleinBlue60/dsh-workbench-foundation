@@ -1,6 +1,6 @@
 # DSH Workbench Foundation · 项目 TODO 与缺陷台账
 
-> **更新时间**：`2026-12-10`  
+> **更新时间**：`2026-12-12`  
 > **总规范入口**：[docs/SPEC.md](./docs/SPEC.md) · **基座重构计划**：[2026-12-05-thin-workbench-foundation.md](./docs/plans/2026-12-05-thin-workbench-foundation.md) · **对比台基线**：[harness-compare-baseline.md](./docs/specs/harness-compare-baseline.md) · **健康巡检**：[2026-12-07-health.md](./.devflow/audit/2026-12-07-health.md)
 
 ---
@@ -98,16 +98,17 @@
 ## M6 · 技术债与仓库治理（随切片渐进推进 · 详见 [2026-12-10-architecture-hardening.md](./docs/plans/2026-12-10-architecture-hardening.md)）
 
 - [x] **Git 基线提交与测试运行器确定性基线（`3128eb0`）**：新增根级 [vitest.config.ts](./vitest.config.ts)（`maxWorkers: 4` / `30s` 超时）修复无参 `pnpm run test` Windows 17-worker 并发争用假超时（实测 `17/17` 套件 `67/67` 用例全绿），并将已验收的 M0–M5 成果、`.devflow/` 与文档体系落盘为干净 Git 基线快照。
-- [x] **架构确定性防呆加固（`AH-01` ~ `AH-04` 已全部落地验收）**：
+- [x] **架构确定性防呆加固（`AH-01` ~ `AH-05` 已全部落地验收）**：
   - [x] `AH-01`（`a30c15e`）：剥离 `@workbench/shared` 中的 `collab-legacy` 领域类型与 `collab:*` RPC（迁入 [plugins/collab-legacy/src/contracts.ts](./plugins/collab-legacy/src/contracts.ts)），建立支持声明合并的 `WorkbenchRpcRegistry` / `WorkbenchStateRegistry` 并消除 `(ctx as any)`；
   - [x] `AH-02`（`878211e`）：落地仓库自包含 `pnpm run check:arch`（[scripts/check-arch.mjs](./scripts/check-arch.mjs)），覆盖 8 条跨包 `archRules`、内核 `services -> components/adapters` 防反向导入、`ComponentManifest` ↔ `Service.inject` 一致性自检（修复 `comp-slot-gateway` 漏声明的 `rulePack`/`handoff`/`syncLog`）、全包 `typecheck` 脚本覆盖与源码 `<= 800` 行棘轮门禁；
   - [x] `AH-03`（`b4b7484`）：为 `packages/dsh-bridge` 补齐 [tsconfig.json](./packages/dsh-bridge/tsconfig.json)（`allowJs` + `checkJs`）与 `@workbench/shared` `HostBridgeWireFrame` / `ComponentManifest` JSDoc 契约绑定，达成全仓 100% 类型检查覆盖；
   - [x] `AH-04`：将唯一权威路径围栏 `safeJoin` 收口至 [fs-fence.ts](./packages/kernel/src/services/fs-fence.ts)（消除内核与插件克隆分叉），升级 `client-sdk` / `kernel` `rpc()` 消费 `WorkbenchRpcRegistry`（未知方法回退 `unknown` 严禁退化 `any`），并抽离 [plugins/harness-compare/src/shared/](./plugins/harness-compare/src/shared/types.ts) 消除 ~500 行双端重复 DTO（同步修正 `hc:memory.commitSummary` / `hc:isolation.applyWinner` 双端契约错位）；
-  - [ ] `AH-05`（后续运行时切片）：将 `dsh-bridge/client.js` 原生槽位 HTTP 轮询升级为事件推送，并将 `PluginPendingView` 猜测定时器收敛为 `entry:sync` 确定性状态机。
+  - [x] `AH-05`（运行时推送与就绪状态机）：内核 [slot-gateway-routes.ts](./packages/kernel/src/components/slot-gateway-routes.ts) 提供 `GET /api/slots/events` SSE 推送（联动 `syncLog`/`onEphemeral`/`hostBridge`/`internal/status`），[bridge-api.js](./packages/dsh-bridge/bridge-api.js) 流式透传并保持 `X-Workbench-Bridge: 1` CSRF 与断连清理，[client.js](./packages/dsh-bridge/client.js) 改用 `fetch()` 流式消费 SSE + 退避重连消除 `3s/10s` 轮询；`client-sdk` 暴露 `entrySyncReady` / `mountingEntries`，[PluginPendingView.vue](./packages/web/src/views/PluginPendingView.vue) 收敛为零计时器确定性就绪状态机（补齐 `dsh-slots-sse.spec.ts`、`plugin-pending.spec.ts` 与 `reconnect.spec.ts` 回归覆盖）。
+- [x] **Stage I 发布打包与 DSH 插件接入自检工具**：新增零依赖跨平台 CLI [scripts/dsh-plugin-setup.mjs](./scripts/dsh-plugin-setup.mjs)（`verify` / `status` / `install` / `uninstall`，默认 `--dry-run` 预览、`--apply` 幂等落盘，同时兼容 DSH v0.2 `profiles/{desktop,web}` 与平铺 `cordis.patch.yml` 目录）及单元测试 [packages/kernel/test/dsh-plugin-setup.spec.ts](./packages/kernel/test/dsh-plugin-setup.spec.ts)，同步更新 [packages/dsh-bridge/README.md](./packages/dsh-bridge/README.md) 与 [README.md](./README.md) 双模式快速开始和 Stage I 人工验收清单（验收命令：`node scripts/dsh-plugin-setup.mjs verify`）。
 - [ ] **超大文件渐进拆分（`.devflow/audit/2026-12-07-health.md` 12 处 `>800` 行）**：
   - [x] `packages/dsh-bridge/index.js`（943 行 → `245` 行）—— 已随 **Slice 2** 拆出 `process-tree.js` / `kernel-controller.js` / `host-proxy.js` / `host-proxy-ws.js`；
-  - `plugins/harness-compare` 源码 6 处：`engine.ts`（1157 → `623` 行）、`isolation.ts`（838 → `651` 行，C2 拆出 `isolation-diff.ts`）、`api-harness.ts`（1997 → `493` 行）、`dsh-headless.ts`（1122 → `449` 行）、`telemetry.ts`（895 → `657` 行）、`db.ts`（1284 → `735` 行，已随 **C2** 拆出 `db-schema.ts` / `db-providers.ts` / `db-leaderboard.ts`）已全部降至 `<= 800` 行；历史测试 3 处（`batch1` 1936、`batch2` 2201、`harness-compare.spec.ts` 1060）待后续按切片拆分（新增 `phase-c-c2-*.spec.ts` 均 `<= 800` 行）；
-  - `plugins/collab-legacy` 2 处（`collab.ts` 2254、`collab.spec.ts` 842）—— 随退役评估处理。
+  - [x] `plugins/harness-compare` 源码 6 处与历史测试 3 处均已全部降至 `<= 800` 行：源码 `engine.ts`（1157 → `623` 行）、`isolation.ts`（838 → `651` 行，C2 拆出 `isolation-diff.ts`）、`api-harness.ts`（1997 → `493` 行）、`dsh-headless.ts`（1122 → `449` 行）、`telemetry.ts`（895 → `657` 行）、`db.ts`（1284 → `735` 行，C2 拆出 `db-schema.ts` / `db-providers.ts` / `db-leaderboard.ts`）；历史测试 `harness-compare.spec.ts`（1061 行）、`batch1-regressions.spec.ts`（1937 行）、`batch2-regressions.spec.ts`（2202 行）已拆分为 10 个模块测试 + 2 个共享 helper（均 `<= 622` 行，零删减断言），并从 [scripts/check-arch.mjs](./scripts/check-arch.mjs) `FROZEN_LEGACY_CEILINGS` 移除；
+  - [ ] `plugins/collab-legacy` 2 处（`collab.ts` 2254、`collab.spec.ts` 842）—— 随退役评估处理。
 - [ ] **`plugins/collab-legacy` 退役评估**：已将领域协议从 `@workbench/shared` 剥离回插件私有 `contracts.ts`；待独立 `comp-memory-lan` 接管记忆检索测试后可整包移出仓库。
 
 ---

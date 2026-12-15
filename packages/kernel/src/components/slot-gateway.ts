@@ -85,18 +85,97 @@ export class SlotGatewayService extends Service {
     string,
     { detected: boolean; available: boolean; binaryPath?: string; detail: string }
   >()
+  private stateListeners = new Set<(snapshot: SlotGatewayStateSnapshot) => void>()
+  private pushTimer: ReturnType<typeof setTimeout> | null = null
+  private pendingPush = false
+  private disposed = false
   private flowSeq = 0
 
   constructor(ctx: Context) {
     super(ctx, 'slotGateway')
 
+    ctx.effect(() => () => {
+      this.disposed = true
+      if (this.pushTimer) {
+        clearTimeout(this.pushTimer)
+        this.pushTimer = null
+      }
+      this.stateListeners.clear()
+    }, 'slotGateway.dispose()')
+
     ctx.workbench.onEphemeral((ev) => {
       if (ev.event !== 'assistant.text-delta') return
-      this.recordEphemeralDelta(ev.channelId, ev.payload as AssistantTextEvent | undefined)
+      const payload = ev.payload as AssistantTextEvent | undefined
+      this.recordEphemeralDelta(ev.channelId, payload)
+      this.notifyStateChanged(payload?.completed ? 0 : 100)
+    })
+
+    ctx.syncLog.onAppend((envelope) => {
+      if (/^(turn|approval|merge_review|permission)\./.test(envelope.type)) {
+        this.notifyStateChanged(0)
+      }
+    })
+
+    ctx.get('hostBridge')?.onConnectionChange?.(() => {
+      this.refreshHarnessScan()
+    })
+
+    ctx.on('internal/status', () => {
+      this.notifyStateChanged(50)
+    })
+
+    ctx.on('internal/service', () => {
+      this.notifyStateChanged(50)
     })
 
     this.refreshHarnessScan()
     registerSlotGatewayRoutes(ctx, this)
+  }
+
+  subscribeState(listener: (snapshot: SlotGatewayStateSnapshot) => void): () => void {
+    this.stateListeners.add(listener)
+    return () => {
+      this.stateListeners.delete(listener)
+    }
+  }
+
+  notifyStateChanged(throttleMs = 0): void {
+    if (this.disposed) return
+    this.ctx.workbench.refreshState('slots:state')
+    if (this.stateListeners.size === 0) return
+
+    if (throttleMs <= 0) {
+      if (this.pushTimer) {
+        clearTimeout(this.pushTimer)
+        this.pushTimer = null
+      }
+      if (this.pendingPush) return
+      this.pendingPush = true
+      queueMicrotask(() => {
+        this.pendingPush = false
+        this.emitStateSnapshot()
+      })
+      return
+    }
+
+    if (this.pushTimer || this.pendingPush) return
+    this.pushTimer = setTimeout(() => {
+      this.pushTimer = null
+      this.emitStateSnapshot()
+    }, throttleMs)
+    this.pushTimer.unref?.()
+  }
+
+  private emitStateSnapshot(): void {
+    if (this.disposed || this.stateListeners.size === 0) return
+    const snapshot = this.getStateSnapshot()
+    for (const listener of [...this.stateListeners]) {
+      try {
+        listener(snapshot)
+      } catch {
+        // Isolate subscriber errors
+      }
+    }
   }
 
   private recordEphemeralDelta(channelId: string, payload?: AssistantTextEvent): void {
@@ -143,6 +222,7 @@ export class SlotGatewayService extends Service {
       detail: codexBin ? '已安装本机 CLI' : '未检测到',
     })
 
+    this.notifyStateChanged(0)
     return this.listHarnessSettings()
   }
 
@@ -221,7 +301,7 @@ export class SlotGatewayService extends Service {
       ...(nextColor ? { avatarColor: nextColor } : {}),
     })
 
-    this.ctx.workbench.refreshState('slots:state')
+    this.notifyStateChanged(0)
     return this.listHarnessSettings().find((x) => x.harnessId === harnessId)!
   }
 
@@ -324,7 +404,7 @@ export class SlotGatewayService extends Service {
     if (existing) {
       await this.ctx.sessionRouter.setManagedSessionPermission(existing.managedSessionId, input.level)
     }
-    this.ctx.workbench.refreshState('slots:state')
+    this.notifyStateChanged(0)
     return {
       sessionId: existing?.managedSessionId ?? sessionId,
       harnessId,
@@ -402,7 +482,7 @@ export class SlotGatewayService extends Service {
 
     this.flows.set(flowId, snapshot)
     this.trimFlows()
-    this.ctx.workbench.refreshState('slots:state')
+    this.notifyStateChanged(0)
     return { ...snapshot, steps: snapshot.steps.map((s) => ({ ...s })) }
   }
 
@@ -455,6 +535,7 @@ export class SlotGatewayService extends Service {
     live.status = 'running'
     live.error = undefined
     live.updatedAt = Date.now()
+    this.notifyStateChanged(0)
     const execPromise = this.executeTrackedFlow(live, flowDef, {
       sourceCwd: input.sourceCwd ?? live.sourceCwd,
       workspaceId: input.workspaceId ?? live.workspaceId,
@@ -488,6 +569,7 @@ export class SlotGatewayService extends Service {
         const startedAt = Date.now()
         stepState.status = 'running'
         live.updatedAt = startedAt
+        this.notifyStateChanged(0)
 
         const permEval = this.ctx.permission.evaluateStepPermission({
           harnessId: step.harnessId,
@@ -560,7 +642,7 @@ export class SlotGatewayService extends Service {
           stepState.status = 'completed'
           completedById.set(step.stepId, stepState)
           live.updatedAt = Date.now()
-          this.ctx.workbench.refreshState('slots:state')
+          this.notifyStateChanged(0)
         } catch (err) {
           stepState.status = 'failed'
           stepState.durationMs = Date.now() - startedAt
@@ -576,7 +658,7 @@ export class SlotGatewayService extends Service {
       live.error = err instanceof Error ? err.message : String(err)
       live.updatedAt = Date.now()
     } finally {
-      this.ctx.workbench.refreshState('slots:state')
+      this.notifyStateChanged(0)
     }
   }
 
@@ -589,9 +671,10 @@ export class SlotGatewayService extends Service {
     const text = String(input.text || '').trim()
     if (!sessionId || !text) throw new Error('sessionId and non-empty text are required')
     const enqueued = this.ctx.sessionRouter.enqueueTurn({ sessionId, text })
+    this.notifyStateChanged(0)
     if (input.wait === true) {
       const done = await enqueued.completion
-      this.ctx.workbench.refreshState('slots:state')
+      this.notifyStateChanged(0)
       return {
         sessionId: done.sessionId,
         requestId: enqueued.requestId,
@@ -599,7 +682,13 @@ export class SlotGatewayService extends Service {
         outputText: done.fullText,
       }
     }
-    void enqueued.completion.catch(() => {})
+    void enqueued.completion
+      .then(() => {
+        this.notifyStateChanged(0)
+      })
+      .catch(() => {
+        this.notifyStateChanged(0)
+      })
     return { sessionId, requestId: enqueued.requestId, queued: enqueued.queued }
   }
 

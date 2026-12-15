@@ -503,6 +503,9 @@ export class ServerService extends Service {
         void honoListener(req, res)
       })
     })
+    // Allow long-lived SSE streams (e.g. /api/slots/events) beyond Node's 5-minute default timeout;
+    // stop() still drains sockets via closeIdleConnections()/closeAllConnections().
+    this.httpServer.requestTimeout = 0
 
     this.wss = this.createAuthenticatedWss(this.wsHandlers)
     this.hostBridgeWss = this.createAuthenticatedWss(this.hostBridgeHandlers)

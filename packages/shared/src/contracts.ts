@@ -37,7 +37,7 @@ export interface HostBridgeCapabilities {
   hasWorktrees: boolean
   hasVoiceInput: boolean
   availableSlots: string[]
-  /** Forward-compatible DSH 0.2.3+ capability flags (optional, non-breaking). */
+  /** Forward-compatible DSH 0.2.3+ / 0.3.0+ capability flags (optional, non-breaking). */
   hasSessionData?: boolean
   dshVersion?: string
 }

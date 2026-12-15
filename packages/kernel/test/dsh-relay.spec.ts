@@ -605,4 +605,104 @@ steps:
 
     wsRec.close()
   })
+
+  it('adapts DSH 0.3.0-rc.1 worktrees.cleanupOf(sessionId), approval callId/displayReason, and user-questions questions[]', async () => {
+    const tmpDir = mkTmp('wb-dsh-030-')
+    const configPath = join(tmpDir, 'workbench.yml')
+    writeFileSync(configPath, yaml.dump({ plugins: [] }), 'utf8')
+
+    const wb = await createWorkbench({
+      host: '127.0.0.1',
+      port: 0,
+      mode: 'prod',
+      workspaceRoot: WORKSPACE_ROOT,
+      configPath,
+      dbPath: join(tmpDir, 'workbench.db'),
+      watchServerFiles: false,
+    })
+    workbenches.push(wb)
+
+    const fakeCtx = new FakeDshCordisCtx()
+    fakeContexts.push(fakeCtx)
+    const dshFake = createFakeDshHostServices(fakeCtx, { withWorktrees: false })
+
+    const cleanupCalls: Array<{ sessionId: unknown; revision: unknown }> = []
+    fakeCtx.provide('worktrees', {
+      async create() {
+        return { path: join(tmpDir, 'wt'), branch: 'wb/test', baseCommit: 'HEAD' }
+      },
+      async cleanupOf(sessionId: unknown, revision: unknown) {
+        cleanupCalls.push({ sessionId, revision })
+        return { status: 'done' }
+      },
+    })
+
+    const hostProxyMod = await import(
+      pathToFileURL(resolve(WORKSPACE_ROOT, 'packages/dsh-bridge/host-proxy.js')).href
+    )
+    const hostProxy = hostProxyMod.createDshHostProxy(fakeCtx, {
+      availableSlots: ['conversation.input.dock'],
+      dshVersion: '0.3.0-rc.1',
+    })
+    hostProxy.setTarget({ host: '127.0.0.1', port: wb.port, token: wb.launchToken })
+    for (let i = 0; i < 40 && !wb.ctx.hostBridge.isConnected(); i += 1) {
+      await new Promise((r) => setTimeout(r, 40))
+    }
+    expect(wb.ctx.hostBridge.isConnected()).toBe(true)
+
+    const s030 = await wb.ctx.dshAdapter.createSession({
+      workspaceId: 'ws_main',
+      permission: 'ask',
+      title: 'DSH 0.3.0-rc.1 compat',
+    })
+
+    const approvals: any[] = []
+    const questions: any[] = []
+    wb.ctx.dshAdapter.onApprovalRequest((ev) => approvals.push(ev))
+    wb.ctx.dshAdapter.onUserQuestion((ev) => questions.push(ev))
+
+    const session = dshFake.sessionMap.get(s030.sessionId)
+    await dshFake.approval.requestApproval({
+      callId: 'call_030_apr',
+      agent: { session },
+      toolName: 'bash',
+      displayReason: 'Run workspace unit tests',
+      reason: 'raw reason fallback',
+    })
+    await dshFake.approval.requestQuestion({
+      callId: 'call_030_uq',
+      agent: { session },
+      questions: [{ header: 'Scope', question: 'Include integration checks?' }],
+    })
+    await dshFake.approval.requestQuestion({
+      id: 'uq_030_str',
+      agent: { session },
+      questions: ['Confirm cleanup?'],
+    })
+
+    for (let i = 0; i < 30 && (approvals.length < 1 || questions.length < 2); i += 1) {
+      await new Promise((r) => setTimeout(r, 20))
+    }
+    expect(approvals[0]).toMatchObject({
+      sessionId: s030.sessionId,
+      requestId: 'call_030_apr',
+      toolName: 'bash',
+      summary: 'Run workspace unit tests',
+    })
+    expect(questions[0]).toMatchObject({
+      sessionId: s030.sessionId,
+      requestId: 'call_030_uq',
+      prompt: 'Include integration checks?',
+    })
+    expect(questions[1]).toMatchObject({
+      sessionId: s030.sessionId,
+      requestId: 'uq_030_str',
+      prompt: 'Confirm cleanup?',
+    })
+
+    const cleanupRes = await wb.ctx.dshAdapter.cleanupNativeWorktree({ sessionId: s030.sessionId })
+    expect(cleanupRes.ok).toBe(true)
+    expect(cleanupCalls).toEqual([{ sessionId: s030.sessionId, revision: null }])
+    expect(typeof cleanupCalls[0]?.sessionId).toBe('string')
+  })
 })

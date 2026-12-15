@@ -32,6 +32,7 @@ const DEFAULTS = {
   port: 3090,
   cliPath: DEFAULT_CLI,
   nodePath: '',
+  dbPath: '',
   autoStart: true,
   startupTimeoutMs: 25000,
   embedProxy: true,
@@ -103,14 +104,14 @@ export function apply(ctx, config) {
         scoped.webServer.register({
           kind: 'exact',
           path: cfg.restartPath,
-          handler: async (req, res) => {
+          handler: async (req, res, peer) => {
             const method = String(req?.method || 'GET').toUpperCase()
             if (method !== 'POST') {
               sendNodeJson(res, { ok: false, error: 'Method Not Allowed' }, 405, { allow: 'POST' })
               return
             }
 
-            const admit = await checkConnectionAdmission(ctx.get?.('connection') ?? null, req)
+            const admit = await checkConnectionAdmission(ctx.get?.('connection') ?? null, req, peer)
             if (!admit.ok) {
               sendNodeJson(res, { ok: false, restarted: false, error: admit.error }, admit.status || 403)
               return
@@ -165,7 +166,7 @@ export function apply(ctx, config) {
   log.info(`bridge ready: base=${cfg.cliPath} port=${cfg.port}`)
 }
 
-function normalize(config) {
+export function normalize(config) {
   const raw = config && typeof config === 'object' ? config : {}
   const cfg = { ...DEFAULTS }
   for (const key of Object.keys(DEFAULTS)) {
@@ -184,6 +185,7 @@ function normalize(config) {
   cfg.embedProxy = cfg.embedProxy !== false
   cfg.themeSync = cfg.themeSync !== false
   cfg.cliPath = String(cfg.cliPath)
+  cfg.dbPath = typeof cfg.dbPath === 'string' ? cfg.dbPath.trim() : ''
   if (!cfg.statusPath.startsWith('/')) cfg.statusPath = `/${cfg.statusPath}`
   if (!cfg.restartPath.startsWith('/')) cfg.restartPath = `/${cfg.restartPath}`
   if (!cfg.slotsPath.startsWith('/')) cfg.slotsPath = `/${cfg.slotsPath}`

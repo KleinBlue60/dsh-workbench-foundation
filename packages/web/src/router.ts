@@ -2,17 +2,9 @@ import { createRouter, createWebHistory, type Router } from 'vue-router'
 import type { RegisteredPageItem } from '@workbench/client-sdk'
 import StandbyHomeView from './views/StandbyHomeView.vue'
 import PluginPendingView from './views/PluginPendingView.vue'
+import { matchesPagePath } from './views/plugin-pending-state.js'
 
-function normalizeRoutePath(path: string): string {
-  if (!path || path === '/') return '/'
-  return path.replace(/\/+$/, '') || '/'
-}
-
-function matchesPagePath(pagePath: string, currentPath: string): boolean {
-  const normPage = normalizeRoutePath(pagePath)
-  const normCurrent = normalizeRoutePath(currentPath)
-  return normCurrent === normPage || normCurrent.startsWith(`${normPage}/`)
-}
+export { matchesPagePath }
 
 export function createAppRouter(): Router {
   return createRouter({

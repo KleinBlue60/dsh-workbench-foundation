@@ -80,6 +80,8 @@ export interface CreateWorkbenchClientOptions {
 export function createWorkbenchClient(options: CreateWorkbenchClientOptions): WorkbenchHostClient {
   const connected = ref(false)
   const connecting = ref(false)
+  const entrySyncReady = ref(false)
+  const mountingEntries = shallowRef<string[]>([])
   const pages = shallowRef<RegisteredPageItem[]>([])
   const slots = shallowRef<Record<string, RegisteredSlotItem[]>>({})
   const commands = shallowRef<RegisteredCommandItem[]>([])
@@ -106,11 +108,17 @@ export function createWorkbenchClient(options: CreateWorkbenchClientOptions): Wo
   let rpcSeq = 0
   let toastSeq = 0
   let itemSeq = 0
+  let mountTokenSeq = 0
 
   const pendingRpcs = new Map<string, PendingRpc>()
   const stateBuckets = new Map<string, StateBucket>()
   const eventListeners = new Map<string, Set<(payload: unknown) => void>>()
   const entryScopes = new Map<string, { desc: ClientEntryDescriptor; scope: ClientScope }>()
+  const activeMountTokens = new Map<string, number>()
+
+  const syncMountingEntries = () => {
+    mountingEntries.value = [...activeMountTokens.keys()]
+  }
 
   const pushToast = (type: ToastItem['type'], message: string) => {
     const id = ++toastSeq
@@ -298,6 +306,10 @@ export function createWorkbenchClient(options: CreateWorkbenchClientOptions): Wo
     // Unmount existing scope for the same entry ID if already mounted
     unmountEntry(desc.id)
 
+    const mountToken = ++mountTokenSeq
+    activeMountTokens.set(desc.id, mountToken)
+    syncMountingEntries()
+
     const scope = new ClientScope()
     entryScopes.set(desc.id, { desc, scope })
     entries.value = [...entryScopes.values()].map((e) => e.desc)
@@ -334,10 +346,18 @@ export function createWorkbenchClient(options: CreateWorkbenchClientOptions): Wo
       entryErrors.value = { ...entryErrors.value, [desc.id]: message }
       console.error(`[workbench] Failed to mount client entry "${desc.id}" (${desc.url}):`, err)
       notify.error(`前端插件 ${desc.pluginName} 加载失败: ${message}`)
+    } finally {
+      if (activeMountTokens.get(desc.id) === mountToken) {
+        activeMountTokens.delete(desc.id)
+        syncMountingEntries()
+      }
     }
   }
 
   const unmountEntry = (id: string) => {
+    if (activeMountTokens.delete(id)) {
+      syncMountingEntries()
+    }
     const existing = entryScopes.get(id)
     if (existing) {
       existing.scope.dispose()
@@ -394,6 +414,7 @@ export function createWorkbenchClient(options: CreateWorkbenchClientOptions): Wo
     if (frame.type === 'entry:sync') {
       if (frame.action === 'snapshot') {
         syncSnapshotEntries(frame.entries)
+        entrySyncReady.value = true
       } else if (frame.action === 'add') {
         for (const desc of frame.entries) {
           void mountEntry(desc)
@@ -488,6 +509,7 @@ export function createWorkbenchClient(options: CreateWorkbenchClientOptions): Wo
     clearPongTimer()
     connected.value = false
     connecting.value = false
+    entrySyncReady.value = false
     rejectPendingRpcs(reason)
 
     if (closeCode !== undefined) {
@@ -663,6 +685,7 @@ export function createWorkbenchClient(options: CreateWorkbenchClientOptions): Wo
     } else {
       connected.value = false
       connecting.value = false
+      entrySyncReady.value = false
       rejectPendingRpcs('WebSocket disconnected')
     }
   }
@@ -670,6 +693,8 @@ export function createWorkbenchClient(options: CreateWorkbenchClientOptions): Wo
   return {
     connected,
     connecting,
+    entrySyncReady,
+    mountingEntries,
     pages,
     slots,
     commands,

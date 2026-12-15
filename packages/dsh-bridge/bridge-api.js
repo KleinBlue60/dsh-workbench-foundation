@@ -13,6 +13,7 @@ const MAX_BODY_BYTES = 256 * 1024
 
 export const ALLOWED_SLOT_SUBPATHS = new Set([
   'state',
+  'events',
   'permission/grant',
   'flow/draft',
   'flow/run',
@@ -51,10 +52,30 @@ export function sendNodeJson(res, payload, status = 200, extraHeaders = {}) {
   res.end(body)
 }
 
-export async function checkConnectionAdmission(conn, req) {
+export async function checkConnectionAdmission(conn, req, peer) {
+  if (peer && typeof peer === 'object') {
+    if (peer.signal?.aborted) {
+      return { ok: false, status: 401, error: 'Authentication required' }
+    }
+    const kind = peer.principal?.kind
+    if (kind && kind !== 'owner') {
+      return { ok: false, status: 403, error: 'Owner access required' }
+    }
+    return { ok: true }
+  }
   if (!conn || typeof conn.admit !== 'function') return { ok: true }
   try {
-    const admitted = await conn.admit(req)
+    let url = req?.url
+    try {
+      url = resolveRequestUrl(req).href
+    } catch {}
+    const admitted = await conn.admit({
+      headers: req?.headers ?? {},
+      method: req?.method,
+      url,
+      socket: req?.socket,
+      signal: req?.signal,
+    })
     if (admitted === false) {
       return { ok: false, status: 403, error: 'Connection admission rejected' }
     }
@@ -272,16 +293,183 @@ function forwardToKernel({ host, port, token, method, path, bodyText, timeoutMs 
   })
 }
 
+/**
+ * Streams `/api/slots/events` SSE frames from kernel to DSH webServer response,
+ * tearing down the upstream request immediately when the client disconnects.
+ *
+ * @param {{
+ *   host: string,
+ *   port: number,
+ *   token: string,
+ *   path: string,
+ *   req: import('node:http').IncomingMessage,
+ *   res: import('node:http').ServerResponse,
+ * }} opts
+ * @returns {Promise<void>}
+ */
+function streamEventsFromKernel({ host, port, token, path, req, res }) {
+  return new Promise((resolve) => {
+    if (req.destroyed || res.destroyed || res.writableEnded) {
+      resolve()
+      return
+    }
+    let settled = false
+    /** @type {import('node:http').IncomingMessage | null} */
+    let upstreamRes = null
+    /** @type {import('node:http').ClientRequest | null} */
+    let upstreamReq = null
+    /** @type {(() => void) | null} */
+    let onDrain = null
+
+    req.socket?.setTimeout?.(0)
+    res.setTimeout?.(0)
+
+    const cleanup = () => {
+      req.removeListener?.('aborted', onClientAbort)
+      req.removeListener?.('error', onClientAbort)
+      res.removeListener?.('close', onResponseClose)
+      res.removeListener?.('error', onClientAbort)
+      if (onDrain) {
+        res.removeListener?.('drain', onDrain)
+        onDrain = null
+      }
+    }
+
+    const finish = () => {
+      if (settled) return
+      settled = true
+      cleanup()
+      resolve()
+    }
+
+    const abortUpstream = () => {
+      try {
+        upstreamRes?.destroy()
+      } catch {}
+      try {
+        upstreamReq?.destroy()
+      } catch {}
+      finish()
+    }
+
+    const onClientAbort = () => abortUpstream()
+    const onResponseClose = () => {
+      if (!res.writableEnded) abortUpstream()
+      else finish()
+    }
+
+    req.on?.('aborted', onClientAbort)
+    req.on?.('error', onClientAbort)
+    res.on?.('close', onResponseClose)
+    res.on?.('error', onClientAbort)
+
+    upstreamReq = http.request(
+      {
+        host,
+        port,
+        method: 'GET',
+        path,
+        headers: {
+          accept: 'text/event-stream',
+          'x-workbench-token': token,
+        },
+      },
+      (uRes) => {
+        upstreamRes = uRes
+        const status = uRes.statusCode || 200
+        if (status >= 400) {
+          const errChunks = []
+          uRes.on('data', (chunk) => errChunks.push(Buffer.from(chunk)))
+          uRes.on('end', () => {
+            if (!res.headersSent && !res.writableEnded && !res.destroyed) {
+              const body = Buffer.concat(errChunks).toString('utf8')
+              res.writeHead(status, {
+                'content-type': String(uRes.headers['content-type'] || 'application/json; charset=utf-8'),
+                'cache-control': 'no-store',
+                'content-length': String(Buffer.byteLength(body, 'utf8')),
+              })
+              res.end(body)
+            }
+            finish()
+          })
+          uRes.on('error', () => {
+            if (!res.headersSent) {
+              sendNodeJson(res, { ok: false, offline: true, error: 'Upstream kernel SSE error' }, 502)
+            }
+            finish()
+          })
+          return
+        }
+
+        if (settled || res.destroyed || res.writableEnded) {
+          abortUpstream()
+          return
+        }
+
+        res.writeHead(status, {
+          'content-type': String(uRes.headers['content-type'] || 'text/event-stream; charset=utf-8'),
+          'cache-control': 'no-cache, no-transform',
+          connection: 'keep-alive',
+          'x-accel-buffering': 'no',
+        })
+        res.flushHeaders?.()
+
+        uRes.on('data', (chunk) => {
+          if (settled || res.destroyed || res.writableEnded) {
+            abortUpstream()
+            return
+          }
+          if (res.write(chunk) === false && !onDrain) {
+            uRes.pause?.()
+            onDrain = () => {
+              onDrain = null
+              uRes.resume?.()
+            }
+            res.once?.('drain', onDrain)
+          }
+        })
+        uRes.on('end', () => {
+          if (!res.writableEnded && !res.destroyed) res.end()
+          finish()
+        })
+        uRes.on('close', () => {
+          if (!res.writableEnded && !res.destroyed) res.end()
+          finish()
+        })
+        uRes.on('error', () => {
+          if (!res.writableEnded && !res.destroyed) res.end()
+          finish()
+        })
+      },
+    )
+
+    upstreamReq.on('error', (err) => {
+      if (!res.headersSent) {
+        sendNodeJson(
+          res,
+          { ok: false, offline: true, error: String(err?.message || err || 'Kernel unreachable') },
+          503,
+        )
+      } else if (!res.writableEnded && !res.destroyed) {
+        res.end()
+      }
+      finish()
+    })
+    upstreamReq.end()
+  })
+}
+
 export function createBridgeSlotsHandler({ slotsPrefix, getTarget, getConnection, state }) {
   const normBase = String(slotsPrefix || '/workbench-bridge/slots').replace(/\/+$/, '') || '/workbench-bridge/slots'
 
   /**
-   * Real DSH `webServer.register` route handler using Node HTTP `(req, res)`.
+   * Real DSH `webServer.register` route handler using Node HTTP `(req, res, peer)`.
    *
    * @param {import('node:http').IncomingMessage} req
    * @param {import('node:http').ServerResponse} res
+   * @param {any} [peer]
    */
-  return async (req, res) => {
+  return async function bridgeSlotsHandler(req, res, peer) {
     const method = String(req?.method || 'GET').toUpperCase()
     if (method !== 'GET' && method !== 'POST') {
       sendNodeJson(res, { ok: false, error: 'Method Not Allowed' }, 405, { allow: 'GET, POST' })
@@ -290,7 +478,7 @@ export function createBridgeSlotsHandler({ slotsPrefix, getTarget, getConnection
 
     // Optional DSH remote-access admission guard (Pitfall #1: never call conn.rpc.handle directly)
     const conn = typeof getConnection === 'function' ? getConnection() : null
-    const admit = await checkConnectionAdmission(conn, req)
+    const admit = await checkConnectionAdmission(conn, req, peer)
     if (!admit.ok) {
       sendNodeJson(res, { ok: false, error: admit.error }, admit.status || 403)
       return
@@ -319,11 +507,12 @@ export function createBridgeSlotsHandler({ slotsPrefix, getTarget, getConnection
       sendNodeJson(res, { ok: false, error: `Unknown slots route "${subpath}"` }, 404)
       return
     }
-    if (method === 'GET' && subpath !== 'state') {
+    const isGetOnly = subpath === 'state' || subpath === 'events'
+    if (method === 'GET' && !isGetOnly) {
       sendNodeJson(res, { ok: false, error: 'Method Not Allowed' }, 405, { allow: 'POST' })
       return
     }
-    if (method === 'POST' && subpath === 'state') {
+    if (method === 'POST' && isGetOnly) {
       sendNodeJson(res, { ok: false, error: 'Method Not Allowed' }, 405, { allow: 'GET' })
       return
     }
@@ -340,6 +529,18 @@ export function createBridgeSlotsHandler({ slotsPrefix, getTarget, getConnection
         },
         503,
       )
+      return
+    }
+
+    if (subpath === 'events') {
+      await streamEventsFromKernel({
+        host: target.host,
+        port: target.port,
+        token: target.token,
+        path: '/api/slots/events',
+        req,
+        res,
+      })
       return
     }
 

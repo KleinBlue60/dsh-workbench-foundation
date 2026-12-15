@@ -104,6 +104,8 @@ export type ClientPluginSetup = (client: ScopedClient) => void | (() => void)
 export interface WorkbenchHostClient {
   connected: Ref<boolean>
   connecting: Ref<boolean>
+  entrySyncReady: Ref<boolean>
+  mountingEntries: Ref<string[]>
   pages: Ref<RegisteredPageItem[]>
   slots: Ref<Record<string, RegisteredSlotItem[]>>
   commands: Ref<RegisteredCommandItem[]>

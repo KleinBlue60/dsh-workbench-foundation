@@ -47,46 +47,30 @@ window.__ModuleLoader__.load({
       },
     }
 
-    const STYLES =
-      '.wb-bridge-root{position:relative;display:flex;flex-direction:column;height:100%;min-height:0;background:var(--dsw-alias-bg-base,var(--dsw-alias-bg-canvas));color:var(--dsw-alias-label-primary,var(--dsw-alias-text-primary))}' +
-      '.wb-bridge-bar{display:flex;align-items:center;gap:8px;height:36px;padding:0 10px;flex:none;border-bottom:1px solid var(--dsw-alias-border-l1,var(--dsw-alias-border-subtle));background:var(--dsw-alias-bg-layer-1,var(--dsw-alias-bg-surface))}' +
-      '.wb-bridge-title{font-size:12.5px;font-weight:600;color:var(--dsw-alias-label-primary,var(--dsw-alias-text-primary))}' +
-      '.wb-bridge-dot{width:6px;height:6px;flex:none;border-radius:9999px;background:var(--dsw-alias-state-idle-primary,var(--dsw-alias-text-muted))}' +
-      '.wb-bridge-dot[data-tone="ok"]{background:var(--dsw-alias-state-success-primary,var(--dsw-alias-success))}' +
-      '.wb-bridge-dot[data-tone="warn"]{background:var(--dsw-alias-state-warn-primary,var(--dsw-alias-warn))}' +
-      '.wb-bridge-dot[data-tone="error"]{background:var(--dsw-alias-state-error-primary,var(--dsw-alias-danger))}' +
-      '.wb-bridge-status{font-size:11px;color:var(--dsw-alias-label-secondary,var(--dsw-alias-text-secondary))}.wb-bridge-spacer{flex:1 1 auto}' +
-      '.wb-bridge-btn{display:inline-flex;align-items:center;gap:4px;height:24px;padding:0 8px;font:inherit;font-size:12px;line-height:1;color:var(--dsw-alias-label-secondary,var(--dsw-alias-text-secondary));background:transparent;border:1px solid var(--dsw-alias-border-l1,var(--dsw-alias-border-subtle));border-radius:6px;cursor:pointer}' +
-      '.wb-bridge-btn:hover{background:var(--dsw-alias-interactive-bg-hover,var(--dsw-alias-bg-hover));color:var(--dsw-alias-label-primary,var(--dsw-alias-text-primary))}' +
-      '.wb-bridge-btn[data-primary="true"]{background:var(--dsw-alias-button-primary-fill,var(--dsw-alias-accent-solid));color:var(--dsw-alias-label-on-color,var(--dsw-alias-accent-solid-text));border-color:transparent}' +
-      '.wb-bridge-btn[data-primary="true"]:hover{background:var(--dsw-alias-button-primary-hover,var(--dsw-alias-accent-solid-hover))}' +
-      '.wb-bridge-btn[data-ghost="true"]{border-color:transparent;padding:0 6px}.wb-bridge-btn:disabled{opacity:.5;cursor:not-allowed}' +
-      '.wb-bridge-frame{flex:1 1 auto;width:100%;height:100%;min-height:0;display:block;border:0;background:var(--dsw-alias-bg-base,var(--dsw-alias-bg-canvas))}' +
-      '.wb-bridge-state{flex:1 1 auto;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;padding:24px;text-align:center}' +
-      '.wb-bridge-spinner{width:14px;height:14px;border-radius:9999px;border:1.5px solid var(--dsw-alias-border-l2,var(--dsw-alias-border-strong));border-top-color:var(--dsw-alias-brand-primary,var(--dsw-alias-brand));animation:wb-bridge-spin .9s linear infinite}' +
-      '@keyframes wb-bridge-spin{to{transform:rotate(360deg)}}.wb-bridge-headline{font-size:13px;font-weight:600}' +
-      '.wb-bridge-hint{max-width:560px;font-size:12px;line-height:1.6;color:var(--dsw-alias-label-secondary,var(--dsw-alias-text-secondary))}' +
-      '.wb-bridge-logs{width:100%;max-width:640px;max-height:160px;margin:0;padding:8px 10px;overflow:auto;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11px;line-height:1.5;text-align:left;white-space:pre-wrap;word-break:break-word;color:var(--dsw-alias-label-secondary,var(--dsw-alias-text-secondary));background:var(--dsw-alias-bg-layer-2,var(--dsw-alias-bg-elevated));border:1px solid var(--dsw-alias-border-l1,var(--dsw-alias-border-subtle));border-radius:6px}' +
-      '.wb-bridge-actions{display:flex;gap:8px;flex-wrap:wrap;justify-content:center}' +
-      '.wb-slot-dock{display:flex;flex-direction:column;gap:6px;padding:6px 10px;margin:0 0 6px;border-radius:10px;border:1px solid var(--dsw-alias-border-l1,var(--dsw-alias-border-subtle));background:var(--dsw-alias-card-fill,var(--dsw-alias-bg-layer-1));color:var(--dsw-alias-label-primary,var(--dsw-alias-text-primary));font-size:12.5px}' +
-      '.wb-slot-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}' +
-      '.wb-slot-mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-variant-numeric:tabular-nums;font-size:11px;color:var(--dsw-alias-label-secondary,var(--dsw-alias-text-secondary))}' +
-      '.wb-slot-pill{display:inline-flex;align-items:center;gap:4px;padding:2px 7px;border-radius:9999px;font-size:11px;border:1px solid var(--dsw-alias-border-l1,var(--dsw-alias-border-subtle));background:var(--dsw-alias-bg-layer-2,var(--dsw-alias-bg-elevated));color:var(--dsw-alias-label-secondary,var(--dsw-alias-text-secondary))}' +
-      '.wb-slot-pill[data-tone="warn"]{color:var(--dsw-alias-state-warn-primary,var(--dsw-alias-warn));border-color:var(--dsw-alias-state-warn-primary,var(--dsw-alias-warn))}' +
-      '.wb-slot-pill[data-tone="ok"]{color:var(--dsw-alias-state-success-primary,var(--dsw-alias-success))}.wb-slot-pill[data-tone="error"]{color:var(--dsw-alias-state-error-primary,var(--dsw-alias-danger))}' +
-      '.wb-slot-tail{display:flex;flex-direction:column;gap:8px;margin-top:8px}' +
-      '.wb-slot-card{display:flex;flex-direction:column;gap:6px;padding:10px 12px;border-radius:10px;border:1px solid var(--dsw-alias-border-l1,var(--dsw-alias-border-subtle));background:var(--dsw-alias-card-fill,var(--dsw-alias-bg-layer-1));color:var(--dsw-alias-label-primary,var(--dsw-alias-text-primary))}' +
-      '.wb-slot-avatar{width:22px;height:22px;border-radius:9999px;border:0;display:inline-flex;align-items:center;justify-content:center;font-size:11px;font-weight:600;color:var(--dsw-alias-label-on-color,var(--dsw-alias-accent-solid-text));cursor:pointer;flex:none}' +
-      '.wb-slot-preview{margin:0;font-size:13px;line-height:1.5;color:var(--dsw-alias-label-secondary,var(--dsw-alias-text-secondary));white-space:pre-wrap;word-break:break-word}' +
-      '.wb-slot-preview[data-collapsed="true"]{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}' +
-      '.wb-slot-pane{display:flex;flex-direction:column;height:100%;min-height:0;padding:12px;gap:10px;background:var(--dsw-alias-bg-base,var(--dsw-alias-bg-canvas));color:var(--dsw-alias-label-primary,var(--dsw-alias-text-primary))}' +
-      '.wb-slot-scroll{flex:1 1 auto;min-height:0;overflow:auto;display:flex;flex-direction:column;gap:8px}' +
-      '.wb-slot-overlay-backdrop{position:fixed;inset:0;z-index:80;display:flex;justify-content:flex-end;background:var(--dsw-alias-bg-mask-1,var(--dsw-alias-bg-hover))}' +
-      '.wb-slot-drawer{width:min(420px,92vw);height:100%;display:flex;flex-direction:column;gap:10px;padding:14px;background:var(--dsw-alias-bg-overlay,var(--dsw-alias-bg-base));color:var(--dsw-alias-label-primary,var(--dsw-alias-text-primary));border-left:1px solid var(--dsw-alias-border-l1,var(--dsw-alias-border-subtle))}' +
-      '.wb-slot-input{flex:1 1 auto;min-width:0;height:28px;padding:0 8px;border-radius:6px;border:1px solid var(--dsw-alias-border-l1,var(--dsw-alias-border-subtle));background:var(--dsw-alias-bg-layer-1,var(--dsw-alias-bg-surface));color:var(--dsw-alias-label-primary,var(--dsw-alias-text-primary));font:inherit;font-size:12.5px}' +
-      '.wb-slot-settings{display:flex;flex-direction:column;gap:12px;padding:4px 0;color:var(--dsw-alias-label-primary,var(--dsw-alias-text-primary))}' +
-      '.wb-slot-setting-card{display:flex;flex-direction:column;gap:8px;padding:12px;border-radius:10px;border:1px solid var(--dsw-alias-settings-card-stroke,var(--dsw-alias-border-l1));background:var(--dsw-alias-settings-card-fill,var(--dsw-alias-bg-layer-1))}' +
-      '.wb-slot-swatch{width:16px;height:16px;border-radius:9999px;border:2px solid transparent;cursor:pointer;padding:0}.wb-slot-swatch[data-active="true"]{border-color:var(--dsw-alias-label-primary,var(--dsw-alias-text-primary))}'
+    const STYLES = [
+      '.wb-bridge-root{position:relative;display:flex;flex-direction:column;height:100%;min-height:0;background:var(--dsw-alias-bg-base,var(--dsw-alias-bg-canvas));color:var(--dsw-alias-label-primary,var(--dsw-alias-text-primary))}',
+      '.wb-bridge-bar{display:flex;align-items:center;gap:8px;height:36px;padding:0 10px;flex:none;border-bottom:1px solid var(--dsw-alias-border-l1,var(--dsw-alias-border-subtle));background:var(--dsw-alias-bg-layer-1,var(--dsw-alias-bg-surface))}',
+      '.wb-bridge-title{font-size:12.5px;font-weight:600;color:var(--dsw-alias-label-primary,var(--dsw-alias-text-primary))}.wb-bridge-dot{width:6px;height:6px;flex:none;border-radius:9999px;background:var(--dsw-alias-state-idle-primary,var(--dsw-alias-text-muted))}',
+      '.wb-bridge-dot[data-tone="ok"]{background:var(--dsw-alias-state-success-primary,var(--dsw-alias-success))}.wb-bridge-dot[data-tone="warn"]{background:var(--dsw-alias-state-warn-primary,var(--dsw-alias-warn))}.wb-bridge-dot[data-tone="error"]{background:var(--dsw-alias-state-error-primary,var(--dsw-alias-danger))}',
+      '.wb-bridge-status{font-size:11px;color:var(--dsw-alias-label-secondary,var(--dsw-alias-text-secondary))}.wb-bridge-spacer{flex:1 1 auto}',
+      '.wb-bridge-btn{display:inline-flex;align-items:center;gap:4px;height:24px;padding:0 8px;font:inherit;font-size:12px;line-height:1;color:var(--dsw-alias-label-secondary,var(--dsw-alias-text-secondary));background:transparent;border:1px solid var(--dsw-alias-border-l1,var(--dsw-alias-border-subtle));border-radius:6px;cursor:pointer}.wb-bridge-btn:hover{background:var(--dsw-alias-interactive-bg-hover,var(--dsw-alias-bg-hover));color:var(--dsw-alias-label-primary,var(--dsw-alias-text-primary))}',
+      '.wb-bridge-btn[data-primary="true"]{background:var(--dsw-alias-button-primary-fill,var(--dsw-alias-accent-solid));color:var(--dsw-alias-label-on-color,var(--dsw-alias-accent-solid-text));border-color:transparent}.wb-bridge-btn[data-primary="true"]:hover{background:var(--dsw-alias-button-primary-hover,var(--dsw-alias-accent-solid-hover))}.wb-bridge-btn[data-ghost="true"]{border-color:transparent;padding:0 6px}.wb-bridge-btn:disabled{opacity:.5;cursor:not-allowed}',
+      '.wb-bridge-frame{flex:1 1 auto;width:100%;height:100%;min-height:0;display:block;border:0;background:var(--dsw-alias-bg-base,var(--dsw-alias-bg-canvas))}.wb-bridge-state{flex:1 1 auto;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;padding:24px;text-align:center}',
+      '.wb-bridge-spinner{width:14px;height:14px;border-radius:9999px;border:1.5px solid var(--dsw-alias-border-l2,var(--dsw-alias-border-strong));border-top-color:var(--dsw-alias-brand-primary,var(--dsw-alias-brand));animation:wb-bridge-spin .9s linear infinite}@keyframes wb-bridge-spin{to{transform:rotate(360deg)}}',
+      '.wb-bridge-headline{font-size:13px;font-weight:600}.wb-bridge-hint{max-width:560px;font-size:12px;line-height:1.6;color:var(--dsw-alias-label-secondary,var(--dsw-alias-text-secondary))}',
+      '.wb-bridge-logs{width:100%;max-width:640px;max-height:160px;margin:0;padding:8px 10px;overflow:auto;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11px;line-height:1.5;text-align:left;white-space:pre-wrap;word-break:break-word;color:var(--dsw-alias-label-secondary,var(--dsw-alias-text-secondary));background:var(--dsw-alias-bg-layer-2,var(--dsw-alias-bg-elevated));border:1px solid var(--dsw-alias-border-l1,var(--dsw-alias-border-subtle));border-radius:6px}',
+      '.wb-bridge-actions{display:flex;gap:8px;flex-wrap:wrap;justify-content:center}.wb-slot-dock{display:flex;flex-direction:column;gap:6px;padding:6px 10px;margin:0 0 6px;border-radius:10px;border:1px solid var(--dsw-alias-border-l1,var(--dsw-alias-border-subtle));background:var(--dsw-alias-card-fill,var(--dsw-alias-bg-layer-1));color:var(--dsw-alias-label-primary,var(--dsw-alias-text-primary));font-size:12.5px}',
+      '.wb-slot-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.wb-slot-mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-variant-numeric:tabular-nums;font-size:11px;color:var(--dsw-alias-label-secondary,var(--dsw-alias-text-secondary))}',
+      '.wb-slot-pill{display:inline-flex;align-items:center;gap:4px;padding:2px 7px;border-radius:9999px;font-size:11px;border:1px solid var(--dsw-alias-border-l1,var(--dsw-alias-border-subtle));background:var(--dsw-alias-bg-layer-2,var(--dsw-alias-bg-elevated));color:var(--dsw-alias-label-secondary,var(--dsw-alias-text-secondary))}.wb-slot-pill[data-tone="warn"]{color:var(--dsw-alias-state-warn-primary,var(--dsw-alias-warn));border-color:var(--dsw-alias-state-warn-primary,var(--dsw-alias-warn))}.wb-slot-pill[data-tone="ok"]{color:var(--dsw-alias-state-success-primary,var(--dsw-alias-success))}.wb-slot-pill[data-tone="error"]{color:var(--dsw-alias-state-error-primary,var(--dsw-alias-danger))}',
+      '.wb-slot-tail{display:flex;flex-direction:column;gap:8px;margin-top:8px}.wb-slot-card{display:flex;flex-direction:column;gap:6px;padding:10px 12px;border-radius:10px;border:1px solid var(--dsw-alias-border-l1,var(--dsw-alias-border-subtle));background:var(--dsw-alias-card-fill,var(--dsw-alias-bg-layer-1));color:var(--dsw-alias-label-primary,var(--dsw-alias-text-primary))}',
+      '.wb-slot-avatar{width:22px;height:22px;border-radius:9999px;border:0;display:inline-flex;align-items:center;justify-content:center;font-size:11px;font-weight:600;color:var(--dsw-alias-label-on-color,var(--dsw-alias-accent-solid-text));cursor:pointer;flex:none}',
+      '.wb-slot-preview{margin:0;font-size:13px;line-height:1.5;color:var(--dsw-alias-label-secondary,var(--dsw-alias-text-secondary));white-space:pre-wrap;word-break:break-word}.wb-slot-preview[data-collapsed="true"]{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}',
+      '.wb-slot-pane{display:flex;flex-direction:column;height:100%;min-height:0;padding:12px;gap:10px;background:var(--dsw-alias-bg-base,var(--dsw-alias-bg-canvas));color:var(--dsw-alias-label-primary,var(--dsw-alias-text-primary))}.wb-slot-scroll{flex:1 1 auto;min-height:0;overflow:auto;display:flex;flex-direction:column;gap:8px}',
+      '.wb-slot-overlay-backdrop{position:fixed;inset:0;z-index:80;display:flex;justify-content:flex-end;background:var(--dsw-alias-bg-mask-1,var(--dsw-alias-bg-hover))}.wb-slot-drawer{width:min(420px,92vw);height:100%;display:flex;flex-direction:column;gap:10px;padding:14px;background:var(--dsw-alias-bg-overlay,var(--dsw-alias-bg-base));color:var(--dsw-alias-label-primary,var(--dsw-alias-text-primary));border-left:1px solid var(--dsw-alias-border-l1,var(--dsw-alias-border-subtle))}',
+      '.wb-slot-input{flex:1 1 auto;min-width:0;height:28px;padding:0 8px;border-radius:6px;border:1px solid var(--dsw-alias-border-l1,var(--dsw-alias-border-subtle));background:var(--dsw-alias-bg-layer-1,var(--dsw-alias-bg-surface));color:var(--dsw-alias-label-primary,var(--dsw-alias-text-primary));font:inherit;font-size:12.5px}',
+      '.wb-slot-settings{display:flex;flex-direction:column;gap:12px;padding:4px 0;color:var(--dsw-alias-label-primary,var(--dsw-alias-text-primary))}.wb-slot-setting-card{display:flex;flex-direction:column;gap:8px;padding:12px;border-radius:10px;border:1px solid var(--dsw-alias-settings-card-stroke,var(--dsw-alias-border-l1));background:var(--dsw-alias-settings-card-fill,var(--dsw-alias-bg-layer-1))}',
+      '.wb-slot-swatch{width:16px;height:16px;border-radius:9999px;border:2px solid transparent;cursor:pointer;padding:0}.wb-slot-swatch[data-active="true"]{border-color:var(--dsw-alias-label-primary,var(--dsw-alias-text-primary))}',
+    ].join('')
 
     const Styles = () => h('style', { 'data-dsh-workbench-bridge': '' }, STYLES)
     const row = (extra, ...kids) => h('div', { className: 'wb-slot-row', ...(extra || {}) }, ...kids)
@@ -156,7 +140,8 @@ window.__ModuleLoader__.load({
 
     function createSlotsStore() {
       const listeners = new Set()
-      let timer = null, disposed = false, hostStatusOff = null, sidebarRightSvc = null, layoutSvc = null
+      let reconnectTimer = null, streamAbort = null, streamGen = 0, retries = 0, disposed = false
+      let hostStatusOff = null, wakeOff = null, sidebarRightSvc = null, layoutSvc = null
       const snapshot = {
         offline: false, loading: false, error: '', stepChainOpen: false,
         activeFlowId: null, drawerSessionId: null, targetRoutePath: '', hostSessionStatuses: new Map(),
@@ -171,24 +156,26 @@ window.__ModuleLoader__.load({
         },
       }
       const emit = () => { for (const fn of [...listeners]) { try { fn() } catch {} } }
+      const applySnapshot = (body) => {
+        if (disposed || !body || typeof body !== 'object') return
+        snapshot.offline = false; snapshot.error = ''
+        snapshot.data = {
+          hostBridgeConnected: Boolean(body.hostBridgeConnected),
+          sessions: Array.isArray(body.sessions) ? body.sessions : [],
+          flows: Array.isArray(body.flows) ? body.flows : [],
+          approvals: Array.isArray(body.approvals) ? body.approvals : [],
+          mergeReviews: Array.isArray(body.mergeReviews) ? body.mergeReviews : [],
+          harnesses: Array.isArray(body.harnesses) ? body.harnesses : [],
+          compare: body.compare || snapshot.data.compare,
+        }
+        emit()
+      }
       const fetchState = async () => {
         if (disposed || typeof fetch !== 'function') return
         try {
           const res = await fetch(`${SLOTS_PREFIX}state`, { headers: { accept: 'application/json', 'X-Workbench-Bridge': '1' }, cache: 'no-store', credentials: 'same-origin' })
           if (!res.ok) { snapshot.offline = true; emit(); return }
-          const body = await res.json()
-          if (disposed) return
-          snapshot.offline = false; snapshot.error = ''
-          snapshot.data = {
-            hostBridgeConnected: Boolean(body.hostBridgeConnected),
-            sessions: Array.isArray(body.sessions) ? body.sessions : [],
-            flows: Array.isArray(body.flows) ? body.flows : [],
-            approvals: Array.isArray(body.approvals) ? body.approvals : [],
-            mergeReviews: Array.isArray(body.mergeReviews) ? body.mergeReviews : [],
-            harnesses: Array.isArray(body.harnesses) ? body.harnesses : [],
-            compare: body.compare || snapshot.data.compare,
-          }
-          emit()
+          applySnapshot(await res.json())
         } catch { if (!disposed) { snapshot.offline = true; emit() } }
       }
       const postAction = async (subpath, payload) => {
@@ -208,17 +195,87 @@ window.__ModuleLoader__.load({
           return { ok: false, error: snapshot.error }
         } finally { snapshot.loading = false; emit() }
       }
-      const schedulePoll = () => {
-        if (disposed) return
-        const busy = snapshot.stepChainOpen || Boolean(snapshot.drawerSessionId) ||
-          snapshot.data.flows.some((f) => f.status === 'running') || snapshot.data.sessions.some((s) => s.runState === 'busy')
-        timer = setTimeout(async () => { await fetchState(); schedulePoll() }, busy ? 3000 : 10000)
+      const scheduleReconnect = (gen) => {
+        if (disposed || gen !== streamGen) return
+        if (reconnectTimer) clearTimeout(reconnectTimer)
+        const delayMs = Math.min(8000, 500 * Math.pow(2, Math.min(retries++, 4)))
+        reconnectTimer = setTimeout(() => { reconnectTimer = null; void connectStream() }, delayMs)
+      }
+      const processSseBuffer = (buf) => {
+        const blocks = buf.split(/\r?\n\r?\n/)
+        const rest = blocks.pop() || ''
+        for (const block of blocks) {
+          let eventName = 'message'; const dataLines = []
+          for (const line of block.split(/\r?\n/)) {
+            if (!line || line[0] === ':') continue
+            if (line.startsWith('event:')) eventName = line.slice(6).trim()
+            else if (line.startsWith('data:')) dataLines.push(line.slice(5).replace(/^ /, ''))
+          }
+          if (!dataLines.length) continue
+          if (eventName === 'state' || eventName === 'message') {
+            try { applySnapshot(JSON.parse(dataLines.join('\n'))) } catch {}
+          }
+        }
+        return rest
+      }
+      const connectStream = async () => {
+        if (disposed || typeof fetch !== 'function') return
+        const gen = ++streamGen
+        try { streamAbort?.abort() } catch {}
+        const ac = typeof AbortController === 'function' ? new AbortController() : null
+        streamAbort = ac
+        try {
+          const res = await fetch(`${SLOTS_PREFIX}events`, {
+            headers: { accept: 'text/event-stream', 'X-Workbench-Bridge': '1' },
+            cache: 'no-store', credentials: 'same-origin', ...(ac ? { signal: ac.signal } : {}),
+          })
+          if (disposed || gen !== streamGen) return
+          if (!res.ok) { snapshot.offline = true; emit(); scheduleReconnect(gen); return }
+          retries = 0
+          if (!res.body || typeof res.body.getReader !== 'function') {
+            try { applySnapshot(await res.json()) } catch {}
+            scheduleReconnect(gen); return
+          }
+          const reader = res.body.getReader()
+          const decoder = typeof TextDecoder === 'function' ? new TextDecoder() : null
+          let sseBuf = ''
+          while (!disposed && gen === streamGen) {
+            const { value, done } = await reader.read()
+            if (done) break
+            const chunk = decoder ? decoder.decode(value, { stream: true }) : String.fromCharCode(...value)
+            sseBuf = processSseBuffer(sseBuf + chunk)
+          }
+          if (!disposed && gen === streamGen) { snapshot.offline = true; emit(); scheduleReconnect(gen) }
+        } catch {
+          if (!disposed && gen === streamGen && !ac?.signal?.aborted) { snapshot.offline = true; emit(); scheduleReconnect(gen) }
+        }
+      }
+      const reconnect = (force = false) => {
+        if (disposed || (!force && !snapshot.offline && !reconnectTimer)) return
+        if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null }
+        retries = 0
+        void connectStream()
       }
       return {
         getSnapshot: () => snapshot,
         subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn) },
-        start() { void fetchState(); schedulePoll() },
-        dispose() { disposed = true; if (timer) clearTimeout(timer); hostStatusOff?.(); listeners.clear() },
+        start() {
+          const onWake = () => { if (typeof document === 'undefined' || document.visibilityState !== 'hidden') reconnect(false) }
+          window?.addEventListener?.('online', onWake)
+          if (typeof document !== 'undefined') document.addEventListener?.('visibilitychange', onWake)
+          wakeOff = () => {
+            window?.removeEventListener?.('online', onWake)
+            if (typeof document !== 'undefined') document.removeEventListener?.('visibilitychange', onWake)
+          }
+          void connectStream()
+        },
+        dispose() {
+          disposed = true; streamGen += 1
+          if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null }
+          try { streamAbort?.abort() } catch {}
+          wakeOff?.(); hostStatusOff?.(); listeners.clear()
+        },
+        reconnect,
         bindSessionStatus(statusSource) {
           hostStatusOff?.(); hostStatusOff = null
           if (!statusSource || typeof statusSource.getSnapshot !== 'function') return
@@ -233,15 +290,16 @@ window.__ModuleLoader__.load({
           if (flowId) snapshot.activeFlowId = flowId
           snapshot.stepChainOpen = true; emit()
           if (sidebarRightSvc?.openTab) { try { sidebarRightSvc.openTab(STEP_CHAIN_TAB_ID, { params: { sessionId, flowId: snapshot.activeFlowId } }) } catch {} }
-          void fetchState()
+          if (snapshot.offline) void fetchState()
         },
         closeStepChain() { snapshot.stepChainOpen = false; emit() },
-        openSessionDrawer(sessionId) { snapshot.drawerSessionId = sessionId || null; emit(); if (sessionId) void fetchState() },
+        openSessionDrawer(sessionId) { snapshot.drawerSessionId = sessionId || null; emit(); if (sessionId && snapshot.offline) void fetchState() },
         closeSessionDrawer() { snapshot.drawerSessionId = null; emit() },
         openCompareView() {
           const path = snapshot.data.compare?.path || '/plugins/harness-compare'
           snapshot.targetRoutePath = path; emit()
-          if (layoutSvc?.openPanel) { try { layoutSvc.openPanel(PANEL_ID); return } catch {} }
+          if (typeof layoutSvc?.selectPanel === 'function') { try { layoutSvc.selectPanel(PANEL_ID); return } catch {} }
+          if (typeof layoutSvc?.openPanel === 'function') { try { layoutSvc.openPanel(PANEL_ID); return } catch {} }
           if (typeof window !== 'undefined' && typeof window.open === 'function') {
             window.open(`${FALLBACK_FRAME.replace(/\/$/, '')}${path}`, '_blank', 'noopener,noreferrer')
           }
@@ -522,47 +580,29 @@ window.__ModuleLoader__.load({
 
     function SettingsSectionSlot({ t, slotsStore }) {
       const snap = useStoreValue(slotsStore, (s) => ({ offline: s.offline, loading: s.loading, harnesses: s.data.harnesses }))
-      useEffect(() => { void slotsStore.refresh() }, [slotsStore])
-
-      return h(
-        'div',
-        { className: 'wb-slot-settings', 'data-slot': 'settings.section' },
+      useEffect(() => { if (slotsStore.getSnapshot().offline) void slotsStore.refresh() }, [slotsStore])
+      return h('div', { className: 'wb-slot-settings', 'data-slot': 'settings.section' },
         h(Styles),
-        row(null,
-          h('span', { className: 'wb-bridge-headline' }, t('settingsNav')),
-          spacer(),
-          btn(t('scanHarnesses'), () => void slotsStore.post('settings/scan', {}), { disabled: snap.offline || snap.loading }),
-        ),
+        row(null, h('span', { className: 'wb-bridge-headline' }, t('settingsNav')), spacer(),
+          btn(t('scanHarnesses'), () => void slotsStore.post('settings/scan', {}), { disabled: snap.offline || snap.loading })),
         h('span', { className: 'wb-bridge-hint' }, snap.offline ? t('offline') : t('settingsDesc')),
         ...snap.harnesses.map((item) =>
           h('div', { key: item.harnessId, className: 'wb-slot-setting-card', 'data-harness': item.harnessId },
-            row(null,
-              h(HarnessAvatar, { harness: item }),
-              h('span', { className: 'wb-bridge-title' }, `${item.displayName} (${item.harnessId})`),
-              pill(item.detail, item.detected ? 'ok' : undefined),
-              spacer(),
+            row(null, h(HarnessAvatar, { harness: item }), h('span', { className: 'wb-bridge-title' }, `${item.displayName} (${item.harnessId})`),
+              pill(item.detail, item.detected ? 'ok' : undefined), spacer(),
               btn(item.enabled ? t('enabledOn') : t('enabledOff'),
-                () => void slotsStore.post('settings/harnesses', { harnessId: item.harnessId, enabled: !item.enabled }),
-                { disabled: snap.offline }),
-            ),
-            row(null,
-              mono(t('permLabel')),
-              h('select', {
-                className: 'wb-slot-input', style: { flex: '0 0 130px' }, disabled: snap.offline, value: item.defaultPermission,
-                onChange: (e) => void slotsStore.post('settings/harnesses', { harnessId: item.harnessId, defaultPermission: e.target.value }),
-              }, h('option', { value: 'readonly' }, 'readonly'), h('option', { value: 'ask' }, 'ask'), h('option', { value: 'auto' }, 'auto')),
-              spacer(),
-              mono(t('avatarLabel')),
-              ...AVATAR_SWATCHES.map((color) =>
-                h('button', {
-                  key: color, type: 'button', className: 'wb-slot-swatch',
-                  'data-active': item.avatarColor === color ? 'true' : 'false',
-                  style: { background: color }, disabled: snap.offline, title: color,
-                  onClick: () => void slotsStore.post('settings/harnesses', { harnessId: item.harnessId, avatarColor: color }),
-                })),
-            ),
-          ),
-        ),
+                () => void slotsStore.post('settings/harnesses', { harnessId: item.harnessId, enabled: !item.enabled }), { disabled: snap.offline })),
+            row(null, mono(t('permLabel')),
+              h('select', { className: 'wb-slot-input', style: { flex: '0 0 130px' }, disabled: snap.offline, value: item.defaultPermission,
+                onChange: (e) => void slotsStore.post('settings/harnesses', { harnessId: item.harnessId, defaultPermission: e.target.value }) },
+                h('option', { value: 'readonly' }, 'readonly'), h('option', { value: 'ask' }, 'ask'), h('option', { value: 'auto' }, 'auto')),
+              spacer(), mono(t('avatarLabel')),
+              ...AVATAR_SWATCHES.map((color) => h('button', {
+                key: color, type: 'button', className: 'wb-slot-swatch', 'data-active': item.avatarColor === color ? 'true' : 'false',
+                style: { background: color }, disabled: snap.offline, title: color,
+                onClick: () => void slotsStore.post('settings/harnesses', { harnessId: item.harnessId, avatarColor: color }),
+              }))),
+          )),
       )
     }
 
@@ -596,10 +636,12 @@ window.__ModuleLoader__.load({
               setPhase('starting'); schedule(700); return
             }
             if (value.running && value.frameUrl) {
-              if (value.pid && lastPid && value.pid !== lastPid) {
+              const pidChanged = Boolean(value.pid && lastPid && value.pid !== lastPid)
+              if (pidChanged) {
                 themeForLoad.current = darkRef.current ? 'dark' : 'light'
                 setReloadKey((c) => c + 1)
               }
+              if (!sawReady || pidChanged) slotsStore.reconnect(pidChanged)
               lastPid = value.pid ?? lastPid; sawReady = true; setError(''); setPhase('ready'); schedule(8000); return
             }
             if (value.mode === 'blocked') {
@@ -654,6 +696,7 @@ window.__ModuleLoader__.load({
           restartingRef.current = false
           themeForLoad.current = darkRef.current ? 'dark' : 'light'
           setReloadKey((c) => c + 1); setAttempt((v) => v + 1)
+          slotsStore.reconnect(true)
         }
       }, [])
 
@@ -673,14 +716,9 @@ window.__ModuleLoader__.load({
 
       return h('div', { className: 'wb-bridge-root' },
         h(Styles),
-        phase !== 'ready'
-          ? h('div', { className: 'wb-bridge-bar' },
-              h(Glyph, { size: 15, active: true }),
-              h('span', { className: 'wb-bridge-title' }, t('title')),
-              h('span', { className: 'wb-bridge-dot', 'data-tone': tone }),
-              h('span', { className: 'wb-bridge-status' }, statusText),
-            )
-          : null,
+        phase !== 'ready' ? h('div', { className: 'wb-bridge-bar' },
+          h(Glyph, { size: 15, active: true }), h('span', { className: 'wb-bridge-title' }, t('title')),
+          h('span', { className: 'wb-bridge-dot', 'data-tone': tone }), h('span', { className: 'wb-bridge-status' }, statusText)) : null,
         phase === 'ready'
           ? h('iframe', {
               ref: frameRef, className: 'wb-bridge-frame', src, title: t('title'), onLoad: postTheme,
@@ -691,13 +729,8 @@ window.__ModuleLoader__.load({
               h('span', { className: 'wb-bridge-headline' }, phase === 'error' ? t('failed') : progressText),
               phase === 'error' && error ? h('span', { className: 'wb-bridge-hint' }, error) : null,
               phase === 'error' ? h('span', { className: 'wb-bridge-hint' }, t('hint')) : null,
-              phase === 'error' && (info?.logs || []).length
-                ? h('pre', { className: 'wb-bridge-logs' }, info.logs.slice(-12).join('\n'))
-                : null,
-              phase === 'error'
-                ? h('div', { className: 'wb-bridge-actions' }, btn(t('retry'), () => setAttempt((v) => v + 1)), btn(t('restart'), restart))
-                : null,
-            ),
+              phase === 'error' && (info?.logs || []).length ? h('pre', { className: 'wb-bridge-logs' }, info.logs.slice(-12).join('\n')) : null,
+              phase === 'error' ? h('div', { className: 'wb-bridge-actions' }, btn(t('retry'), () => setAttempt((v) => v + 1)), btn(t('restart'), restart)) : null),
       )
     }
 
@@ -723,7 +756,7 @@ window.__ModuleLoader__.load({
           })
           ctx.inject(['sidebarRight', 'sidebarRightTabs'], (scoped) => {
             slotsStore.setSidebarRight(scoped.sidebarRight)
-            const offType = scoped.sidebarRightTabs?.register?.({ kind: STEP_CHAIN_TAB_ID, title: () => t('stepChainTitle') })
+            const offType = scoped.sidebarRightTabs?.register?.({ id: STEP_CHAIN_TAB_ID, kind: STEP_CHAIN_TAB_ID, title: () => t('stepChainTitle') })
             return () => { slotsStore.setSidebarRight(null); safeDispose(offType)() }
           })
           ctx.inject(['layout'], (scoped) => {
@@ -735,23 +768,17 @@ window.__ModuleLoader__.load({
         // Standalone view (`comp-compare` / future 2D canvas) + 4 Native DSH React Slots
         const reg = (slotName, descriptor, render) =>
           ctx.slots.inject(slotName, () => safeDispose(ctx.slots.register({ name: slotName, locale: NS, ...descriptor }, render)))
-
-        reg('sidebar.panellist', { id: PANEL_ID, order: 30, label: () => t('nav') },
-          (owner = {}) => h(Glyph, { size: owner.size ?? 16, active: Boolean(owner.active) }))
-        reg('main', { key: PANEL_ID, inject: () => ({ t, store: themeStore, slotsStore }) },
-          (props) => h(WorkbenchPanel, props))
-        reg('conversation.input.dock', { id: 'workbench-relay-dock', order: 30, inject: (sessionId) => ({ sessionId, t, slotsStore }) },
-          (props) => h(InputDockSlot, props))
-        reg('conversation.chat.turnTail', { id: 'workbench-turn-tail', order: 25, inject: (sessionId) => ({ sessionId, t, slotsStore }) },
-          (props) => h(TurnTailSlot, props))
-        reg('sidebar.right.pane.tab', { key: STEP_CHAIN_TAB_ID, inject: () => ({ t, slotsStore }) },
-          (props) => h(StepChainPanel, props))
-        reg('sidebar.right.pane.tab.title', { key: STEP_CHAIN_TAB_ID },
-          () => h('span', null, t('stepChainTitle')))
-        reg('shell.overlay', { id: 'workbench-overlay-drawers', inject: () => ({ t, slotsStore }) },
-          (props) => h(OverlayDrawersSlot, props))
-        reg('settings.section', { id: 'workbench-harnesses', order: 35, label: () => t('settingsNav'), inject: () => ({ t, slotsStore }) },
-          (props) => h(SettingsSectionSlot, props))
+        const slotDefs = [
+          ['sidebar.panellist', { id: PANEL_ID, order: 30, label: () => t('nav') }, (o = {}) => h(Glyph, { size: o.size ?? 16, active: Boolean(o.active) })],
+          ['main', { key: PANEL_ID, inject: () => ({ t, store: themeStore, slotsStore }) }, (p) => h(WorkbenchPanel, p)],
+          ['conversation.input.dock', { id: 'workbench-relay-dock', order: 30, inject: (sessionId) => ({ sessionId, t, slotsStore }) }, (p) => h(InputDockSlot, p)],
+          ['conversation.chat.turnTail', { id: 'workbench-turn-tail', order: 25, inject: (sessionId) => ({ sessionId, t, slotsStore }) }, (p) => h(TurnTailSlot, p)],
+          ['sidebar.right.pane.tab', { key: STEP_CHAIN_TAB_ID, inject: () => ({ t, slotsStore }) }, (p) => h(StepChainPanel, p)],
+          ['sidebar.right.pane.tab.title', { key: STEP_CHAIN_TAB_ID }, () => h('span', null, t('stepChainTitle'))],
+          ['shell.overlay', { id: 'workbench-overlay-drawers', inject: () => ({ t, slotsStore }) }, (p) => h(OverlayDrawersSlot, p)],
+          ['settings.section', { id: 'workbench-harnesses', order: 35, label: () => t('settingsNav'), inject: () => ({ t, slotsStore }) }, (p) => h(SettingsSectionSlot, p)],
+        ]
+        for (const [slotName, descriptor, render] of slotDefs) reg(slotName, descriptor, render)
       },
     }
   },

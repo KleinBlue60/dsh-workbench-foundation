@@ -72,6 +72,27 @@ function stripJsExpressionsDeep(val: unknown): unknown {
   return val
 }
 
+const SECRET_PROVIDER_KEYS = new Set([
+  'apikey',
+  'secret',
+  'secretkey',
+  'accesstoken',
+  'refreshtoken',
+  'password',
+  'token',
+])
+
+function sanitizeDshProviderConfig(raw: unknown): Record<string, any> | null {
+  const cleaned = stripJsExpressionsDeep(raw)
+  if (!cleaned || typeof cleaned !== 'object' || Array.isArray(cleaned)) return null
+  const out: Record<string, any> = {}
+  for (const [k, v] of Object.entries(cleaned)) {
+    if (SECRET_PROVIDER_KEYS.has(k.toLowerCase())) continue
+    out[k] = structuredClone(v)
+  }
+  return out
+}
+
 export function tryReadYamlPatch(filePath: string): Array<Record<string, any>> {
   try {
     if (!existsSync(filePath)) return []
@@ -80,6 +101,26 @@ export function tryReadYamlPatch(filePath: string): Array<Record<string, any>> {
     return Array.isArray(parsed) ? parsed.filter((x) => x && typeof x === 'object') : []
   } catch {
     return []
+  }
+}
+
+function tryReadSettingsYamlProviders(filePath: string): Record<string, Record<string, any>> {
+  try {
+    if (!existsSync(filePath)) return {}
+    const raw = readFileSync(filePath, 'utf8')
+    const parsed = yaml.load(raw, { schema: SAFE_DSH_YAML_SCHEMA })
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
+    const piAi = (parsed as Record<string, any>)['llm-pi-ai']
+    const providers = piAi?.providers
+    if (!providers || typeof providers !== 'object' || Array.isArray(providers)) return {}
+    const out: Record<string, Record<string, any>> = {}
+    for (const [provId, provCfg] of Object.entries(providers)) {
+      const safeCfg = sanitizeDshProviderConfig(provCfg)
+      if (safeCfg) out[provId] = safeCfg
+    }
+    return out
+  } catch {
+    return {}
   }
 }
 
@@ -135,9 +176,9 @@ function collectDynamicPluginIds(
 }
 
 /**
- * Inspects non-secret DSH `cordis.patch.yml` layers in DSH's true override priority order:
- * `profiles/desktop` -> `profiles/web` -> `profiles/headless` -> `$DSH_HOME/cordis.patch.yml`.
- * Never reads `.env` or `.credentials.yaml`.
+ * Inspects non-secret DSH settings & `cordis.patch.yml` layers in DSH's true override priority order:
+ * `$DSH_HOME/settings.yaml` (base/fallback) -> `profiles/desktop` -> `profiles/web` -> `profiles/headless` -> `$DSH_HOME/cordis.patch.yml`.
+ * Never reads `.env` or `.credentials.yaml`, and never copies plaintext secrets.
  */
 export function inspectDshUserPatchLayers(customDshHome?: string): DshUserPatchInspection {
   const allPiAiProviders: Record<string, Record<string, any>> = {}
@@ -147,6 +188,14 @@ export function inspectDshUserPatchLayers(customDshHome?: string): DshUserPatchI
 
   try {
     const dshHome = customDshHome || process.env.DSH_HOME || join(homedir(), '.dsh')
+
+    // Base/fallback layer: legacy/unimported $DSH_HOME/settings.yaml (overridden by cordis.patch.yml layers below)
+    const settingsProviders = tryReadSettingsYamlProviders(join(dshHome, 'settings.yaml'))
+    for (const [provId, provCfg] of Object.entries(settingsProviders)) {
+      allPiAiProviders[provId] = structuredClone(provCfg)
+      headlessPiAiProviders[provId] = structuredClone(provCfg)
+    }
+
     // Ascending priority order: later entries override earlier ones (matching DSH applyPatches)
     const orderedFiles: Array<{ path: string; appliesToHeadless: boolean }> = [
       { path: join(dshHome, 'profiles', 'desktop', 'cordis.patch.yml'), appliesToHeadless: false },
@@ -173,15 +222,12 @@ export function inspectDshUserPatchLayers(customDshHome?: string): DshUserPatchI
             typeof row.config.providers === 'object' &&
             !Array.isArray(row.config.providers)
           ) {
-            const cleanedProviders = stripJsExpressionsDeep(row.config.providers) as Record<
-              string,
-              Record<string, any>
-            >
-            for (const [provId, provCfg] of Object.entries(cleanedProviders || {})) {
-              if (!provCfg || typeof provCfg !== 'object' || Array.isArray(provCfg)) continue
-              allPiAiProviders[provId] = structuredClone(provCfg)
+            for (const [provId, provCfg] of Object.entries(row.config.providers)) {
+              const safeCfg = sanitizeDshProviderConfig(provCfg)
+              if (!safeCfg) continue
+              allPiAiProviders[provId] = structuredClone(safeCfg)
               if (item.appliesToHeadless) {
-                headlessPiAiProviders[provId] = structuredClone(provCfg)
+                headlessPiAiProviders[provId] = structuredClone(safeCfg)
               }
             }
           }

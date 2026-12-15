@@ -51,6 +51,14 @@ export function createController({ cfg, state, log, workspaceRoot, onLaunchToken
   /** @type {ReturnType<typeof setTimeout> | null} */
   let healthyResetTimer = null
 
+  const appendLog = (line) => {
+    state.logs.push(truncateLine(line))
+    const maxLogs = Math.max(1, Number(cfg.logLines) || 40)
+    if (state.logs.length > maxLogs) {
+      state.logs.splice(0, state.logs.length - maxLogs)
+    }
+  }
+
   const clearWatchdogs = () => {
     if (recoveryTimer) {
       clearTimeout(recoveryTimer)
@@ -123,10 +131,8 @@ export function createController({ cfg, state, log, workspaceRoot, onLaunchToken
     state.mode = 'crashed'
     state.error = `工作台基座进程意外退出（code=${code}${signal ? `, signal=${signal}` : ''}），将在 ${delayMs}ms 后自动拉起（第 ${crashStreak}/${MAX_AUTO_RECOVERIES} 次）。`
     setPhase('restarting')
-    state.logs.push(
-      truncateLine(
-        `[bridge] base crashed (code=${code}, signal=${signal}); auto-recovering in ${delayMs}ms (${crashStreak}/${MAX_AUTO_RECOVERIES})`,
-      ),
+    appendLog(
+      `[bridge] base crashed (code=${code}, signal=${signal}); auto-recovering in ${delayMs}ms (${crashStreak}/${MAX_AUTO_RECOVERIES})`,
     )
     log.warn(`workbench base crashed, auto-recovering in ${delayMs}ms (attempt ${crashStreak}/${MAX_AUTO_RECOVERIES})`)
     if (recoveryTimer) clearTimeout(recoveryTimer)
@@ -319,10 +325,8 @@ export function createController({ cfg, state, log, workspaceRoot, onLaunchToken
       const candidate = candidates[index++]
       // RT-32: Probe Node >= 22 compatibility before committing when fallback exists
       if (index < candidates.length && !candidateSupportsNode22(candidate)) {
-        state.logs.push(
-          truncateLine(
-            `[bridge] ${candidate.command} 版本低于 Node 22 或不可执行，改用 ${candidates[index].command}`,
-          ),
+        appendLog(
+          `[bridge] ${candidate.command} 版本低于 Node 22 或不可执行，改用 ${candidates[index].command}`,
         )
         attempt()
         return
@@ -331,10 +335,8 @@ export function createController({ cfg, state, log, workspaceRoot, onLaunchToken
       // C8 forward diagnostic: note whether selected Node meets DSH v0.2.3+ (`^24.22.3 || >=26.13.1`)
       const probedVer = probeCandidateNodeVersion(candidate)
       if (probedVer && !meetsDsh023NodeBaseline(probedVer)) {
-        state.logs.push(
-          truncateLine(
-            `[bridge] node ${probedVer} 满足仓库基线 (>=22)，提示：DSH v0.2.3+ 目标基线为 ^24.22.3 || >=26.13.1`,
-          ),
+        appendLog(
+          `[bridge] node ${probedVer} 满足仓库基线 (>=22)，提示：DSH v0.2.3+ 目标基线为 ^24.22.3 || >=26.13.1`,
         )
       }
 
@@ -352,6 +354,9 @@ export function createController({ cfg, state, log, workspaceRoot, onLaunchToken
       }
 
       const cliArgs = [cfg.cliPath, '--mode', 'prod', '--port', String(cfg.port)]
+      if (cfg.dbPath) {
+        cliArgs.push('--db', cfg.dbPath)
+      }
       if (targetEmbedPort > 0) {
         cliArgs.push('--allow-origin', `http://${cfg.host}:${targetEmbedPort}`)
         if (cfg.host === '127.0.0.1') {
@@ -400,10 +405,8 @@ export function createController({ cfg, state, log, workspaceRoot, onLaunchToken
           state.pid = null
         }
         if ((error?.code === 'ENOENT' || error?.code === 'EACCES') && index < candidates.length) {
-          state.logs.push(
-            truncateLine(
-              `[bridge] ${candidate.command} 不可用（${error.code}），改用 ${candidates[index].command}`,
-            ),
+          appendLog(
+            `[bridge] ${candidate.command} 不可用（${error.code}），改用 ${candidates[index].command}`,
           )
           attempt()
           return
@@ -421,7 +424,7 @@ export function createController({ cfg, state, log, workspaceRoot, onLaunchToken
       })
 
       proc.on('exit', (code, signal) => {
-        state.logs.push(truncateLine(`[bridge] base exited code=${code} signal=${signal}`))
+        appendLog(`[bridge] base exited code=${code} signal=${signal}`)
         if (child === proc) {
           child = null
           state.pid = null
@@ -431,10 +434,8 @@ export function createController({ cfg, state, log, workspaceRoot, onLaunchToken
         lastExitSignal = signal
         if (!disposed && state.phase === 'spawning') {
           if (code !== 0 && index < candidates.length && isNodeRuntimeIncompatError(attemptStderr)) {
-            state.logs.push(
-              truncateLine(
-                `[bridge] ${candidate.command} 不兼容 Node >= 22（code=${code}），改用 ${candidates[index].command}`,
-              ),
+            appendLog(
+              `[bridge] ${candidate.command} 不兼容 Node >= 22（code=${code}），改用 ${candidates[index].command}`,
             )
             attempt()
             return
@@ -467,10 +468,7 @@ export function createController({ cfg, state, log, workspaceRoot, onLaunchToken
       for (const line of String(chunk).split(/\r?\n/)) {
         if (!line.trim()) continue
         onLine?.(line)
-        state.logs.push(truncateLine(kind === 'err' ? `[err] ${line}` : line))
-      }
-      if (state.logs.length > cfg.logLines) {
-        state.logs.splice(0, state.logs.length - cfg.logLines)
+        appendLog(kind === 'err' ? `[err] ${line}` : line)
       }
     })
     stream.on('error', () => {})
@@ -521,10 +519,8 @@ export function createController({ cfg, state, log, workspaceRoot, onLaunchToken
     // Auto-fallback to an OS-assigned free loopback port if default `port + 1` is occupied
     // (e.g. DSH Desktop and DSH Web running concurrently on the same machine).
     if (!result.ok && !(cfg.embedPort && cfg.embedPort > 0) && !disposed) {
-      state.logs.push(
-        truncateLine(
-          `[bridge] embed proxy port ${preferredPort} unavailable (${result.error}), retrying on ephemeral port`,
-        ),
+      appendLog(
+        `[bridge] embed proxy port ${preferredPort} unavailable (${result.error}), retrying on ephemeral port`,
       )
       result = await createEmbedProxy({
         listenHost: cfg.host,
@@ -545,7 +541,7 @@ export function createController({ cfg, state, log, workspaceRoot, onLaunchToken
     }
     if (!result.ok) {
       state.themeSync = false
-      state.logs.push(truncateLine(`[bridge] embed proxy unavailable: ${result.error}`))
+      appendLog(`[bridge] embed proxy unavailable: ${result.error}`)
       log.warn('embed proxy unavailable, falling back to a direct frame', result.error)
       return
     }

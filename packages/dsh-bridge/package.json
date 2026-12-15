@@ -4,6 +4,10 @@
   "private": true,
   "type": "module",
   "description": "Mounts the DSH Workbench base into DeepSeek Harness: hosts the Cordis kernel server on the Host side and exposes it as a DSH sidebar panel.",
+  "icon": "./icon.svg",
+  "engines": {
+    "dsh": ">=0.2.2 <0.4.0"
+  },
   "exports": {
     ".": "./index.js",
     "./bridge-api": "./bridge-api.js",
@@ -30,6 +34,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dsh": {
+    "manifestVersion": 1,
     "bundle": {
       "patch": "./cordis.patch.yml"
     },

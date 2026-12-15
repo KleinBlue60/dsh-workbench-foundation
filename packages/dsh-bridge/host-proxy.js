@@ -293,10 +293,24 @@ export function createDshHostProxy(ctx, options = {}) {
     }
   }
 
+  function extractQuestionPrompt(req) {
+    const direct = req?.prompt ?? req?.question ?? req?.title
+    if (direct !== undefined && direct !== null && String(direct).trim()) return String(direct)
+    if (Array.isArray(req?.questions) && req.questions.length > 0) {
+      const first = req.questions[0]
+      if (typeof first === 'string' && first.trim()) return first
+      if (first && typeof first === 'object') {
+        const text = first.question ?? first.header ?? first.title ?? first.prompt
+        if (text !== undefined && text !== null && String(text).trim()) return String(text)
+      }
+    }
+    return 'User input requested'
+  }
+
   async function handleApprovalMiddleware(req, next) {
     const sessionId =
       req?.agent?.session?.id ?? req?.agent?.id ?? req?.session?.id ?? req?.sessionId ?? ''
-    const requestId = String(req?.id ?? req?.requestId ?? `apr_${Date.now()}`)
+    const requestId = String(req?.callId ?? req?.id ?? req?.requestId ?? `apr_${Date.now()}`)
     const prevState = sessionStates.get(sessionId) || 'busy'
     try {
       if (sessionId) {
@@ -306,7 +320,9 @@ export function createDshHostProxy(ctx, options = {}) {
           requestId,
           ...(peekTurn(sessionId)?.turnId ? { turnId: peekTurn(sessionId).turnId } : {}),
           toolName: String(req?.toolName ?? req?.tool ?? 'unknown'),
-          summary: String(req?.summary ?? req?.title ?? req?.reason ?? 'Approval requested'),
+          summary: String(
+            req?.displayReason ?? req?.summary ?? req?.title ?? req?.reason ?? 'Approval requested',
+          ),
           ...(Array.isArray(req?.targetPaths) ? { targetPaths: req.targetPaths } : {}),
           ...(typeof req?.command === 'string' ? { command: req.command } : {}),
         })
@@ -325,7 +341,7 @@ export function createDshHostProxy(ctx, options = {}) {
   async function handleUserQuestionMiddleware(req, next) {
     const sessionId =
       req?.agent?.session?.id ?? req?.agent?.id ?? req?.session?.id ?? req?.sessionId ?? ''
-    const requestId = String(req?.id ?? req?.requestId ?? `uq_${Date.now()}`)
+    const requestId = String(req?.callId ?? req?.id ?? req?.requestId ?? `uq_${Date.now()}`)
     const prevState = sessionStates.get(sessionId) || 'busy'
     try {
       if (sessionId) {
@@ -333,7 +349,7 @@ export function createDshHostProxy(ctx, options = {}) {
         emitEvent('user.question', {
           sessionId,
           requestId,
-          prompt: String(req?.prompt ?? req?.question ?? req?.title ?? 'User input requested'),
+          prompt: extractQuestionPrompt(req),
           ...(peekTurn(sessionId)?.turnId ? { turnId: peekTurn(sessionId).turnId } : {}),
         })
       }
@@ -544,8 +560,9 @@ export function createDshHostProxy(ctx, options = {}) {
         }
         const p = params && typeof params === 'object' ? params : {}
         const session = p.sessionId ? resolveSessionRecord(String(p.sessionId)) : null
-        if (typeof wt.cleanupOf === 'function' && session) {
-          await wt.cleanupOf(session, null)
+        const sid = String(session?.id ?? session?.sessionId ?? p.sessionId ?? '')
+        if (typeof wt.cleanupOf === 'function' && sid) {
+          await wt.cleanupOf(sid, null)
         } else if (typeof wt.exit === 'function' && session) {
           await wt.exit({ session })
         }

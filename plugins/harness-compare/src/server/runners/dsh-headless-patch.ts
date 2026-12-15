@@ -8,7 +8,7 @@ import type { ExperimentConfig, ParamAdaptation } from '../types.js'
 import type { RunnerExecuteInput } from './types.js'
 
 export const DSH_TOOL_GROUPS = {
-  fs: ['tool-fs', 'tool-working-directory'],
+  fs: ['tool-fs', 'working-directory-context'],
   search: ['tool-fs-search'],
   shell: ['tool-bash', 'tool-pwsh', 'tool-jobs'],
   web: ['tool-web'],
