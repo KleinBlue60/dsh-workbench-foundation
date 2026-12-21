@@ -39,15 +39,20 @@
 1. **默认拒绝（`evaluateAccess`）**：
    - `owner-inproc` 静态放行（仍受单调守卫约束）。
    - `isolated-proc` 与 `remote-node` 默认返回 `{ kind: 'deny', reason: 'no-allow' }`，仅当 `AccessRule.allowActions` 显式精确匹配或单段尾部通配符（`rpc:demo.*` / `rpc:demo/*`）命中时才放行；裸 `*` 默认禁用。
-2. **大模型工具白名单（`isAgentToolAllowed`）**：
+2. **大模型工具双白名单与主体隔离（`DshToolBridge`）**：
    - 仅当 `cap.kind === 'command' && cap.exposeToAgent === true` **且** `AccessRule.allowAgentTools` 显式匹配时返回 `true`。
+   - `DshToolBridge` 严禁使用 `owner-inproc` 主体，默认以独立 `isolated-proc` 主体（`{ nodeId: 'dsh-agent', trustTier: 'isolated-proc' }`）调用 `bus.invoke`，必须**同时**命中目标节点 `allowAgentTools` **与** `dsh-agent` 的 `allowActions`，且全程经过单调守卫。
 3. **单调守卫（`runMonotonicGuards`）**：
    - 守卫签名：`(req: GuardContext) => { kind: 'deny'; reason: string } | { kind: 'abstain' }`。
    - 按注册顺序执行，首个 `'deny'` 立即短路，后续任何守卫无法将其逆转为放行。
+4. **`rpc:req` 与 `rpc:res` 严格校验**：
+   - `rpc:req` 必须显式携带 `targetNodeId`（否则返回 `INVALID_TARGET`）；网关在探查目标节点存在前先执行鉴权与守卫（确保守卫可见真实 `targetNodeId`），并校验目标节点声明了对应 `command` 能力（否则返回 `METHOD_NOT_FOUND`）。
+   - `rpc:res` 必须来自原 `targetNodeId`，跨节点伪造响应直接丢弃；`event:pub` 的 `sourceNodeId` 必须与连接身份一致。
 
 ---
 
 ## 4. 传输通道（`TransportChannel`）与鉴权规范
 
 - **`stdio`**：NDJSON（每行一条 JSON `WireFrame`），最大单行默认 `4 MiB`，诊断日志严格输出至 `stderr`，禁止污染 `stdout`。
-- **`WebSocket`**：鉴权 Token 仅通过 `Authorization: Bearer <token>` 或 `Sec-WebSocket-Protocol: wb-token.<token>` 传递，URL Query 携带 `token` 直接返回 `400 TOKEN_IN_QUERY_FORBIDDEN`；非回环 `Origin` 需在 `allowedOrigins` 白名单中。
+- **`WebSocket`**：鉴权 Token 仅通过 `Authorization: Bearer <token>` 或 `Sec-WebSocket-Protocol: wb-token.<token>` 传递，URL Query 携带 `token` 直接返回 `400 TOKEN_IN_QUERY_FORBIDDEN`；非回环 `Origin` 需在 `allowedOrigins` 白名单中。畸形/协议相对 URL 返回 `400 INVALID_URL`。无效帧零容忍：握手前返回 `hello:ack` 错误（`INVALID_JSON` / `INVALID_FRAME`）并关闭（`1007` / `1008`），握手后直接以 `1007` / `1008`（截断至 ≤120 字节）断连。
+- **`iroh`（`@workbench/transport-iroh`）**：基于 Rust `napi-rs`（`napi v3`）与 `iroh 1.x` 的零配置原生 P2P QUIC 传输通道（无 `dumbpipe` 子进程、无本地 `127.0.0.1` 回环端口）。采用 `[u32 BE len][utf8 json]` 长度前缀帧（硬限 `maxFrameBytes`，默认 `4 MiB`，分配前校验），在 Rust QUIC 接入层默认拒绝未知对端（fail-closed `EndpointId` 公钥白名单，`allowPeer`/`revokePeer` 实时生效）；无效帧遵循与 WebSocket 相同的零容忍断连语义。

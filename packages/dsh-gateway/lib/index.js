@@ -2144,7 +2144,7 @@ var require_extension = __commonJS({
       if (dest[name2] === void 0) dest[name2] = [elem];
       else dest[name2].push(elem);
     }
-    function parse(header) {
+    function parse2(header) {
       const offers = /* @__PURE__ */ Object.create(null);
       let params = /* @__PURE__ */ Object.create(null);
       let mustUnescape = false;
@@ -2284,7 +2284,7 @@ var require_extension = __commonJS({
         }).join(", ");
       }).join(", ");
     }
-    module.exports = { format, parse };
+    module.exports = { format, parse: parse2 };
   }
 });
 
@@ -2319,7 +2319,7 @@ var require_websocket = __commonJS({
     var {
       EventTarget: { addEventListener, removeEventListener }
     } = require_event_target();
-    var { format, parse } = require_extension();
+    var { format, parse: parse2 } = require_extension();
     var { toBuffer } = require_buffer_util();
     var kAborted = Symbol("kAborted");
     var protocolVersions = [8, 13];
@@ -3025,7 +3025,7 @@ var require_websocket = __commonJS({
           }
           let extensions;
           try {
-            extensions = parse(secWebSocketExtensions);
+            extensions = parse2(secWebSocketExtensions);
           } catch (err) {
             const message = "Invalid Sec-WebSocket-Extensions header";
             abortHandshake(websocket, socket, message);
@@ -3333,7 +3333,7 @@ var require_subprotocol = __commonJS({
   "../../node_modules/.pnpm/ws@8.23.1/node_modules/ws/lib/subprotocol.js"(exports, module) {
     "use strict";
     var { tokenChars } = require_validation();
-    function parse(header) {
+    function parse2(header) {
       const protocols = /* @__PURE__ */ new Set();
       let start = -1;
       let end = -1;
@@ -3369,7 +3369,7 @@ var require_subprotocol = __commonJS({
       protocols.add(protocol);
       return protocols;
     }
-    module.exports = { parse };
+    module.exports = { parse: parse2 };
   }
 });
 
@@ -4154,7 +4154,7 @@ var DeviceCapabilityBus = class {
    */
   attachTransport(transport, options) {
     const timeoutMs = options.handshakeTimeoutMs ?? 1e4;
-    return new Promise((resolve, reject) => {
+    return new Promise((resolve2, reject) => {
       let settled = false;
       let attachedEntry;
       const timer = setTimeout(() => {
@@ -4237,7 +4237,7 @@ var DeviceCapabilityBus = class {
             ok: true,
             protocolVersion: PROTOCOL_VERSION,
             grantedCapabilities: manifest.provides.map((c) => c.id)
-          }).then(() => resolve(manifest)).catch((err) => {
+          }).then(() => resolve2(manifest)).catch((err) => {
             this.nodes.delete(manifest.nodeId);
             this.emitNodeChange();
             reject(err instanceof Error ? err : new Error(String(err)));
@@ -4292,6 +4292,7 @@ var DeviceCapabilityBus = class {
       case "rpc:res": {
         const pending = this.pendingRpcs.get(frame.id);
         if (!pending) return;
+        if (pending.targetNodeId !== entry.manifest.nodeId) return;
         this.pendingRpcs.delete(frame.id);
         clearTimeout(pending.timer);
         if (frame.ok) pending.resolve(frame.data);
@@ -4303,10 +4304,23 @@ var DeviceCapabilityBus = class {
         break;
       }
       case "rpc:req": {
+        if (!frame.targetNodeId) {
+          await transport.send({
+            type: "rpc:res",
+            id: frame.id,
+            ok: false,
+            error: {
+              code: "INVALID_TARGET",
+              message: "rpc:req requires explicit targetNodeId"
+            }
+          });
+          return;
+        }
+        const targetId = frame.targetNodeId;
         const auth = await this.checkAuthorization(
           entry.principal,
           `rpc:${frame.method}`,
-          frame.targetNodeId,
+          targetId,
           frame.params
         );
         if (!auth.ok) {
@@ -4318,13 +4332,28 @@ var DeviceCapabilityBus = class {
           });
           return;
         }
-        const targetId = frame.targetNodeId ?? this.findCapability(frame.method)[0]?.nodeId;
-        if (!targetId) {
+        const target = this.nodes.get(targetId);
+        if (!target) {
           await transport.send({
             type: "rpc:res",
             id: frame.id,
             ok: false,
-            error: { code: "TARGET_NOT_FOUND", message: `No node provides ${frame.method}` }
+            error: { code: "TARGET_NOT_FOUND", message: `Node "${targetId}" is not connected` }
+          });
+          return;
+        }
+        const declared = target.manifest.provides.some(
+          (c) => c.kind === "command" && c.id === frame.method
+        );
+        if (!declared) {
+          await transport.send({
+            type: "rpc:res",
+            id: frame.id,
+            ok: false,
+            error: {
+              code: "METHOD_NOT_FOUND",
+              message: `Node "${targetId}" does not declare command "${frame.method}"`
+            }
           });
           return;
         }
@@ -4405,6 +4434,7 @@ var DeviceCapabilityBus = class {
       }
       case "event:pub": {
         const env = frame.envelope;
+        if (env.sourceNodeId !== entry.manifest.nodeId) return;
         const auth = await this.checkAuthorization(
           entry.principal,
           `event:${env.topic}`,
@@ -4492,6 +4522,12 @@ var DeviceCapabilityBus = class {
     if (!target) {
       throw new Error(`NODE_NOT_FOUND: ${targetNodeId}`);
     }
+    const declared = target.manifest.provides.some(
+      (c) => c.kind === "command" && c.id === method
+    );
+    if (!declared) {
+      throw new Error(`METHOD_NOT_FOUND: ${targetNodeId}.${method}`);
+    }
     if (target.localHandlers) {
       const handler = target.localHandlers.get(method);
       if (!handler) {
@@ -4503,12 +4539,12 @@ var DeviceCapabilityBus = class {
       throw new Error(`NODE_UNREACHABLE: ${targetNodeId}`);
     }
     const id = randomUUID();
-    const promise = new Promise((resolve, reject) => {
+    const promise = new Promise((resolve2, reject) => {
       const timer = setTimeout(() => {
         this.pendingRpcs.delete(id);
         reject(new Error(`RPC_TIMEOUT: ${targetNodeId}.${method}`));
       }, timeoutMs);
-      this.pendingRpcs.set(id, { resolve, reject, timer });
+      this.pendingRpcs.set(id, { targetNodeId, resolve: resolve2, reject, timer });
     });
     await target.transport.send({
       type: "rpc:req",
@@ -4548,6 +4584,10 @@ var DeviceCapabilityBus = class {
 };
 
 // src/dsh-tool-bridge.ts
+var DEFAULT_AGENT_PRINCIPAL = Object.freeze({
+  nodeId: "dsh-agent",
+  trustTier: "isolated-proc"
+});
 function sanitizeToolSegment(value) {
   return value.replace(/[^A-Za-z0-9_-]/g, "_");
 }
@@ -4555,12 +4595,17 @@ var DshToolBridge = class {
   bus;
   registry;
   mode;
+  agentPrincipal;
   disposers = [];
   unsubBus;
-  constructor(bus, registry, mode = "lazy") {
+  constructor(bus, registry, mode = "lazy", agentPrincipal = DEFAULT_AGENT_PRINCIPAL) {
+    if (agentPrincipal.trustTier === "owner-inproc") {
+      throw new Error("DshToolBridge cannot use owner-inproc principal");
+    }
     this.bus = bus;
     this.registry = registry;
     this.mode = mode;
+    this.agentPrincipal = agentPrincipal;
   }
   start() {
     this.sync();
@@ -4575,6 +4620,7 @@ var DshToolBridge = class {
     for (const node of this.bus.listNodes()) {
       for (const cap of node.manifest.provides) {
         if (!isAgentToolAllowed(policy, node.manifest.nodeId, cap)) continue;
+        if (evaluateAccess(policy, this.agentPrincipal, `rpc:${cap.id}`).kind !== "allow") continue;
         items.push({
           toolName: `device__${sanitizeToolSegment(node.manifest.nodeId)}__${sanitizeToolSegment(cap.id)}`,
           nodeId: node.manifest.nodeId,
@@ -4598,7 +4644,7 @@ var DshToolBridge = class {
           },
           execute: async (args) => {
             this.assertAgentToolStillAllowed(item.nodeId, item.capability.id);
-            return this.bus.invoke(item.nodeId, item.capability.id, args);
+            return this.bus.invoke(item.nodeId, item.capability.id, args, this.agentPrincipal);
           }
         });
         this.disposers.push(dispose);
@@ -4659,7 +4705,7 @@ var DshToolBridge = class {
           throw new Error("INVALID_ARGS: nodeId and method are required");
         }
         this.assertAgentToolStillAllowed(args.nodeId, args.method);
-        return this.bus.invoke(args.nodeId, args.method, args.params);
+        return this.bus.invoke(args.nodeId, args.method, args.params, this.agentPrincipal);
       }
     });
     this.disposers.push(listDispose, invokeDispose);
@@ -4684,6 +4730,196 @@ var DshToolBridge = class {
     this.unsubBus?.();
     this.unsubBus = void 0;
     this.clearRegistrations();
+  }
+};
+
+// src/iroh-gateway.ts
+import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { dirname, parse, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+var IROH_TRANSPORT_PKG = "@workbench/transport-iroh";
+function isTargetModuleNotFoundError(err, pkgName) {
+  if (!err || typeof err !== "object") return false;
+  const code = err.code;
+  if (code !== "ERR_MODULE_NOT_FOUND" && code !== "MODULE_NOT_FOUND") return false;
+  const msg = err instanceof Error ? err.message : String(err);
+  return msg.includes(pkgName);
+}
+function extractExportTarget(val) {
+  if (typeof val === "string") return val;
+  if (!val || typeof val !== "object") return void 0;
+  const obj = val;
+  for (const key of ["import", "node", "default"]) {
+    if (key in obj) {
+      const found = extractExportTarget(obj[key]);
+      if (found) return found;
+    }
+  }
+  return void 0;
+}
+function resolvePackageEsmEntry(pkgDir) {
+  const pkgJsonPath = resolve(pkgDir, "package.json");
+  if (!existsSync(pkgJsonPath)) return void 0;
+  try {
+    const pkg = JSON.parse(readFileSync(pkgJsonPath, "utf8"));
+    let rel;
+    if (typeof pkg.exports === "string") {
+      rel = pkg.exports;
+    } else if (pkg.exports && typeof pkg.exports === "object") {
+      rel = extractExportTarget("." in pkg.exports ? pkg.exports["."] : pkg.exports);
+    }
+    if (!rel && typeof pkg.main === "string") {
+      rel = pkg.main;
+    }
+    const candidate = resolve(pkgDir, rel ?? "./dist/index.js");
+    return existsSync(candidate) ? candidate : void 0;
+  } catch {
+    return void 0;
+  }
+}
+function findRealpathFallbackEntry() {
+  let realEntry;
+  try {
+    realEntry = realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return void 0;
+  }
+  let dir = dirname(realEntry);
+  const root = parse(dir).root;
+  while (true) {
+    const nmPkgDir = resolve(dir, "node_modules", "@workbench", "transport-iroh");
+    const entry = resolvePackageEsmEntry(nmPkgDir);
+    if (entry) return entry;
+    if (dir === root) break;
+    const parent = dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  const siblingPkgDir = resolve(dirname(realEntry), "..", "..", "transport-iroh");
+  return resolvePackageEsmEntry(siblingPkgDir);
+}
+async function loadIrohTransportModule() {
+  try {
+    return await import(IROH_TRANSPORT_PKG);
+  } catch (primaryErr) {
+    if (!isTargetModuleNotFoundError(primaryErr, IROH_TRANSPORT_PKG)) {
+      throw primaryErr;
+    }
+    const fallbackEntry = findRealpathFallbackEntry();
+    if (fallbackEntry) {
+      return await import(pathToFileURL(fallbackEntry).href);
+    }
+    const detail = primaryErr instanceof Error ? primaryErr.message : String(primaryErr);
+    throw new Error(
+      `Failed to resolve optional transport "${IROH_TRANSPORT_PKG}". Ensure @workbench/transport-iroh is installed and built: ${detail}`
+    );
+  }
+}
+var IrohGatewayBridge = class {
+  bus;
+  config;
+  endpoint;
+  unsubChannel;
+  injectedEndpoint;
+  lastError;
+  startPromise;
+  lifecycleEpoch = 0;
+  constructor(bus, config = {}, injectedEndpoint) {
+    this.bus = bus;
+    this.config = config;
+    this.injectedEndpoint = injectedEndpoint;
+  }
+  getStatus() {
+    if (!this.endpoint) {
+      if (this.lastError !== void 0) {
+        return { enabled: Boolean(this.config.enabled), error: this.lastError };
+      }
+      return { enabled: Boolean(this.config.enabled) };
+    }
+    return {
+      enabled: true,
+      endpointId: this.endpoint.endpointId,
+      ticket: this.endpoint.ticket
+    };
+  }
+  async start() {
+    if (this.endpoint) return this.getStatus();
+    if (this.startPromise) return this.startPromise;
+    const myEpoch = ++this.lifecycleEpoch;
+    this.lastError = void 0;
+    const run = (async () => {
+      let unsub;
+      try {
+        let endpoint = this.injectedEndpoint;
+        if (!endpoint) {
+          const mod = await loadIrohTransportModule();
+          if (this.lifecycleEpoch !== myEpoch) {
+            return this.getStatus();
+          }
+          endpoint = new mod.IrohServerEndpoint({
+            secretKeyPath: this.config.secretKeyPath,
+            secretKeyHex: this.config.secretKeyHex,
+            relayMode: this.config.relayMode,
+            allowedPeerIds: this.config.allowedPeerIds,
+            alpn: this.config.alpn,
+            maxFrameBytes: this.config.maxFrameBytes
+          });
+        }
+        unsub = endpoint.onChannel((channel) => {
+          void this.bus.attachTransport(channel, {
+            expectedTrustTier: "remote-node",
+            handshakeTimeoutMs: this.config.handshakeTimeoutMs ?? 1e4
+          }).catch(() => {
+          });
+        });
+        await endpoint.start();
+        if (this.lifecycleEpoch !== myEpoch) {
+          unsub();
+          if (this.endpoint !== endpoint) {
+            await endpoint.stop().catch(() => {
+            });
+          }
+          return this.getStatus();
+        }
+        this.unsubChannel = unsub;
+        this.endpoint = endpoint;
+        return this.getStatus();
+      } catch (err) {
+        unsub?.();
+        if (this.lifecycleEpoch === myEpoch) {
+          this.lastError = err instanceof Error ? err.message : String(err);
+        }
+        throw err;
+      }
+    })();
+    this.startPromise = run;
+    try {
+      return await run;
+    } finally {
+      if (this.startPromise === run) {
+        this.startPromise = void 0;
+      }
+    }
+  }
+  async allowPeer(endpointId) {
+    if (!this.endpoint) throw new Error("IrohGatewayBridge is not started");
+    await this.endpoint.allowPeer(endpointId);
+  }
+  async revokePeer(endpointId) {
+    if (!this.endpoint) throw new Error("IrohGatewayBridge is not started");
+    await this.endpoint.revokePeer(endpointId);
+  }
+  async stop() {
+    this.lifecycleEpoch += 1;
+    this.startPromise = void 0;
+    this.unsubChannel?.();
+    this.unsubChannel = void 0;
+    const ep = this.endpoint;
+    this.endpoint = void 0;
+    if (ep) {
+      await ep.stop().catch(() => {
+      });
+    }
   }
 };
 
@@ -4797,12 +5033,12 @@ var StdioTransport = class {
     if (Buffer.byteLength(line, "utf8") > this.maxLineBytes) {
       throw new Error(`Outgoing frame exceeds maxLineBytes (${this.maxLineBytes})`);
     }
-    await new Promise((resolve, reject) => {
+    await new Promise((resolve2, reject) => {
       this.output.write(line, "utf8", (err) => {
         if (err)
           reject(err);
         else
-          resolve();
+          resolve2();
       });
     });
   }
@@ -4923,11 +5159,11 @@ var StdioNodeHost = class {
     if (record.child.exitCode !== null || record.child.killed) {
       return;
     }
-    const exited = await new Promise((resolve) => {
-      const timer = setTimeout(() => resolve(false), 600);
+    const exited = await new Promise((resolve2) => {
+      const timer = setTimeout(() => resolve2(false), 600);
       record.child.once("exit", () => {
         clearTimeout(timer);
-        resolve(true);
+        resolve2(true);
       });
     });
     if (!exited) {
@@ -4944,6 +5180,36 @@ var StdioNodeHost = class {
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer } from "node:http";
 var DEFAULT_MAX_PAYLOAD2 = 4 * 1024 * 1024;
+var MAX_CLOSE_REASON_BYTES = 120;
+function formatUrlHost(host) {
+  if (host.includes(":") && !host.startsWith("[")) {
+    return `[${host}]`;
+  }
+  return host;
+}
+function parseRequestUrl(rawUrl, host, port) {
+  const pathPart = rawUrl && rawUrl.length > 0 ? rawUrl : "/";
+  if (!pathPart.startsWith("/") || pathPart.startsWith("//")) {
+    return null;
+  }
+  const baseOrigin = `http://${formatUrlHost(host)}:${port || 80}`;
+  try {
+    const parsed = new URL(pathPart, baseOrigin);
+    if (parsed.origin !== baseOrigin) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+function truncateCloseReason(reason) {
+  const buf = Buffer.from(reason, "utf8");
+  if (buf.length <= MAX_CLOSE_REASON_BYTES) return reason;
+  let end = MAX_CLOSE_REASON_BYTES;
+  while (end > 0 && (buf[end] & 192) === 128) {
+    end -= 1;
+  }
+  return buf.subarray(0, end).toString("utf8");
+}
 function safeTokenEquals(a, b) {
   const bufA = Buffer.from(a, "utf8");
   const bufB = Buffer.from(b, "utf8");
@@ -4980,18 +5246,29 @@ var WsServerTransport = class {
   frameHandlers = /* @__PURE__ */ new Set();
   closeHandlers = /* @__PURE__ */ new Set();
   closed = false;
+  closing = false;
+  handshakeCompleted = false;
   constructor(ws) {
     this.ws = ws;
-    ws.on("message", (data) => {
+    ws.on("message", (data, isBinary) => {
+      if (this.closed || this.closing) return;
+      if (isBinary) {
+        this.failProtocol(1007, "INVALID_JSON", "Binary WebSocket frames are not allowed");
+        return;
+      }
       const text = typeof data === "string" ? data : data.toString("utf8");
       let parsed;
       try {
         parsed = JSON.parse(text);
       } catch {
+        this.failProtocol(1007, "INVALID_JSON", "Malformed JSON frame");
         return;
       }
       const res = validateWireFrame(parsed);
-      if (!res.ok || !res.value) return;
+      if (!res.ok || !res.value) {
+        this.failProtocol(1008, "INVALID_FRAME", res.error ?? "Invalid wire frame");
+        return;
+      }
       for (const handler of this.frameHandlers) {
         handler(res.value);
       }
@@ -5001,6 +5278,38 @@ var WsServerTransport = class {
     });
     ws.on("error", () => {
     });
+  }
+  failProtocol(wsCode, code, message) {
+    if (this.closed || this.closing) return;
+    this.closing = true;
+    const reason = truncateCloseReason(`${code}: ${message}`);
+    const closeWs = () => {
+      try {
+        if (this.ws.readyState === 1 || this.ws.readyState === 0) {
+          this.ws.close(wsCode, reason);
+        }
+      } catch {
+      }
+    };
+    if (!this.handshakeCompleted && this.ws.readyState === 1) {
+      const ackPayload = JSON.stringify({
+        type: "hello:ack",
+        ok: false,
+        protocolVersion: PROTOCOL_VERSION,
+        error: { code, message }
+      });
+      try {
+        this.ws.send(ackPayload, () => {
+          closeWs();
+        });
+      } catch {
+        closeWs();
+      }
+      this.emitClose(reason);
+      return;
+    }
+    this.emitClose(reason);
+    closeWs();
   }
   emitClose(reason) {
     if (this.closed) return;
@@ -5017,10 +5326,15 @@ var WsServerTransport = class {
       throw new Error("WsServerTransport is closed");
     }
     const payload = JSON.stringify(frame);
-    await new Promise((resolve, reject) => {
+    await new Promise((resolve2, reject) => {
       this.ws.send(payload, (err) => {
         if (err) reject(err);
-        else resolve();
+        else {
+          if (frame.type === "hello:ack" && frame.ok === true) {
+            this.handshakeCompleted = true;
+          }
+          resolve2();
+        }
       });
     });
   }
@@ -5077,7 +5391,7 @@ var WsGatewayServer = class {
     return this.actualPort;
   }
   get wsUrl() {
-    return `ws://${this.host}:${this.actualPort}/ws`;
+    return `ws://${formatUrlHost(this.host)}:${this.actualPort}/ws`;
   }
   async start() {
     if (this.httpServer) return;
@@ -5099,18 +5413,23 @@ var WsGatewayServer = class {
     server.on("upgrade", (req, socket, head) => {
       this.handleUpgrade(req, socket, head, wss);
     });
-    await new Promise((resolve, reject) => {
+    await new Promise((resolve2, reject) => {
       server.once("error", reject);
       server.listen(this.requestedPort, this.host, () => {
         server.off("error", reject);
         const addr = server.address();
         this.actualPort = typeof addr === "object" && addr ? addr.port : this.requestedPort;
-        resolve();
+        resolve2();
       });
     });
   }
   handleHttp(req, res) {
-    const url = new URL(req.url ?? "/", `http://${this.host}:${this.actualPort || 80}`);
+    const url = parseRequestUrl(req.url, this.host, this.actualPort);
+    if (!url) {
+      res.writeHead(400, { "Content-Type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify({ ok: false, code: "INVALID_URL" }));
+      return;
+    }
     if (url.searchParams.has("token")) {
       res.writeHead(400, { "Content-Type": "application/json; charset=utf-8" });
       res.end(JSON.stringify({ ok: false, code: "TOKEN_IN_QUERY_FORBIDDEN" }));
@@ -5142,7 +5461,11 @@ var WsGatewayServer = class {
     res.end(JSON.stringify({ ok: false, code: "NOT_FOUND" }));
   }
   handleUpgrade(req, socket, head, wss) {
-    const url = new URL(req.url ?? "/", `http://${this.host}:${this.actualPort || 80}`);
+    const url = parseRequestUrl(req.url, this.host, this.actualPort);
+    if (!url) {
+      rejectUpgrade(socket, 400, "Bad Request");
+      return;
+    }
     if (url.searchParams.has("token")) {
       rejectUpgrade(socket, 400, "TOKEN_IN_QUERY_FORBIDDEN");
       return;
@@ -5178,12 +5501,12 @@ var WsGatewayServer = class {
         } catch {
         }
       }
-      await new Promise((resolve) => this.wss?.close(() => resolve()));
+      await new Promise((resolve2) => this.wss?.close(() => resolve2()));
       this.wss = void 0;
     }
     if (this.httpServer) {
       this.httpServer.closeAllConnections?.();
-      await new Promise((resolve) => this.httpServer?.close(() => resolve()));
+      await new Promise((resolve2) => this.httpServer?.close(() => resolve2()));
       this.httpServer = void 0;
     }
   }
@@ -5191,6 +5514,28 @@ var WsGatewayServer = class {
 
 // src/index.ts
 var name = "workbench-device-gateway";
+function reportGatewayError(ctx, scope, err) {
+  const message = `[${name}] ${scope} failed:`;
+  try {
+    if (typeof ctx.logger === "function") {
+      const scoped = ctx.logger(name);
+      if (typeof scoped?.error === "function") {
+        scoped.error(message, err);
+        return;
+      }
+      const directError = ctx.logger.error;
+      if (typeof directError === "function") {
+        directError.call(ctx.logger, message, err);
+        return;
+      }
+    } else if (typeof ctx.logger?.error === "function") {
+      ctx.logger.error(message, err);
+      return;
+    }
+  } catch {
+  }
+  console.error(message, err);
+}
 async function admitDshRequest(connection, req, res) {
   if (typeof connection?.admit !== "function") {
     res.writeHead(503, { "Content-Type": "application/json; charset=utf-8" });
@@ -5238,9 +5583,16 @@ function apply(ctx, config = {}) {
     void wsServer.start().catch(() => {
     });
   }
+  const irohBridge = config.iroh?.enabled ? new IrohGatewayBridge(bus, config.iroh) : void 0;
+  if (irohBridge) {
+    void irohBridge.start().catch((err) => {
+      reportGatewayError(ctx, "irohBridge.start", err);
+    });
+  }
   ctx.effect?.(() => () => {
     void stdioHost.stopAll();
     void wsServer?.stop();
+    void irohBridge?.stop();
     void bus.dispose();
   });
   ctx.inject(["tools"], (subCtx) => {
@@ -5261,15 +5613,21 @@ function apply(ctx, config = {}) {
           if (!admitted) return;
         }
         res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
-        res.end(JSON.stringify({ ok: true, nodes: bus.listNodes() }));
+        const body = { ok: true, nodes: bus.listNodes() };
+        if (irohBridge) {
+          body.iroh = irohBridge.getStatus();
+        }
+        res.end(JSON.stringify(body));
       }
     });
     subCtx.effect?.(() => dispose);
   });
 }
 export {
+  DEFAULT_AGENT_PRINCIPAL,
   DeviceCapabilityBus,
   DshToolBridge,
+  IrohGatewayBridge,
   StdioNodeHost,
   WsGatewayServer,
   admitDshRequest,

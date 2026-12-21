@@ -2,7 +2,12 @@ import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import type { Duplex } from 'node:stream'
 import { WebSocketServer, type WebSocket } from 'ws'
-import { validateWireFrame, type TransportChannel, type WireFrame } from '@workbench/protocol'
+import {
+  PROTOCOL_VERSION,
+  validateWireFrame,
+  type TransportChannel,
+  type WireFrame,
+} from '@workbench/protocol'
 import type { DeviceCapabilityBus } from './bus.js'
 
 export interface WsGatewayServerOptions {
@@ -15,6 +20,40 @@ export interface WsGatewayServerOptions {
 }
 
 const DEFAULT_MAX_PAYLOAD = 4 * 1024 * 1024
+const MAX_CLOSE_REASON_BYTES = 120
+
+function formatUrlHost(host: string): string {
+  if (host.includes(':') && !host.startsWith('[')) {
+    return `[${host}]`
+  }
+  return host
+}
+
+function parseRequestUrl(rawUrl: string | undefined, host: string, port: number): URL | null {
+  const pathPart = rawUrl && rawUrl.length > 0 ? rawUrl : '/'
+  if (!pathPart.startsWith('/') || pathPart.startsWith('//')) {
+    return null
+  }
+  const baseOrigin = `http://${formatUrlHost(host)}:${port || 80}`
+  try {
+    const parsed = new URL(pathPart, baseOrigin)
+    if (parsed.origin !== baseOrigin) return null
+    return parsed
+  } catch {
+    return null
+  }
+}
+
+function truncateCloseReason(reason: string): string {
+  const buf = Buffer.from(reason, 'utf8')
+  if (buf.length <= MAX_CLOSE_REASON_BYTES) return reason
+  let end = MAX_CLOSE_REASON_BYTES
+  // Avoid splitting a multi-byte UTF-8 sequence
+  while (end > 0 && (buf[end] & 0xc0) === 0x80) {
+    end -= 1
+  }
+  return buf.subarray(0, end).toString('utf8')
+}
 
 function safeTokenEquals(a: string, b: string): boolean {
   const bufA = Buffer.from(a, 'utf8')
@@ -59,19 +98,30 @@ class WsServerTransport implements TransportChannel {
   private readonly frameHandlers = new Set<(frame: WireFrame) => void>()
   private readonly closeHandlers = new Set<(reason?: string) => void>()
   private closed = false
+  private closing = false
+  private handshakeCompleted = false
 
   constructor(ws: WebSocket) {
     this.ws = ws
-    ws.on('message', (data) => {
+    ws.on('message', (data, isBinary) => {
+      if (this.closed || this.closing) return
+      if (isBinary) {
+        this.failProtocol(1007, 'INVALID_JSON', 'Binary WebSocket frames are not allowed')
+        return
+      }
       const text = typeof data === 'string' ? data : data.toString('utf8')
       let parsed: unknown
       try {
         parsed = JSON.parse(text)
       } catch {
+        this.failProtocol(1007, 'INVALID_JSON', 'Malformed JSON frame')
         return
       }
       const res = validateWireFrame(parsed)
-      if (!res.ok || !res.value) return
+      if (!res.ok || !res.value) {
+        this.failProtocol(1008, 'INVALID_FRAME', res.error ?? 'Invalid wire frame')
+        return
+      }
       for (const handler of this.frameHandlers) {
         handler(res.value)
       }
@@ -82,6 +132,43 @@ class WsServerTransport implements TransportChannel {
     ws.on('error', () => {
       // Followed by close
     })
+  }
+
+  private failProtocol(wsCode: 1007 | 1008, code: string, message: string): void {
+    if (this.closed || this.closing) return
+    this.closing = true
+    const reason = truncateCloseReason(`${code}: ${message}`)
+
+    const closeWs = () => {
+      try {
+        if (this.ws.readyState === 1 || this.ws.readyState === 0) {
+          this.ws.close(wsCode, reason)
+        }
+      } catch {
+        // Ignore close errors
+      }
+    }
+
+    if (!this.handshakeCompleted && this.ws.readyState === 1) {
+      const ackPayload = JSON.stringify({
+        type: 'hello:ack',
+        ok: false,
+        protocolVersion: PROTOCOL_VERSION,
+        error: { code, message },
+      })
+      try {
+        this.ws.send(ackPayload, () => {
+          closeWs()
+        })
+      } catch {
+        closeWs()
+      }
+      this.emitClose(reason)
+      return
+    }
+
+    this.emitClose(reason)
+    closeWs()
   }
 
   private emitClose(reason?: string) {
@@ -104,7 +191,12 @@ class WsServerTransport implements TransportChannel {
     await new Promise<void>((resolve, reject) => {
       this.ws.send(payload, (err) => {
         if (err) reject(err)
-        else resolve()
+        else {
+          if (frame.type === 'hello:ack' && frame.ok === true) {
+            this.handshakeCompleted = true
+          }
+          resolve()
+        }
       })
     })
   }
@@ -170,7 +262,7 @@ export class WsGatewayServer {
   }
 
   get wsUrl(): string {
-    return `ws://${this.host}:${this.actualPort}/ws`
+    return `ws://${formatUrlHost(this.host)}:${this.actualPort}/ws`
   }
 
   async start(): Promise<void> {
@@ -209,7 +301,12 @@ export class WsGatewayServer {
   }
 
   private handleHttp(req: IncomingMessage, res: ServerResponse): void {
-    const url = new URL(req.url ?? '/', `http://${this.host}:${this.actualPort || 80}`)
+    const url = parseRequestUrl(req.url, this.host, this.actualPort)
+    if (!url) {
+      res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' })
+      res.end(JSON.stringify({ ok: false, code: 'INVALID_URL' }))
+      return
+    }
     if (url.searchParams.has('token')) {
       res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' })
       res.end(JSON.stringify({ ok: false, code: 'TOKEN_IN_QUERY_FORBIDDEN' }))
@@ -252,7 +349,11 @@ export class WsGatewayServer {
     head: Buffer,
     wss: WebSocketServer,
   ): void {
-    const url = new URL(req.url ?? '/', `http://${this.host}:${this.actualPort || 80}`)
+    const url = parseRequestUrl(req.url, this.host, this.actualPort)
+    if (!url) {
+      rejectUpgrade(socket, 400, 'Bad Request')
+      return
+    }
     if (url.searchParams.has('token')) {
       rejectUpgrade(socket, 400, 'TOKEN_IN_QUERY_FORBIDDEN')
       return

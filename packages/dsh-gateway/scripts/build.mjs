@@ -15,7 +15,7 @@ await build({
   format: 'esm',
   target: 'node22',
   sourcemap: false,
-  external: ['@deepseek-ai/cordis', 'node:*'],
+  external: ['@deepseek-ai/cordis', '@workbench/transport-iroh', 'node:*'],
   banner: {
     js: [
       "import { createRequire as __dshCreateRequire } from 'node:module';",

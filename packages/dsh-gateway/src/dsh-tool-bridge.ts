@@ -1,8 +1,15 @@
 import {
+  evaluateAccess,
   isAgentToolAllowed,
+  type AccessPrincipal,
   type CapabilityDescriptor,
 } from '@workbench/protocol'
 import type { DeviceCapabilityBus } from './bus.js'
+
+export const DEFAULT_AGENT_PRINCIPAL: AccessPrincipal = Object.freeze({
+  nodeId: 'dsh-agent',
+  trustTier: 'isolated-proc',
+})
 
 export interface DshToolOutputDefinition {
   schema: Record<string, unknown>
@@ -35,6 +42,7 @@ export class DshToolBridge {
   private readonly bus: DeviceCapabilityBus
   private readonly registry: DshToolRegistryLike
   private readonly mode: AgentToolExposureMode
+  private readonly agentPrincipal: AccessPrincipal
   private disposers: Array<() => void> = []
   private unsubBus?: () => void
 
@@ -42,10 +50,15 @@ export class DshToolBridge {
     bus: DeviceCapabilityBus,
     registry: DshToolRegistryLike,
     mode: AgentToolExposureMode = 'lazy',
+    agentPrincipal: AccessPrincipal = DEFAULT_AGENT_PRINCIPAL,
   ) {
+    if (agentPrincipal.trustTier === 'owner-inproc') {
+      throw new Error('DshToolBridge cannot use owner-inproc principal')
+    }
     this.bus = bus
     this.registry = registry
     this.mode = mode
+    this.agentPrincipal = agentPrincipal
   }
 
   start(): () => void {
@@ -67,6 +80,7 @@ export class DshToolBridge {
     for (const node of this.bus.listNodes()) {
       for (const cap of node.manifest.provides) {
         if (!isAgentToolAllowed(policy, node.manifest.nodeId, cap)) continue
+        if (evaluateAccess(policy, this.agentPrincipal, `rpc:${cap.id}`).kind !== 'allow') continue
         items.push({
           toolName: `device__${sanitizeToolSegment(node.manifest.nodeId)}__${sanitizeToolSegment(cap.id)}`,
           nodeId: node.manifest.nodeId,
@@ -92,7 +106,7 @@ export class DshToolBridge {
           },
           execute: async (args) => {
             this.assertAgentToolStillAllowed(item.nodeId, item.capability.id)
-            return this.bus.invoke(item.nodeId, item.capability.id, args)
+            return this.bus.invoke(item.nodeId, item.capability.id, args, this.agentPrincipal)
           },
         })
         this.disposers.push(dispose)
@@ -156,7 +170,7 @@ export class DshToolBridge {
           throw new Error('INVALID_ARGS: nodeId and method are required')
         }
         this.assertAgentToolStillAllowed(args.nodeId, args.method)
-        return this.bus.invoke(args.nodeId, args.method, args.params)
+        return this.bus.invoke(args.nodeId, args.method, args.params, this.agentPrincipal)
       },
     })
 

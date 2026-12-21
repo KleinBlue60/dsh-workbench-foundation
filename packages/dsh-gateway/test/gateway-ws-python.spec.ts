@@ -50,6 +50,10 @@ describe('@workbench/dsh-gateway WS + Python cross-language E2E', () => {
             // Allow sensor.read AND list sensor.calibrate (which has exposeToAgent: false!)
             allowAgentTools: ['sensor.read', 'sensor.calibrate'],
           },
+          {
+            nodeId: 'dsh-agent',
+            allowActions: ['rpc:sensor.read'],
+          },
         ],
         allowWildcardAll: false,
       },

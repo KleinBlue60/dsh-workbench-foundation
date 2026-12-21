@@ -43,11 +43,20 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {},
+  "peerDependencies": {
+    "@workbench/transport-iroh": "*"
+  },
+  "peerDependenciesMeta": {
+    "@workbench/transport-iroh": {
+      "optional": true
+    }
+  },
   "devDependencies": {
     "@types/node": "^22.10.5",
     "@types/ws": "^8.5.14",
     "@workbench/node-sdk": "workspace:*",
     "@workbench/protocol": "workspace:*",
+    "@workbench/transport-iroh": "workspace:*",
     "esbuild": "^0.25.0",
     "typescript": "^5.7.3",
     "ws": "^8.18.0"

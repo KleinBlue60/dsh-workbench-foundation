@@ -34,6 +34,7 @@ export interface StateRecord {
 }
 
 interface PendingBusRpc {
+  targetNodeId: string
   resolve: (data: unknown) => void
   reject: (err: Error) => void
   timer: ReturnType<typeof setTimeout>
@@ -363,6 +364,7 @@ export class DeviceCapabilityBus {
       case 'rpc:res': {
         const pending = this.pendingRpcs.get(frame.id)
         if (!pending) return
+        if (pending.targetNodeId !== entry.manifest.nodeId) return
         this.pendingRpcs.delete(frame.id)
         clearTimeout(pending.timer)
         if (frame.ok) pending.resolve(frame.data)
@@ -374,10 +376,23 @@ export class DeviceCapabilityBus {
         break
       }
       case 'rpc:req': {
+        if (!frame.targetNodeId) {
+          await transport.send({
+            type: 'rpc:res',
+            id: frame.id,
+            ok: false,
+            error: {
+              code: 'INVALID_TARGET',
+              message: 'rpc:req requires explicit targetNodeId',
+            },
+          })
+          return
+        }
+        const targetId = frame.targetNodeId
         const auth = await this.checkAuthorization(
           entry.principal,
           `rpc:${frame.method}`,
-          frame.targetNodeId,
+          targetId,
           frame.params,
         )
         if (!auth.ok) {
@@ -389,13 +404,28 @@ export class DeviceCapabilityBus {
           })
           return
         }
-        const targetId = frame.targetNodeId ?? this.findCapability(frame.method)[0]?.nodeId
-        if (!targetId) {
+        const target = this.nodes.get(targetId)
+        if (!target) {
           await transport.send({
             type: 'rpc:res',
             id: frame.id,
             ok: false,
-            error: { code: 'TARGET_NOT_FOUND', message: `No node provides ${frame.method}` },
+            error: { code: 'TARGET_NOT_FOUND', message: `Node "${targetId}" is not connected` },
+          })
+          return
+        }
+        const declared = target.manifest.provides.some(
+          (c) => c.kind === 'command' && c.id === frame.method,
+        )
+        if (!declared) {
+          await transport.send({
+            type: 'rpc:res',
+            id: frame.id,
+            ok: false,
+            error: {
+              code: 'METHOD_NOT_FOUND',
+              message: `Node "${targetId}" does not declare command "${frame.method}"`,
+            },
           })
           return
         }
@@ -476,6 +506,7 @@ export class DeviceCapabilityBus {
       }
       case 'event:pub': {
         const env = frame.envelope
+        if (env.sourceNodeId !== entry.manifest.nodeId) return
         const auth = await this.checkAuthorization(
           entry.principal,
           `event:${env.topic}`,
@@ -579,6 +610,12 @@ export class DeviceCapabilityBus {
     if (!target) {
       throw new Error(`NODE_NOT_FOUND: ${targetNodeId}`)
     }
+    const declared = target.manifest.provides.some(
+      (c) => c.kind === 'command' && c.id === method,
+    )
+    if (!declared) {
+      throw new Error(`METHOD_NOT_FOUND: ${targetNodeId}.${method}`)
+    }
 
     if (target.localHandlers) {
       const handler = target.localHandlers.get(method)
@@ -598,7 +635,7 @@ export class DeviceCapabilityBus {
         this.pendingRpcs.delete(id)
         reject(new Error(`RPC_TIMEOUT: ${targetNodeId}.${method}`))
       }, timeoutMs)
-      this.pendingRpcs.set(id, { resolve, reject, timer })
+      this.pendingRpcs.set(id, { targetNodeId, resolve, reject, timer })
     })
 
     await target.transport.send({

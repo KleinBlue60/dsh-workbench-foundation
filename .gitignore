@@ -16,4 +16,5 @@ coverage/
 Thumbs.db
 .devflow/.runtime/
 .soak-runs/
+packages/transport-iroh/native/target/
 

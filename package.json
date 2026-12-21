@@ -11,7 +11,7 @@
     "workbench"
   ],
   "scripts": {
-    "build": "pnpm --filter @workbench/protocol build && pnpm --filter @workbench/node-sdk build && pnpm --filter @workbench/dsh-gateway build && pnpm --filter @workbench/node-android-adb build",
+    "build": "pnpm --filter @workbench/protocol build && pnpm --filter @workbench/transport-iroh build && pnpm --filter @workbench/node-sdk build && pnpm --filter @workbench/dsh-gateway build && pnpm --filter @workbench/node-android-adb build",
     "check:arch": "node scripts/check-arch.mjs",
     "typecheck": "pnpm -r typecheck",
     "test": "vitest run"

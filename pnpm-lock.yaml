@@ -45,6 +45,9 @@ importers:
       '@workbench/protocol':
         specifier: workspace:*
         version: link:../protocol
+      '@workbench/transport-iroh':
+        specifier: workspace:*
+        version: link:../transport-iroh
       esbuild:
         specifier: ^0.25.0
         version: 0.25.12
@@ -76,6 +79,19 @@ importers:
 
   packages/protocol:
     devDependencies:
+      typescript:
+        specifier: ^5.7.3
+        version: 5.9.3
+
+  packages/transport-iroh:
+    dependencies:
+      '@workbench/protocol':
+        specifier: workspace:*
+        version: link:../protocol
+    devDependencies:
+      '@types/node':
+        specifier: ^22.10.5
+        version: 22.20.7
       typescript:
         specifier: ^5.7.3
         version: 5.9.3

@@ -146,6 +146,32 @@ if (!fs.existsSync(gatewayPkgPath)) {
       '[dsh-manifest] packages/dsh-gateway dependencies must be {} (bundle workspace deps via esbuild).',
     )
   }
+  const optDeps = gwPkg?.optionalDependencies
+  if (optDeps && typeof optDeps === 'object') {
+    for (const [depName, spec] of Object.entries(optDeps)) {
+      if (typeof spec === 'string' && spec.startsWith('workspace:')) {
+        errors.push(
+          `[dsh-manifest] packages/dsh-gateway optionalDependencies["${depName}"] must not use "${spec}" (breaks external DSH installs; use optional peerDependencies + devDependencies instead).`,
+        )
+      }
+    }
+  }
+  const peerDeps = gwPkg?.peerDependencies
+  if (peerDeps && typeof peerDeps === 'object') {
+    const peerMeta = gwPkg?.peerDependenciesMeta || {}
+    for (const peerName of Object.keys(peerDeps)) {
+      if (peerName === '@deepseek-ai/cordis') {
+        errors.push(
+          '[dsh-manifest] packages/dsh-gateway must not declare "@deepseek-ai/cordis" in peerDependencies.',
+        )
+      }
+      if (peerMeta?.[peerName]?.optional !== true) {
+        errors.push(
+          `[dsh-manifest] packages/dsh-gateway peerDependencies["${peerName}"] must be marked optional: true in peerDependenciesMeta.`,
+        )
+      }
+    }
+  }
 }
 
 if (errors.length > 0) {

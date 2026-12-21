@@ -59,6 +59,20 @@
       "severity": "error"
     },
     {
+      "id": "transport-iroh-no-dsh",
+      "description": "packages/transport-iroh 作为底层 P2P QUIC 传输适配器，严禁依赖 dsh-gateway、DSH/Cordis 宿主或 UI 框架",
+      "from": "packages/transport-iroh/src/**",
+      "forbidImports": [
+        "@workbench/dsh-gateway",
+        "cordis",
+        "@deepseek-ai/*",
+        "vue",
+        "react",
+        "hono"
+      ],
+      "severity": "error"
+    },
+    {
       "id": "dsh-gateway-no-parallel-kernel",
       "description": "packages/dsh-gateway 作为极薄 DSH 0.3.0 接入插件，严禁引入平行 Web 服务器/UI/SQLite 底座",
       "from": "packages/dsh-gateway/src/**",
