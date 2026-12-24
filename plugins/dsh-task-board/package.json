@@ -1,0 +1,63 @@
+{
+  "name": "@workbench/dsh-task-board",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "DSH 0.3.x native task board control plane plugin with SQLite WAL hot ledger, specVersion fencing, and zero-polling SSE event bus.",
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "cordis",
+    "task-board",
+    "workbench"
+  ],
+  "icon": "./icon.svg",
+  "main": "./lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./lib/client.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./icon": "./icon.svg",
+    "./icon.svg": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "icon.svg",
+    "cordis.patch.yml",
+    "lib/index.js",
+    "lib/client.js",
+    "lib/antigravity-mcp.js",
+    "lib/antigravity-hook.js",
+    "package.json"
+  ],
+  "engines": {
+    "dsh": "^0.3.0-rc.1 || ^0.4.0-alpha.1",
+    "node": ">=22.5.0"
+  },
+  "dsh": {
+    "manifestVersion": 1,
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-connection",
+        "@deepseek-ai/dsh-client-ui-slots",
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-ui-workspace"
+      ]
+    }
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.client.json --noEmit"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "@types/node": "^22.10.5",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.7.3"
+  }
+}

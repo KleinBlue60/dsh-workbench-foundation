@@ -7,8 +7,8 @@
  * 2. Zero TypeScript suppression comments (`@ts-ignore`, `@ts-expect-error`, `@ts-nocheck`) in production code
  * 3. `maxFileLines <= 800` across all workspace source/test files
  * 4. Every workspace package defines `scripts.typecheck`
- * 5. `@workbench/dsh-gateway/package.json` complies with DSH 0.3.0 plugin manifest rules
- *    (`engines.dsh` starts with `^0.3.0-rc.1`, `dependencies` is `{}`)
+ * 5. DSH 0.3.x / 0.4.x plugin manifests (`packages/dsh-gateway` & `plugins/*`) comply with manifest rules
+ *    (`engines.dsh` matches `^0.3.0-rc.1` or `^0.4.0*` range, `dependencies` is `{}`)
  */
 
 import fs from 'node:fs'
@@ -69,7 +69,7 @@ function extractImports(source) {
 }
 
 const errors = []
-const allFiles = [...walkFiles('packages'), ...walkFiles('nodes')]
+const allFiles = [...walkFiles('packages'), ...walkFiles('nodes'), ...walkFiles('plugins')]
 
 for (const relFile of allFiles) {
   const absFile = path.join(ROOT, relFile)
@@ -112,7 +112,7 @@ for (const relFile of allFiles) {
 }
 
 // Workspace typecheck coverage check
-for (const group of ['packages', 'nodes']) {
+for (const group of ['packages', 'nodes', 'plugins']) {
   const groupDir = path.join(ROOT, group)
   if (!fs.existsSync(groupDir)) continue
   for (const ent of fs.readdirSync(groupDir, { withFileTypes: true })) {
@@ -128,49 +128,62 @@ for (const group of ['packages', 'nodes']) {
   }
 }
 
-// DSH 0.3.0 plugin manifest check for packages/dsh-gateway
-const gatewayPkgPath = path.join(ROOT, 'packages', 'dsh-gateway', 'package.json')
-if (!fs.existsSync(gatewayPkgPath)) {
-  errors.push('[dsh-manifest] packages/dsh-gateway/package.json is missing.')
-} else {
-  const gwPkg = JSON.parse(fs.readFileSync(gatewayPkgPath, 'utf8'))
-  const dshEngine = gwPkg?.engines?.dsh
-  if (typeof dshEngine !== 'string' || !dshEngine.startsWith('^0.3.0-rc.1')) {
+// DSH 0.3.0 plugin manifest check for packages/dsh-gateway and all plugins/*
+function validateDshManifest(relPkgDir) {
+  const pkgPath = path.join(ROOT, relPkgDir, 'package.json')
+  if (!fs.existsSync(pkgPath)) {
+    errors.push(`[dsh-manifest] ${relPkgDir}/package.json is missing.`)
+    return
+  }
+  const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'))
+  const dshEngine = pkg?.engines?.dsh
+  const validDshEngineRe = /^\^(?:0\.3\.0-rc\.1|0\.4\.0(?:-[0-9A-Za-z.-]+)?)(?:\s*\|\|\s*\^0\.4\.0(?:-[0-9A-Za-z.-]+)?)?$/
+  if (typeof dshEngine !== 'string' || !validDshEngineRe.test(dshEngine)) {
     errors.push(
-      `[dsh-manifest] packages/dsh-gateway engines.dsh must start with "^0.3.0-rc.1", got "${dshEngine}".`,
+      `[dsh-manifest] ${relPkgDir} engines.dsh must match "^0.3.0-rc.1" (optionally "|| ^0.4.0*"), got "${dshEngine}".`,
     )
   }
-  const deps = gwPkg?.dependencies
+  const deps = pkg?.dependencies
   if (!deps || typeof deps !== 'object' || Object.keys(deps).length > 0) {
     errors.push(
-      '[dsh-manifest] packages/dsh-gateway dependencies must be {} (bundle workspace deps via esbuild).',
+      `[dsh-manifest] ${relPkgDir} dependencies must be {} (bundle workspace deps via esbuild).`,
     )
   }
-  const optDeps = gwPkg?.optionalDependencies
+  const optDeps = pkg?.optionalDependencies
   if (optDeps && typeof optDeps === 'object') {
     for (const [depName, spec] of Object.entries(optDeps)) {
       if (typeof spec === 'string' && spec.startsWith('workspace:')) {
         errors.push(
-          `[dsh-manifest] packages/dsh-gateway optionalDependencies["${depName}"] must not use "${spec}" (breaks external DSH installs; use optional peerDependencies + devDependencies instead).`,
+          `[dsh-manifest] ${relPkgDir} optionalDependencies["${depName}"] must not use "${spec}" (breaks external DSH installs; use optional peerDependencies + devDependencies instead).`,
         )
       }
     }
   }
-  const peerDeps = gwPkg?.peerDependencies
+  const peerDeps = pkg?.peerDependencies
   if (peerDeps && typeof peerDeps === 'object') {
-    const peerMeta = gwPkg?.peerDependenciesMeta || {}
+    const peerMeta = pkg?.peerDependenciesMeta || {}
     for (const peerName of Object.keys(peerDeps)) {
       if (peerName === '@deepseek-ai/cordis') {
         errors.push(
-          '[dsh-manifest] packages/dsh-gateway must not declare "@deepseek-ai/cordis" in peerDependencies.',
+          `[dsh-manifest] ${relPkgDir} must not declare "@deepseek-ai/cordis" in peerDependencies.`,
         )
       }
       if (peerMeta?.[peerName]?.optional !== true) {
         errors.push(
-          `[dsh-manifest] packages/dsh-gateway peerDependencies["${peerName}"] must be marked optional: true in peerDependenciesMeta.`,
+          `[dsh-manifest] ${relPkgDir} peerDependencies["${peerName}"] must be marked optional: true in peerDependenciesMeta.`,
         )
       }
     }
+  }
+}
+
+validateDshManifest('packages/dsh-gateway')
+
+const pluginsDir = path.join(ROOT, 'plugins')
+if (fs.existsSync(pluginsDir)) {
+  for (const ent of fs.readdirSync(pluginsDir, { withFileTypes: true })) {
+    if (!ent.isDirectory()) continue
+    validateDshManifest(`plugins/${ent.name}`)
   }
 }
 

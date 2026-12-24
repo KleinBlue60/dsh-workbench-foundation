@@ -1,0 +1,6 @@
+- insert:
+    - id: dsh-task-board
+      name: '@workbench/dsh-task-board'
+      config:
+        apiPrefix: /api/task-board
+        sseHeartbeatMs: 15000

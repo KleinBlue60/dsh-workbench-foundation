@@ -97,6 +97,44 @@
         "hono"
       ],
       "severity": "error"
+    },
+    {
+      "id": "packages-no-plugins",
+      "description": "packages/* 底层基座包严禁反向依赖 plugins/*（保持单向解耦与可整目录拆出）",
+      "from": "packages/*/src/**",
+      "forbidImports": [
+        "@workbench/dsh-task-board",
+        "plugins/*",
+        "../plugins/*",
+        "../../plugins/*",
+        "../../../plugins/*"
+      ],
+      "severity": "error"
+    },
+    {
+      "id": "nodes-no-plugins",
+      "description": "nodes/* 设备原子节点严禁反向依赖 plugins/*",
+      "from": "nodes/*/src/**",
+      "forbidImports": [
+        "@workbench/dsh-task-board",
+        "plugins/*",
+        "../plugins/*",
+        "../../plugins/*",
+        "../../../plugins/*"
+      ],
+      "severity": "error"
+    },
+    {
+      "id": "dsh-task-board-boundary",
+      "description": "plugins/dsh-task-board 遵守 DSH 0.3.x 插件红线，严禁引入未稳定内部包或冲突前端/服务器框架",
+      "from": "plugins/dsh-task-board/src/**",
+      "forbidImports": [
+        "vue",
+        "vue-router",
+        "hono",
+        "@deepseek-ai/dsh-client-ui-primitives"
+      ],
+      "severity": "error"
     }
   ],
   "protectedPaths": [
