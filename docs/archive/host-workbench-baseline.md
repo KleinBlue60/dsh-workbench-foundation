@@ -1,3 +1,6 @@
+> [!NOTE]
+> **已归档（v1 历史文档）**：v1 平行微内核（`packages/{kernel,web,dsh-bridge,client-sdk,shared}`）已在 v2 重构中移除。当前活跃基座规范请查阅 [SPEC.md](../SPEC.md) 与 [architecture.md](../architecture.md)。
+
 # 工作台基座（DSH Workbench）宿主基线 Spec（SSOT）
 
 > **文档状态**：基线定稿（Slice 1 与 `RT-37` 已全量落地验证）｜**覆盖范围**：`packages/kernel`、`packages/web`、`packages/dsh-bridge`、`packages/client-sdk`、`packages/shared`  

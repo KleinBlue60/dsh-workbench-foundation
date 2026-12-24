@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 
 export const DEFAULT_IROH_ALPN = 'workbench/v2'
+export const TCP_TUNNEL_ALPN = 'workbench/tcp-tunnel/v1'
 
 export interface IrohTicketPayload {
   v: 1
@@ -35,6 +36,15 @@ export function deriveEndpointIdFromSecretKeyHex(secretKeyHex: string): string {
 
 export function encodeIrohTicket(payload: IrohTicketPayload): string {
   return Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url')
+}
+
+export function withTicketAlpn(ticket: string, alpn: string): string {
+  const trimmedAlpn = alpn.trim()
+  if (!trimmedAlpn) {
+    throw new Error('INVALID_ALPN: alpn must not be empty')
+  }
+  const decoded = decodeIrohTicket(ticket)
+  return encodeIrohTicket({ ...decoded, alpn: trimmedAlpn })
 }
 
 export function decodeIrohTicket(ticket: string): IrohTicketPayload {

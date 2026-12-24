@@ -1,9 +1,12 @@
+> [!NOTE]
+> **已归档（v1 历史文档）**：本文为 v1 平行微内核与 DSH `v0.2.2–v0.2.3` 设计快照。当前活跃基座规范请查阅 [SPEC.md](../SPEC.md) 与 [architecture.md](../architecture.md)。
+
 # 工作台基座 · 全组件化微内核与多会话/多 Harness 协作 Spec（SSOT v3.3）
 
 > **文档状态**：定稿（SSOT v3.3 — 基于本机 DSH `v0.2.2-rc.5` 实证并前向对齐官方 `dsh-v0.2.3-alpha.4` 破坏性变更：Node `^24.22.3 || >=26.13.1`、React 19 与 `ui-slots` 隔离、`SessionStore`/`SessionData`、`enter_worktree` 与 Cordis 4.2；深度架构剖析见记忆库 `dsh-v023-architecture-deep-dive`）  
 > **总规范入口**：[SPEC.md](../SPEC.md) · **任务台账**：[TODO.md](../../TODO.md)  
 > **前端视觉宪法**：[DESIGN.md](../DESIGN.md)  
-> **一期瘦身与切片计划**：[2026-12-05-thin-workbench-foundation.md](../plans/2026-12-05-thin-workbench-foundation.md)  
+> **一期瘦身与切片计划**：[2026-12-05-thin-workbench-foundation.md](./2026-12-05-thin-workbench-foundation.md)  
 > **底层宿主安全与停机基线**：[host-workbench-baseline.md](./host-workbench-baseline.md)
 
 ---

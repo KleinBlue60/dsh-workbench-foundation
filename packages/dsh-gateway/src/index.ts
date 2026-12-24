@@ -185,7 +185,9 @@ export function apply(ctx: DshCordisContext, config: GatewayPluginConfig = {}): 
           if (!admitted) return
         }
         res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' })
-        const body: Record<string, unknown> = { ok: true, nodes: bus.listNodes() }
+        const reqUrl = new URL(req.url ?? '/', 'http://127.0.0.1')
+        const tenantParam = reqUrl.searchParams.get('tenantId') ?? undefined
+        const body: Record<string, unknown> = { ok: true, nodes: bus.listNodes(tenantParam) }
         if (irohBridge) {
           body.iroh = irohBridge.getStatus()
         }
@@ -197,6 +199,8 @@ export function apply(ctx: DshCordisContext, config: GatewayPluginConfig = {}): 
 }
 
 export * from './bus.js'
+export * from './tenant-scope.js'
+export * from './tenant-web-manager.js'
 export * from './stdio-host.js'
 export * from './ws-gateway.js'
 export * from './iroh-gateway.js'

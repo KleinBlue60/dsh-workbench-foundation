@@ -463,4 +463,42 @@ describe('@workbench/transport-iroh native Rust QUIC E2E', () => {
 
     await server.stop()
   })
+
+  it('validates relayMode custom/disabled strictly fail-closed without falling back to public n0 relay', async () => {
+    const emptyCustom = new IrohServerEndpoint({ relayMode: 'custom', relayUrls: [] })
+    await expect(emptyCustom.start()).rejects.toThrow(/relayUrls/i)
+
+    const missingCustom = new IrohServerEndpoint({ relayMode: 'custom' })
+    await expect(missingCustom.start()).rejects.toThrow(/relayUrls/i)
+
+    const badScheme = new IrohServerEndpoint({
+      relayMode: 'custom',
+      relayUrls: ['ftp://relay.example.com'],
+    })
+    await expect(badScheme.start()).rejects.toThrow(/scheme/i)
+
+    const disabledWithUrls = new IrohServerEndpoint({
+      relayMode: 'disabled',
+      relayUrls: ['https://relay.example.com'],
+    })
+    await expect(disabledWithUrls.start()).rejects.toThrow(/disabled/i)
+
+    // Valid custom relay URL binds cleanly using custom RelayMap (never falls back to n0)
+    const validCustom = new IrohServerEndpoint({
+      relayMode: 'custom',
+      relayUrls: ['https://127.0.0.1:1'],
+    })
+    servers.push(validCustom)
+    await validCustom.start()
+    const parsed = decodeIrohTicket(validCustom.ticket)
+    expect(parsed.endpointId).toBe(validCustom.endpointId)
+    expect(parsed.relayUrls.every((u) => !u.includes('n0.iroh.link'))).toBe(true)
+
+    const badClient = new IrohClientTransport({
+      ticket: validCustom.ticket,
+      relayMode: 'custom',
+      relayUrls: [],
+    })
+    await expect(badClient.open()).rejects.toThrow(/relayUrls/i)
+  })
 })

@@ -21,7 +21,7 @@
 ## 2. 色彩体系与角色辨识（禁用硬编码色值）
 
 ### 2.1 中性底板 Token（宿主映射 / 系统兜底）
-- **当前工作台宿主（DSH）**：全部消费 [tokens.css](../packages/web/src/styles/tokens.css) 的 `--dsw-alias-*` 与 `body[data-ds-dark-theme]`，以及 [base.css](../packages/web/src/styles/base.css) 的 `.dsh-*` 基础原语。
+- **当前工作台宿主（DSH）**：全部消费 DSH `0.3.x` 宿主原生 `--dsw-alias-*` 语义变量、`body[data-ds-dark-theme]` 暗色选择器与 `.dsh-*` 基础原语（v1 时代本地 `packages/web/src/styles/{tokens,base}.css` 已随 v2 重构移除）。
 - **跨项目独立兜底默认值**：
   - 亮色：画布 `#FFFFFF` / 侧栏 `#F8F8FA` / 浮起 `#F4F4F6` / 细边框 `#E8E8EC` / 主字 `#141417` / 次字 `#5A5D66`
   - 暗色：画布 `#141417` / 侧栏 `#0F1013` / 浮起 `#22232A` / 细边框 `rgba(255,255,255,0.08)` / 主字 `#F1F1F4` / 次字 `#A1A1AA`

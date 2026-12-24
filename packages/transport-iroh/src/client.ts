@@ -1,6 +1,7 @@
 import { validateWireFrame, type TransportChannel, type WireFrame } from '@workbench/protocol'
 import {
   loadNativeIroh,
+  type IrohRelayMode,
   type NativeClientEvent,
   type NativeIrohClientInstance,
 } from './native-loader.js'
@@ -27,7 +28,8 @@ export interface IrohClientTransportOptions {
   ticket: string
   secretKeyHex?: string
   secretKeyPath?: string
-  relayMode?: 'default' | 'disabled'
+  relayMode?: IrohRelayMode
+  relayUrls?: string[]
   maxFrameBytes?: number
 }
 
@@ -36,7 +38,8 @@ export class IrohClientTransport implements TransportChannel {
 
   private readonly ticket: string
   private readonly secretKeyHex: string
-  private readonly relayMode: 'default' | 'disabled'
+  private readonly relayMode: IrohRelayMode
+  private readonly relayUrls?: string[]
   private readonly maxFrameBytes: number
   private readonly frameHandlers = new Set<(frame: WireFrame) => void>()
   private readonly closeHandlers = new Set<(reason?: string) => void>()
@@ -56,6 +59,7 @@ export class IrohClientTransport implements TransportChannel {
     this.secretKeyHex =
       options.secretKeyHex?.trim().toLowerCase() ?? loadOrCreateSecretKeyHex(options.secretKeyPath)
     this.relayMode = options.relayMode ?? 'default'
+    this.relayUrls = options.relayUrls
     this.maxFrameBytes = options.maxFrameBytes ?? DEFAULT_MAX_FRAME_BYTES
     try {
       this._localEndpointId = deriveEndpointIdFromSecretKeyHex(this.secretKeyHex)
@@ -97,6 +101,7 @@ export class IrohClientTransport implements TransportChannel {
         secretKeyHex: this.secretKeyHex,
         ticket: this.ticket,
         relayMode: this.relayMode,
+        relayUrls: this.relayUrls,
         maxFrameBytes: this.maxFrameBytes,
       })
 

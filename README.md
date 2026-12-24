@@ -11,15 +11,18 @@
 ```text
 .
 ├── packages/
-│   ├── protocol/      # @workbench/protocol —— 零依赖纯协议叶子包（4 通道帧、能力清单、Fail-Closed 访问控制、单调守卫）
-│   ├── node-sdk/      # @workbench/node-sdk —— TypeScript 设备/原子节点 SDK（stdio NDJSON + 强鉴权 WS 双传输 + 示例节点）
-│   └── dsh-gateway/   # @workbench/dsh-gateway —— DSH 0.3.0 Cordis 插件 Bundle（Bus + StdioHost + WsGateway + ToolBridge）
+│   ├── protocol/       # @workbench/protocol —— 零依赖纯协议叶子包（4 通道帧、能力清单、Fail-Closed 访问控制、单调守卫）
+│   ├── node-sdk/       # @workbench/node-sdk —— TypeScript 设备/原子节点 SDK（stdio NDJSON + 强鉴权 WS 双传输 + 示例节点）
+│   ├── transport-iroh/ # @workbench/transport-iroh —— 原生 Rust iroh 跨网加密传输与 tcp-tunnel/v1 隧道
+│   └── dsh-gateway/    # @workbench/dsh-gateway —— DSH 0.3.0 Cordis 插件 Bundle（Bus + StdioHost + WsGateway + IrohGateway + ToolBridge）
 ├── nodes/
-│   └── android-adb/   # @workbench/node-android-adb —— 真实 Android 手机 ADB 原子节点（状态/截屏/白名单文件/传感器）
+│   └── android-adb/    # @workbench/node-android-adb —— 真实 Android 手机 ADB 原子节点（状态/截屏/白名单文件/传感器）
+├── plugins/
+│   └── dsh-task-board/ # @workbench/dsh-task-board —— DSH 任务看板插件（原生事件流 + 标准 MCP/HTTP/SSE）
 ├── examples/
-│   └── python-node/   # 零第三方依赖的 Python 3 标准库 RFC 6455 WebSocket 跨语言设备节点
-├── archive/v1/        # v1 归档（含 harness-compare；完整 Stage I 快照见 Git Tag archive/v1-stage1）
-└── docs/              # SPEC.md、architecture.md、interfaces.md
+│   └── python-node/    # 零第三方依赖的 Python 3 标准库 RFC 6455 WebSocket 跨语言设备节点
+├── archive/v1/         # v1 归档（含 harness-compare；完整 Stage I 快照见 Git Tag archive/v1-stage1）
+└── docs/               # SPEC.md、architecture.md、interfaces.md、relay-deployment.md、DESIGN.md、plans/、archive/
 ```
 
 ---

@@ -1,8 +1,11 @@
 import { describe, expect, it } from 'vitest'
 import {
+  DEFAULT_TENANT_ID,
   PROTOCOL_VERSION,
+  createTenantIsolationGuard,
   evaluateAccess,
   isAgentToolAllowed,
+  normalizeTenantId,
   runMonotonicGuards,
   validateNodeManifest,
   validateWireFrame,
@@ -158,5 +161,66 @@ describe('@workbench/protocol', () => {
     )
 
     expect(res).toEqual({ kind: 'deny', reason: 'physical-estop-active' })
+  })
+
+  it('scopes access rules, agent tools, and monotonic guard strictly by tenantId', async () => {
+    expect(normalizeTenantId(undefined)).toBe(DEFAULT_TENANT_ID)
+    expect(normalizeTenantId('  ')).toBe(DEFAULT_TENANT_ID)
+    expect(normalizeTenantId(' alice ')).toBe('alice')
+    expect(() => normalizeTenantId('bad\u0000id')).toThrow(/INVALID_TENANT_ID/)
+
+    const policy: AccessPolicy = {
+      rules: [
+        {
+          nodeId: 'my-phone',
+          tenantId: 'alice',
+          allowActions: ['rpc:phone.ping'],
+          allowAgentTools: ['phone.ping'],
+        },
+      ],
+    }
+    const cap: CapabilityDescriptor = {
+      id: 'phone.ping',
+      kind: 'command',
+      description: 'Ping phone',
+      exposeToAgent: true,
+    }
+
+    // Same nodeId in another tenant (or default tenant) is denied fail-closed
+    expect(
+      evaluateAccess(policy, { nodeId: 'my-phone', trustTier: 'remote-node', tenantId: 'alice' }, 'rpc:phone.ping'),
+    ).toEqual({ kind: 'allow' })
+    expect(
+      evaluateAccess(policy, { nodeId: 'my-phone', trustTier: 'remote-node', tenantId: 'bob' }, 'rpc:phone.ping'),
+    ).toEqual({ kind: 'deny', reason: 'no-allow' })
+    expect(
+      evaluateAccess(policy, { nodeId: 'my-phone', trustTier: 'remote-node' }, 'rpc:phone.ping'),
+    ).toEqual({ kind: 'deny', reason: 'no-allow' })
+
+    expect(isAgentToolAllowed(policy, 'my-phone', cap, 'alice')).toBe(true)
+    expect(isAgentToolAllowed(policy, 'my-phone', cap, 'bob')).toBe(false)
+
+    // Monotonic tenant guard denies cross-tenant access and cannot be overridden by subsequent abstain
+    const guard = createTenantIsolationGuard()
+    const denied = await runMonotonicGuards([guard, () => ({ kind: 'abstain' })], {
+      principal: { nodeId: 'alice-app', trustTier: 'remote-node', tenantId: 'alice' },
+      action: 'rpc:phone.ping',
+      targetTenantId: 'bob',
+    })
+    expect(denied).toEqual({ kind: 'deny', reason: 'cross-tenant-forbidden' })
+
+    const allowedSame = await runMonotonicGuards([guard], {
+      principal: { nodeId: 'alice-app', trustTier: 'remote-node', tenantId: 'alice' },
+      action: 'rpc:phone.ping',
+      targetTenantId: 'alice',
+    })
+    expect(allowedSame).toEqual({ kind: 'allow' })
+
+    const allowedOwner = await runMonotonicGuards([guard], {
+      principal: { nodeId: 'host', trustTier: 'owner-inproc' },
+      action: 'rpc:phone.ping',
+      targetTenantId: 'bob',
+    })
+    expect(allowedOwner).toEqual({ kind: 'allow' })
   })
 })

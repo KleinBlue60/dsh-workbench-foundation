@@ -3,42 +3,95 @@ import { dirname, parse, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import type { TransportChannel } from '@workbench/protocol'
 import type { DeviceCapabilityBus } from './bus.js'
+import {
+  TenantWebManager,
+  type DshCommandSpec,
+  type TenantWebInstanceConfig,
+  type TenantWebPublicStatus,
+} from './tenant-web-manager.js'
+
+export interface IrohPeerTenantBinding {
+  tenantId: string
+  allowedNodeIds?: string[]
+  tunnelTargetPort?: number
+}
+
+export interface IrohTunnelConfig {
+  enabled?: boolean
+  alpn?: string
+  maxStreamsPerPeer?: number
+  idleTimeoutMs?: number
+}
+
+export interface IrohTenantWebConfig {
+  enabled?: boolean
+  baseHomeDir: string
+  dshCommand?: DshCommandSpec
+  startupTimeoutMs?: number
+  tenants?: Record<string, Omit<TenantWebInstanceConfig, 'tenantId'>>
+}
 
 export interface IrohGatewayConfig {
   enabled?: boolean
   secretKeyPath?: string
   secretKeyHex?: string
-  relayMode?: 'default' | 'disabled'
+  relayMode?: 'default' | 'custom' | 'disabled'
+  relayUrls?: string[]
   allowedPeerIds?: string[]
+  peerTenants?: Record<string, IrohPeerTenantBinding>
   alpn?: string
   maxFrameBytes?: number
   handshakeTimeoutMs?: number
+  tunnel?: IrohTunnelConfig
+  tenantWeb?: IrohTenantWebConfig
 }
 
 export interface IrohEndpointLike {
   readonly endpointId: string
   readonly ticket: string
+  readonly tunnelTicket?: string
   start(): Promise<void>
   stop(): Promise<void>
   onChannel(handler: (channel: TransportChannel) => void): () => void
   allowPeer(endpointId: string): Promise<void>
   revokePeer(endpointId: string): Promise<void>
   listAllowedPeers(): Promise<string[]>
+  setPeerTunnelTarget?(endpointId: string, targetPort: number): Promise<void>
+  clearPeerTunnelTarget?(endpointId: string): Promise<void>
+  getPeerTunnelTarget?(endpointId: string): Promise<number | undefined>
+  getActiveTunnelStreamCount?(endpointId: string): Promise<number>
 }
 
 export interface IrohGatewayStatus {
   enabled: boolean
   endpointId?: string
   ticket?: string
+  tunnelTicket?: string
+  tenantWeb?: TenantWebPublicStatus[]
   error?: string
 }
 
 const IROH_TRANSPORT_PKG = '@workbench/transport-iroh'
 
+interface IrohTransportEndpointOptionsLike {
+  secretKeyPath?: string
+  secretKeyHex?: string
+  relayMode?: 'default' | 'custom' | 'disabled'
+  relayUrls?: string[]
+  allowedPeerIds?: string[]
+  alpn?: string
+  maxFrameBytes?: number
+  tunnel?: {
+    enabled?: boolean
+    alpn?: string
+    maxStreamsPerPeer?: number
+    idleTimeoutMs?: number
+    peerTargets?: Record<string, number>
+  }
+}
+
 interface IrohTransportModuleLike {
-  IrohServerEndpoint: new (
-    opts: Omit<IrohGatewayConfig, 'enabled' | 'handshakeTimeoutMs'>,
-  ) => IrohEndpointLike
+  IrohServerEndpoint: new (opts: IrohTransportEndpointOptionsLike) => IrohEndpointLike
 }
 
 function isTargetModuleNotFoundError(err: unknown, pkgName: string): boolean {
@@ -135,9 +188,23 @@ async function loadIrohTransportModule(): Promise<IrohTransportModuleLike> {
  * Attaches native Rust iroh QUIC peer channels to `DeviceCapabilityBus`
  * under the `remote-node` trust tier with strict EndpointId allowlist enforcement.
  */
+function normalizeEndpointId(endpointId: string): string {
+  return endpointId.trim().toLowerCase()
+}
+
+function validateTunnelTargetPort(port: number): number {
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error(`INVALID_TUNNEL_PORT: port must be an integer in 1..65535, got ${port}`)
+  }
+  return port
+}
+
 export class IrohGatewayBridge {
   private readonly bus: DeviceCapabilityBus
   private readonly config: IrohGatewayConfig
+  private readonly multiTenantEnabled: boolean
+  private readonly peerTenantsMap = new Map<string, IrohPeerTenantBinding>()
+  private tenantWebManager?: TenantWebManager
   private endpoint?: IrohEndpointLike
   private unsubChannel?: () => void
   private readonly injectedEndpoint?: IrohEndpointLike
@@ -153,20 +220,122 @@ export class IrohGatewayBridge {
     this.bus = bus
     this.config = config
     this.injectedEndpoint = injectedEndpoint
+    this.multiTenantEnabled = config.peerTenants !== undefined
+    if (config.peerTenants) {
+      for (const [peerId, binding] of Object.entries(config.peerTenants)) {
+        const norm = normalizeEndpointId(peerId)
+        if (norm) {
+          if (binding.tunnelTargetPort !== undefined) {
+            validateTunnelTargetPort(binding.tunnelTargetPort)
+          }
+          this.peerTenantsMap.set(norm, { ...binding })
+        }
+      }
+      this.assertNoCrossTenantPortCollisions()
+    }
+  }
+
+  private assertNoCrossTenantPortCollisions(
+    candidatePeerId?: string,
+    candidateBinding?: IrohPeerTenantBinding,
+  ): void {
+    const portOwners = new Map<number, string>()
+    for (const [peerId, binding] of this.peerTenantsMap.entries()) {
+      if (candidatePeerId && peerId === candidatePeerId) continue
+      if (binding.tunnelTargetPort === undefined) continue
+      const existing = portOwners.get(binding.tunnelTargetPort)
+      if (existing && existing !== binding.tenantId) {
+        throw new Error(
+          `DUPLICATE_TENANT_TUNNEL_PORT: port ${binding.tunnelTargetPort} cannot be shared between tenants "${existing}" and "${binding.tenantId}"`,
+        )
+      }
+      portOwners.set(binding.tunnelTargetPort, binding.tenantId)
+    }
+    if (candidateBinding?.tunnelTargetPort !== undefined) {
+      const existing = portOwners.get(candidateBinding.tunnelTargetPort)
+      if (existing && existing !== candidateBinding.tenantId) {
+        throw new Error(
+          `DUPLICATE_TENANT_TUNNEL_PORT: port ${candidateBinding.tunnelTargetPort} cannot be shared between tenants "${existing}" and "${candidateBinding.tenantId}"`,
+        )
+      }
+    }
+  }
+
+  getTenantWebManager(): TenantWebManager | undefined {
+    return this.tenantWebManager
+  }
+
+  getPeerTunnelTargetPort(endpointId: string): number | undefined {
+    return this.peerTenantsMap.get(normalizeEndpointId(endpointId))?.tunnelTargetPort
   }
 
   getStatus(): IrohGatewayStatus {
+    const tenantWeb = this.tenantWebManager?.listPublicStatuses()
     if (!this.endpoint) {
-      if (this.lastError !== undefined) {
-        return { enabled: Boolean(this.config.enabled), error: this.lastError }
-      }
-      return { enabled: Boolean(this.config.enabled) }
+      const base: IrohGatewayStatus = { enabled: Boolean(this.config.enabled) }
+      if (this.lastError !== undefined) base.error = this.lastError
+      if (tenantWeb && tenantWeb.length > 0) base.tenantWeb = tenantWeb
+      return base
     }
-    return {
+    const status: IrohGatewayStatus = {
       enabled: true,
       endpointId: this.endpoint.endpointId,
       ticket: this.endpoint.ticket,
     }
+    if (this.endpoint.tunnelTicket !== undefined) {
+      status.tunnelTicket = this.endpoint.tunnelTicket
+    }
+    if (tenantWeb && tenantWeb.length > 0) {
+      status.tenantWeb = tenantWeb
+    }
+    return status
+  }
+
+  private async ensureTenantWebInstances(): Promise<void> {
+    const cfg = this.config.tenantWeb
+    if (!cfg?.enabled) return
+
+    const manager = new TenantWebManager({
+      baseHomeDir: cfg.baseHomeDir,
+      dshCommand: cfg.dshCommand,
+      startupTimeoutMs: cfg.startupTimeoutMs,
+    })
+    this.tenantWebManager = manager
+
+    const tenantIds = new Set<string>(Object.keys(cfg.tenants ?? {}))
+    for (const binding of this.peerTenantsMap.values()) {
+      tenantIds.add(binding.tenantId)
+    }
+
+    for (const tenantId of tenantIds) {
+      const tenantCfg = cfg.tenants?.[tenantId] ?? {}
+      const pinnedPort = Array.from(this.peerTenantsMap.values()).find(
+        (b) => b.tenantId === tenantId && b.tunnelTargetPort !== undefined,
+      )?.tunnelTargetPort
+      const started = await manager.startTenant({
+        ...tenantCfg,
+        tenantId,
+        port: tenantCfg.port ?? pinnedPort ?? 0,
+      })
+      for (const [peerId, binding] of this.peerTenantsMap.entries()) {
+        if (binding.tenantId === tenantId && binding.tunnelTargetPort === undefined) {
+          this.peerTenantsMap.set(peerId, { ...binding, tunnelTargetPort: started.port })
+        }
+      }
+    }
+    this.assertNoCrossTenantPortCollisions()
+  }
+
+  private collectPeerTunnelTargets(): Record<string, number> | undefined {
+    const out: Record<string, number> = {}
+    let count = 0
+    for (const [peerId, binding] of this.peerTenantsMap.entries()) {
+      if (binding.tunnelTargetPort !== undefined) {
+        out[peerId] = binding.tunnelTargetPort
+        count += 1
+      }
+    }
+    return count > 0 ? out : undefined
   }
 
   async start(): Promise<IrohGatewayStatus> {
@@ -179,27 +348,77 @@ export class IrohGatewayBridge {
     const run = (async (): Promise<IrohGatewayStatus> => {
       let unsub: (() => void) | undefined
       try {
+        await this.ensureTenantWebInstances()
+        if (this.lifecycleEpoch !== myEpoch) {
+          await this.tenantWebManager?.stopAll().catch(() => {})
+          this.tenantWebManager = undefined
+          return this.getStatus()
+        }
+
         let endpoint = this.injectedEndpoint
+        const tunnelEnabled = Boolean(this.config.tunnel?.enabled)
+        const peerTargets = this.collectPeerTunnelTargets()
         if (!endpoint) {
           const mod = await loadIrohTransportModule()
           if (this.lifecycleEpoch !== myEpoch) {
+            await this.tenantWebManager?.stopAll().catch(() => {})
+            this.tenantWebManager = undefined
             return this.getStatus()
+          }
+          let effectiveAllowedPeers = this.config.allowedPeerIds?.map(normalizeEndpointId)
+          if (this.multiTenantEnabled) {
+            const tenantPeerIds = Array.from(this.peerTenantsMap.keys())
+            if (effectiveAllowedPeers !== undefined) {
+              const allowSet = new Set(effectiveAllowedPeers)
+              effectiveAllowedPeers = tenantPeerIds.filter((id) => allowSet.has(id))
+            } else {
+              effectiveAllowedPeers = tenantPeerIds
+            }
           }
           endpoint = new mod.IrohServerEndpoint({
             secretKeyPath: this.config.secretKeyPath,
             secretKeyHex: this.config.secretKeyHex,
             relayMode: this.config.relayMode,
-            allowedPeerIds: this.config.allowedPeerIds,
+            relayUrls: this.config.relayUrls,
+            allowedPeerIds: effectiveAllowedPeers,
             alpn: this.config.alpn,
             maxFrameBytes: this.config.maxFrameBytes,
+            tunnel: tunnelEnabled
+              ? {
+                  enabled: true,
+                  alpn: this.config.tunnel?.alpn,
+                  maxStreamsPerPeer: this.config.tunnel?.maxStreamsPerPeer,
+                  idleTimeoutMs: this.config.tunnel?.idleTimeoutMs,
+                  peerTargets,
+                }
+              : undefined,
           })
+        } else if (tunnelEnabled && peerTargets && endpoint.setPeerTunnelTarget) {
+          for (const [peerId, port] of Object.entries(peerTargets)) {
+            await endpoint.setPeerTunnelTarget(peerId, port)
+          }
         }
 
         unsub = endpoint.onChannel((channel) => {
+          const rawPeerId = (channel as { remoteEndpointId?: unknown }).remoteEndpointId
+          const remoteEndpointId =
+            typeof rawPeerId === 'string' && rawPeerId.trim().length > 0
+              ? normalizeEndpointId(rawPeerId)
+              : undefined
+          const binding = remoteEndpointId
+            ? this.peerTenantsMap.get(remoteEndpointId)
+            : undefined
+          if (this.multiTenantEnabled && !binding) {
+            void channel.close().catch(() => {})
+            return
+          }
           void this.bus
             .attachTransport(channel, {
               expectedTrustTier: 'remote-node',
               handshakeTimeoutMs: this.config.handshakeTimeoutMs ?? 10_000,
+              tenantId: binding?.tenantId,
+              peerEndpointId: remoteEndpointId,
+              allowedNodeIds: binding?.allowedNodeIds,
             })
             .catch(() => {
               // Handshake errors already close the channel cleanly
@@ -223,6 +442,8 @@ export class IrohGatewayBridge {
         unsub?.()
         if (this.lifecycleEpoch === myEpoch) {
           this.lastError = err instanceof Error ? err.message : String(err)
+          await this.tenantWebManager?.stopAll().catch(() => {})
+          this.tenantWebManager = undefined
         }
         throw err
       }
@@ -238,14 +459,38 @@ export class IrohGatewayBridge {
     }
   }
 
-  async allowPeer(endpointId: string): Promise<void> {
+  async allowPeer(endpointId: string, binding?: IrohPeerTenantBinding): Promise<void> {
     if (!this.endpoint) throw new Error('IrohGatewayBridge is not started')
-    await this.endpoint.allowPeer(endpointId)
+    if (this.multiTenantEnabled && !binding) {
+      throw new Error(
+        'PEER_TENANT_REQUIRED: binding with tenantId is required when peerTenants is enabled',
+      )
+    }
+    const norm = normalizeEndpointId(endpointId)
+    if (binding) {
+      const normalizedBinding: IrohPeerTenantBinding = { ...binding }
+      if (normalizedBinding.tunnelTargetPort !== undefined) {
+        validateTunnelTargetPort(normalizedBinding.tunnelTargetPort)
+      } else if (this.tenantWebManager) {
+        const managedPort = this.tenantWebManager.getTenantPort(normalizedBinding.tenantId)
+        if (managedPort !== undefined) {
+          normalizedBinding.tunnelTargetPort = managedPort
+        }
+      }
+      this.assertNoCrossTenantPortCollisions(norm, normalizedBinding)
+      if (normalizedBinding.tunnelTargetPort !== undefined && this.endpoint.setPeerTunnelTarget) {
+        await this.endpoint.setPeerTunnelTarget(norm, normalizedBinding.tunnelTargetPort)
+      }
+      this.peerTenantsMap.set(norm, normalizedBinding)
+    }
+    await this.endpoint.allowPeer(norm)
   }
 
   async revokePeer(endpointId: string): Promise<void> {
     if (!this.endpoint) throw new Error('IrohGatewayBridge is not started')
-    await this.endpoint.revokePeer(endpointId)
+    const norm = normalizeEndpointId(endpointId)
+    this.peerTenantsMap.delete(norm)
+    await this.endpoint.revokePeer(norm)
   }
 
   async stop(): Promise<void> {
@@ -255,8 +500,13 @@ export class IrohGatewayBridge {
     this.unsubChannel = undefined
     const ep = this.endpoint
     this.endpoint = undefined
+    const mgr = this.tenantWebManager
+    this.tenantWebManager = undefined
     if (ep) {
       await ep.stop().catch(() => {})
+    }
+    if (mgr) {
+      await mgr.stopAll().catch(() => {})
     }
   }
 }

@@ -3,18 +3,32 @@ import { createRequire } from 'node:module'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
+export type IrohRelayMode = 'default' | 'custom' | 'disabled'
+
+export interface NativeTunnelTargetEntry {
+  endpointId: string
+  targetPort: number
+}
+
 export interface NativeServerOptions {
   secretKeyHex: string
   alpn?: string
-  relayMode?: 'default' | 'disabled'
+  relayMode?: IrohRelayMode
+  relayUrls?: string[]
   allowedPeerIds?: string[]
   allowAnyPeer?: boolean
   maxFrameBytes?: number
+  tunnelEnabled?: boolean
+  tunnelAlpn?: string
+  tunnelMaxStreamsPerPeer?: number
+  tunnelIdleTimeoutMs?: number
+  peerTunnelTargets?: NativeTunnelTargetEntry[]
 }
 
 export interface NativeServerInfo {
   endpointId: string
   ticket: string
+  tunnelTicket?: string
 }
 
 export interface NativeServerEvent {
@@ -28,7 +42,8 @@ export interface NativeServerEvent {
 export interface NativeClientOptions {
   secretKeyHex: string
   ticket: string
-  relayMode?: 'default' | 'disabled'
+  relayMode?: IrohRelayMode
+  relayUrls?: string[]
   maxFrameBytes?: number
 }
 
@@ -43,12 +58,43 @@ export interface NativeClientEvent {
   reason?: string
 }
 
+export interface NativeTunnelClientOptions {
+  secretKeyHex: string
+  ticket: string
+  localHost?: string
+  localPort?: number
+  relayMode?: IrohRelayMode
+  relayUrls?: string[]
+  reconnect?: boolean
+  reconnectInitialDelayMs?: number
+  reconnectMaxDelayMs?: number
+  maxReconnectAttempts?: number
+  idleTimeoutMs?: number
+}
+
+export interface NativeTunnelClientInfo {
+  localEndpointId: string
+  remoteEndpointId: string
+  localHost: string
+  localPort: number
+}
+
+export interface NativeTunnelClientEvent {
+  kind: string
+  attempt?: number
+  reason?: string
+}
+
 export interface NativeIrohServerInstance {
   setEventHandler(onEvent: (event: NativeServerEvent) => void): void
   start(): Promise<NativeServerInfo>
   allowPeer(endpointId: string): Promise<void>
   revokePeer(endpointId: string): Promise<void>
   listAllowedPeers(): Promise<string[]>
+  setPeerTunnelTarget(endpointId: string, targetPort: number): Promise<void>
+  clearPeerTunnelTarget(endpointId: string): Promise<void>
+  getPeerTunnelTarget(endpointId: string): Promise<number | undefined | null>
+  getActiveTunnelStreamCount(endpointId: string): Promise<number>
   sendFrame(connId: number, payload: string): Promise<void>
   closeConnection(connId: number, code: number, reason: string): Promise<void>
   stop(): Promise<void>
@@ -61,9 +107,17 @@ export interface NativeIrohClientInstance {
   close(code?: number, reason?: string): Promise<void>
 }
 
+export interface NativeIrohTunnelClientInstance {
+  setEventHandler(onEvent: (event: NativeTunnelClientEvent) => void): void
+  start(): Promise<NativeTunnelClientInfo>
+  isConnected(): Promise<boolean>
+  stop(): Promise<void>
+}
+
 export interface NativeTransportIrohModule {
   NativeIrohServer: new (options: NativeServerOptions) => NativeIrohServerInstance
   NativeIrohClient: new (options: NativeClientOptions) => NativeIrohClientInstance
+  NativeIrohTunnelClient: new (options: NativeTunnelClientOptions) => NativeIrohTunnelClientInstance
 }
 
 let cachedModule: NativeTransportIrohModule | undefined

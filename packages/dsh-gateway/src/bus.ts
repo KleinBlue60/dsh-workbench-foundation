@@ -1,7 +1,10 @@
 import { randomUUID } from 'node:crypto'
 import {
+  DEFAULT_TENANT_ID,
   PROTOCOL_VERSION,
+  createTenantIsolationGuard,
   evaluateAccess,
+  normalizeTenantId,
   runMonotonicGuards,
   validateNodeManifest,
   type AccessAction,
@@ -16,16 +19,25 @@ import {
   type TrustTier,
   type WireFrame,
 } from '@workbench/protocol'
+import {
+  isNodeIdAllowedForPeer,
+  makeScopedChannelKey,
+  makeScopedNodeKey,
+  makeScopedStateKey,
+} from './tenant-scope.js'
 
 export type LocalCommandHandler = (params: unknown) => unknown | Promise<unknown>
 
 export interface ConnectedNodeInfo {
   manifest: NodeManifest
+  tenantId: string
+  peerEndpointId?: string
   connectedAt: number
   transportKind: string
 }
 
 export interface StateRecord {
+  tenantId: string
   nodeId: string
   key: string
   version: number
@@ -34,6 +46,7 @@ export interface StateRecord {
 }
 
 interface PendingBusRpc {
+  targetTenantId: string
   targetNodeId: string
   resolve: (data: unknown) => void
   reject: (err: Error) => void
@@ -41,6 +54,7 @@ interface PendingBusRpc {
 }
 
 interface ConnectedNodeEntry {
+  tenantId: string
   manifest: NodeManifest
   principal: AccessPrincipal
   transport?: TransportChannel
@@ -54,6 +68,9 @@ interface ConnectedNodeEntry {
 export interface AttachTransportOptions {
   expectedTrustTier: Exclude<TrustTier, 'owner-inproc'>
   handshakeTimeoutMs?: number
+  tenantId?: string
+  peerEndpointId?: string
+  allowedNodeIds?: readonly string[]
 }
 
 export interface DeviceCapabilityBusOptions {
@@ -72,6 +89,7 @@ const OWNER_PRINCIPAL: AccessPrincipal = {
 export class DeviceCapabilityBus {
   private policy: AccessPolicy
   private readonly nodes = new Map<string, ConnectedNodeEntry>()
+  private readonly tenantGuard: MonotonicGuard = createTenantIsolationGuard()
   private readonly guards: MonotonicGuard[] = []
   private readonly states = new Map<string, StateRecord>()
   private readonly channelLogs = new Map<string, SyncEventEnvelope[]>()
@@ -123,36 +141,57 @@ export class DeviceCapabilityBus {
     return () => this.nodeListeners.delete(listener)
   }
 
-  listNodes(): ConnectedNodeInfo[] {
-    return Array.from(this.nodes.values()).map((entry) => ({
-      manifest: entry.manifest,
-      connectedAt: entry.connectedAt,
-      transportKind: entry.transport?.kind ?? 'inproc',
-    }))
+  listNodes(tenantId?: string): ConnectedNodeInfo[] {
+    const filterTenant = tenantId !== undefined ? normalizeTenantId(tenantId) : undefined
+    const out: ConnectedNodeInfo[] = []
+    for (const entry of this.nodes.values()) {
+      if (filterTenant !== undefined && entry.tenantId !== filterTenant) continue
+      out.push({
+        manifest: entry.manifest,
+        tenantId: entry.tenantId,
+        peerEndpointId: entry.principal.peerEndpointId,
+        connectedAt: entry.connectedAt,
+        transportKind: entry.transport?.kind ?? 'inproc',
+      })
+    }
+    return out
   }
 
-  getNodeManifest(nodeId: string): NodeManifest | undefined {
-    return this.nodes.get(nodeId)?.manifest
+  getNodeManifest(nodeId: string, tenantId: string = DEFAULT_TENANT_ID): NodeManifest | undefined {
+    return this.nodes.get(makeScopedNodeKey(tenantId, nodeId))?.manifest
   }
 
-  findCapability(capId: string): Array<{ nodeId: string; capability: CapabilityDescriptor }> {
-    const out: Array<{ nodeId: string; capability: CapabilityDescriptor }> = []
-    for (const [nodeId, entry] of this.nodes) {
+  findCapability(
+    capId: string,
+    tenantId?: string,
+  ): Array<{ tenantId: string; nodeId: string; capability: CapabilityDescriptor }> {
+    const filterTenant = tenantId !== undefined ? normalizeTenantId(tenantId) : undefined
+    const out: Array<{ tenantId: string; nodeId: string; capability: CapabilityDescriptor }> = []
+    for (const entry of this.nodes.values()) {
+      if (filterTenant !== undefined && entry.tenantId !== filterTenant) continue
       for (const cap of entry.manifest.provides) {
         if (cap.id === capId) {
-          out.push({ nodeId, capability: cap })
+          out.push({ tenantId: entry.tenantId, nodeId: entry.manifest.nodeId, capability: cap })
         }
       }
     }
     return out
   }
 
-  getState(nodeId: string, key: string): StateRecord | undefined {
-    return this.states.get(`${nodeId}:${key}`)
+  getState(
+    nodeId: string,
+    key: string,
+    tenantId: string = DEFAULT_TENANT_ID,
+  ): StateRecord | undefined {
+    return this.states.get(makeScopedStateKey(tenantId, nodeId, key))
   }
 
-  getChannelEvents(channelId: string, afterSeq = 0): SyncEventEnvelope[] {
-    const log = this.channelLogs.get(channelId) ?? []
+  getChannelEvents(
+    channelId: string,
+    afterSeq = 0,
+    tenantId: string = DEFAULT_TENANT_ID,
+  ): SyncEventEnvelope[] {
+    const log = this.channelLogs.get(makeScopedChannelKey(tenantId, channelId)) ?? []
     return log.filter((env) => env.seq > afterSeq)
   }
 
@@ -162,6 +201,7 @@ export class DeviceCapabilityBus {
   registerLocalNode(
     manifest: NodeManifest,
     handlers: Record<string, LocalCommandHandler> = {},
+    options?: { tenantId?: string },
   ): () => void {
     if (manifest.trustTier !== 'owner-inproc') {
       throw new Error('registerLocalNode requires trustTier === "owner-inproc"')
@@ -170,23 +210,26 @@ export class DeviceCapabilityBus {
     if (!validation.ok) {
       throw new Error(`Invalid local node manifest: ${validation.error}`)
     }
-    if (this.nodes.has(manifest.nodeId)) {
-      throw new Error(`Duplicate nodeId: ${manifest.nodeId}`)
+    const tenantId = normalizeTenantId(options?.tenantId)
+    const nodeKey = makeScopedNodeKey(tenantId, manifest.nodeId)
+    if (this.nodes.has(nodeKey)) {
+      throw new Error(`Duplicate nodeId: ${manifest.nodeId} (tenant: ${tenantId})`)
     }
 
     const entry: ConnectedNodeEntry = {
+      tenantId,
       manifest,
-      principal: { nodeId: manifest.nodeId, trustTier: 'owner-inproc' },
+      principal: { nodeId: manifest.nodeId, trustTier: 'owner-inproc', tenantId: options?.tenantId },
       localHandlers: new Map(Object.entries(handlers)),
       connectedAt: Date.now(),
       subscriptions: new Set(),
     }
-    this.nodes.set(manifest.nodeId, entry)
+    this.nodes.set(nodeKey, entry)
     this.emitNodeChange()
 
     return () => {
-      if (this.nodes.get(manifest.nodeId) === entry) {
-        this.nodes.delete(manifest.nodeId)
+      if (this.nodes.get(nodeKey) === entry) {
+        this.nodes.delete(nodeKey)
         this.emitNodeChange()
       }
     }
@@ -200,10 +243,12 @@ export class DeviceCapabilityBus {
     options: AttachTransportOptions,
   ): Promise<NodeManifest> {
     const timeoutMs = options.handshakeTimeoutMs ?? 10_000
+    const tenantId = normalizeTenantId(options.tenantId)
 
     return new Promise<NodeManifest>((resolve, reject) => {
       let settled = false
       let attachedEntry: ConnectedNodeEntry | undefined
+      let attachedNodeKey = ''
 
       const timer = setTimeout(() => {
         if (!settled) {
@@ -223,8 +268,8 @@ export class DeviceCapabilityBus {
           reject(new Error(`Transport closed before handshake: ${reason ?? 'unknown'}`))
           return
         }
-        if (attachedEntry && this.nodes.get(attachedEntry.manifest.nodeId) === attachedEntry) {
-          this.nodes.delete(attachedEntry.manifest.nodeId)
+        if (attachedEntry && this.nodes.get(attachedNodeKey) === attachedEntry) {
+          this.nodes.delete(attachedNodeKey)
           this.emitNodeChange()
         }
       })
@@ -261,7 +306,20 @@ export class DeviceCapabilityBus {
             return
           }
 
-          if (this.nodes.has(manifest.nodeId)) {
+          if (!isNodeIdAllowedForPeer(manifest.nodeId, options.allowedNodeIds)) {
+            settled = true
+            clearTimeout(timer)
+            void this.rejectHello(
+              transport,
+              'NODE_ID_FORBIDDEN',
+              `Node "${manifest.nodeId}" is not allowed for this peer`,
+            )
+            reject(new Error(`NODE_ID_FORBIDDEN: ${manifest.nodeId}`))
+            return
+          }
+
+          const nodeKey = makeScopedNodeKey(tenantId, manifest.nodeId)
+          if (this.nodes.has(nodeKey)) {
             settled = true
             clearTimeout(timer)
             void this.rejectHello(
@@ -275,17 +333,24 @@ export class DeviceCapabilityBus {
 
           settled = true
           clearTimeout(timer)
+          attachedNodeKey = nodeKey
 
           attachedEntry = {
+            tenantId,
             manifest,
-            principal: { nodeId: manifest.nodeId, trustTier: manifest.trustTier },
+            principal: {
+              nodeId: manifest.nodeId,
+              trustTier: manifest.trustTier,
+              tenantId,
+              peerEndpointId: options.peerEndpointId,
+            },
             transport,
             connectedAt: Date.now(),
             unsubFrame,
             unsubClose,
             subscriptions: new Set(),
           }
-          this.nodes.set(manifest.nodeId, attachedEntry)
+          this.nodes.set(nodeKey, attachedEntry)
           this.emitNodeChange()
 
           void transport
@@ -297,8 +362,10 @@ export class DeviceCapabilityBus {
             })
             .then(() => resolve(manifest))
             .catch((err) => {
-              this.nodes.delete(manifest.nodeId)
-              this.emitNodeChange()
+              if (this.nodes.get(nodeKey) === attachedEntry) {
+                this.nodes.delete(nodeKey)
+                this.emitNodeChange()
+              }
               reject(err instanceof Error ? err : new Error(String(err)))
             })
           return
@@ -335,17 +402,22 @@ export class DeviceCapabilityBus {
     action: AccessAction,
     targetNodeId?: string,
     params?: unknown,
+    targetTenantId?: string,
   ): Promise<{ ok: true } | { ok: false; reason: string }> {
     const staticDecision = evaluateAccess(this.policy, principal, action)
     if (staticDecision.kind === 'deny') {
       return { ok: false, reason: staticDecision.reason }
     }
-    const guardDecision = await runMonotonicGuards(this.guards, {
-      principal,
-      action,
-      targetNodeId,
-      params,
-    })
+    const guardDecision = await runMonotonicGuards(
+      [this.tenantGuard, ...this.guards],
+      {
+        principal,
+        action,
+        targetNodeId,
+        targetTenantId,
+        params,
+      },
+    )
     if (guardDecision.kind === 'deny') {
       return { ok: false, reason: guardDecision.reason }
     }
@@ -364,7 +436,9 @@ export class DeviceCapabilityBus {
       case 'rpc:res': {
         const pending = this.pendingRpcs.get(frame.id)
         if (!pending) return
-        if (pending.targetNodeId !== entry.manifest.nodeId) return
+        if (pending.targetTenantId !== entry.tenantId || pending.targetNodeId !== entry.manifest.nodeId) {
+          return
+        }
         this.pendingRpcs.delete(frame.id)
         clearTimeout(pending.timer)
         if (frame.ok) pending.resolve(frame.data)
@@ -394,6 +468,7 @@ export class DeviceCapabilityBus {
           `rpc:${frame.method}`,
           targetId,
           frame.params,
+          entry.tenantId,
         )
         if (!auth.ok) {
           await transport.send({
@@ -404,7 +479,7 @@ export class DeviceCapabilityBus {
           })
           return
         }
-        const target = this.nodes.get(targetId)
+        const target = this.nodes.get(makeScopedNodeKey(entry.tenantId, targetId))
         if (!target) {
           await transport.send({
             type: 'rpc:res',
@@ -430,7 +505,13 @@ export class DeviceCapabilityBus {
           return
         }
         try {
-          const data = await this.dispatchInvoke(targetId, frame.method, frame.params)
+          const data = await this.dispatchInvoke(
+            targetId,
+            frame.method,
+            frame.params,
+            15_000,
+            entry.tenantId,
+          )
           await transport.send({ type: 'rpc:res', id: frame.id, ok: true, data })
         } catch (err) {
           await transport.send({
@@ -450,9 +531,11 @@ export class DeviceCapabilityBus {
           entry.principal,
           `state:${frame.key}`,
           frame.nodeId,
+          undefined,
+          entry.tenantId,
         )
         if (!auth.ok) return
-        const subKey = `${frame.nodeId}:${frame.key}`
+        const subKey = makeScopedStateKey(entry.tenantId, frame.nodeId, frame.key)
         entry.subscriptions.add(subKey)
         const existing = this.states.get(subKey)
         if (existing) {
@@ -467,7 +550,7 @@ export class DeviceCapabilityBus {
         break
       }
       case 'state:unsub': {
-        entry.subscriptions.delete(`${frame.nodeId}:${frame.key}`)
+        entry.subscriptions.delete(makeScopedStateKey(entry.tenantId, frame.nodeId, frame.key))
         break
       }
       case 'state:snapshot':
@@ -477,16 +560,18 @@ export class DeviceCapabilityBus {
           (c) => c.kind === 'state' && c.id === frame.key,
         )
         if (!declared) return
-        const guardRes = await runMonotonicGuards(this.guards, {
+        const guardRes = await runMonotonicGuards([this.tenantGuard, ...this.guards], {
           principal: entry.principal,
           action: `state:${frame.key}`,
           targetNodeId: entry.manifest.nodeId,
+          targetTenantId: entry.tenantId,
           params: frame.data,
         })
         if (guardRes.kind === 'deny') return
 
-        const subKey = `${frame.nodeId}:${frame.key}`
+        const subKey = makeScopedStateKey(entry.tenantId, frame.nodeId, frame.key)
         const record: StateRecord = {
+          tenantId: entry.tenantId,
           nodeId: frame.nodeId,
           key: frame.key,
           version: frame.version,
@@ -498,7 +583,12 @@ export class DeviceCapabilityBus {
           listener(record)
         }
         for (const subscriber of this.nodes.values()) {
-          if (subscriber !== entry && subscriber.transport && subscriber.subscriptions.has(subKey)) {
+          if (
+            subscriber !== entry &&
+            subscriber.tenantId === entry.tenantId &&
+            subscriber.transport &&
+            subscriber.subscriptions.has(subKey)
+          ) {
             await subscriber.transport.send(frame).catch(() => {})
           }
         }
@@ -512,10 +602,12 @@ export class DeviceCapabilityBus {
           `event:${env.topic}`,
           undefined,
           env.payload,
+          entry.tenantId,
         )
         if (!auth.ok) return
 
-        const seen = this.channelIdempotency.get(env.channelId) ?? new Set<string>()
+        const channelKey = makeScopedChannelKey(entry.tenantId, env.channelId)
+        const seen = this.channelIdempotency.get(channelKey) ?? new Set<string>()
         if (seen.has(env.idempotencyKey)) {
           await transport.send({
             type: 'event:ack',
@@ -526,13 +618,13 @@ export class DeviceCapabilityBus {
           return
         }
         seen.add(env.idempotencyKey)
-        this.channelIdempotency.set(env.channelId, seen)
+        this.channelIdempotency.set(channelKey, seen)
 
-        const log = this.channelLogs.get(env.channelId) ?? []
+        const log = this.channelLogs.get(channelKey) ?? []
         const assignedSeq = log.length + 1
         const stored: SyncEventEnvelope = { ...env, seq: assignedSeq }
         log.push(stored)
-        this.channelLogs.set(env.channelId, log)
+        this.channelLogs.set(channelKey, log)
 
         await transport.send({
           type: 'event:ack',
@@ -549,9 +641,12 @@ export class DeviceCapabilityBus {
         const auth = await this.checkAuthorization(
           entry.principal,
           `event:${frame.channelId}`,
+          undefined,
+          undefined,
+          entry.tenantId,
         )
         if (!auth.ok) return
-        const events = this.getChannelEvents(frame.channelId, frame.afterSeq)
+        const events = this.getChannelEvents(frame.channelId, frame.afterSeq, entry.tenantId)
         for (const env of events) {
           await transport.send({ type: 'event:pub', envelope: env })
         }
@@ -562,10 +657,11 @@ export class DeviceCapabilityBus {
           (c) => c.kind === 'stream' && c.id === frame.streamId,
         )
         if (!declared) return
-        const guardRes = await runMonotonicGuards(this.guards, {
+        const guardRes = await runMonotonicGuards([this.tenantGuard, ...this.guards], {
           principal: entry.principal,
           action: `stream:${frame.streamId}`,
           targetNodeId: entry.manifest.nodeId,
+          targetTenantId: entry.tenantId,
         })
         if (guardRes.kind === 'deny') return
         for (const listener of this.streamListeners) {
@@ -587,17 +683,20 @@ export class DeviceCapabilityBus {
     params?: unknown,
     callerPrincipal: AccessPrincipal = OWNER_PRINCIPAL,
     timeoutMs = 15_000,
+    targetTenantId?: string,
   ): Promise<unknown> {
+    const resolvedTargetTenant = normalizeTenantId(targetTenantId ?? callerPrincipal.tenantId)
     const auth = await this.checkAuthorization(
       callerPrincipal,
       `rpc:${method}`,
       targetNodeId,
       params,
+      resolvedTargetTenant,
     )
     if (!auth.ok) {
       throw new Error(`ACCESS_DENIED: ${auth.reason}`)
     }
-    return this.dispatchInvoke(targetNodeId, method, params, timeoutMs)
+    return this.dispatchInvoke(targetNodeId, method, params, timeoutMs, resolvedTargetTenant)
   }
 
   private async dispatchInvoke(
@@ -605,8 +704,9 @@ export class DeviceCapabilityBus {
     method: string,
     params?: unknown,
     timeoutMs = 15_000,
+    targetTenantId: string = DEFAULT_TENANT_ID,
   ): Promise<unknown> {
-    const target = this.nodes.get(targetNodeId)
+    const target = this.nodes.get(makeScopedNodeKey(targetTenantId, targetNodeId))
     if (!target) {
       throw new Error(`NODE_NOT_FOUND: ${targetNodeId}`)
     }
@@ -635,7 +735,7 @@ export class DeviceCapabilityBus {
         this.pendingRpcs.delete(id)
         reject(new Error(`RPC_TIMEOUT: ${targetNodeId}.${method}`))
       }, timeoutMs)
-      this.pendingRpcs.set(id, { targetNodeId, resolve, reject, timer })
+      this.pendingRpcs.set(id, { targetTenantId, targetNodeId, resolve, reject, timer })
     })
 
     await target.transport.send({

@@ -76,14 +76,24 @@ pub fn decode_ticket(ticket: &str) -> Result<IrohTicketData, String> {
 pub fn ticket_to_endpoint_addr(
     data: &IrohTicketData,
     relay_disabled: bool,
+    custom_relay_urls: Option<&[String]>,
 ) -> Result<(EndpointAddr, Vec<u8>), String> {
     let id = EndpointId::from_str(data.endpoint_id.trim())
         .map_err(|e| format!("Invalid endpointId in ticket: {e}"))?;
     let mut addr = EndpointAddr::new(id);
     if !relay_disabled {
-        for raw_url in &data.relay_urls {
-            if let Ok(url) = RelayUrl::from_str(raw_url) {
+        if let Some(custom_urls) = custom_relay_urls {
+            // Fail-closed: never dial arbitrary untrusted relay URLs embedded in the ticket
+            for raw_url in custom_urls {
+                let url = RelayUrl::from_str(raw_url)
+                    .map_err(|e| format!("Invalid custom relayUrl '{raw_url}': {e}"))?;
                 addr = addr.with_relay_url(url);
+            }
+        } else {
+            for raw_url in &data.relay_urls {
+                if let Ok(url) = RelayUrl::from_str(raw_url) {
+                    addr = addr.with_relay_url(url);
+                }
             }
         }
     }

@@ -1,10 +1,13 @@
+> [!NOTE]
+> **已归档（v1 历史文档）**：`plugins/harness-compare` 已归档至 `archive/v1/harness-compare/`。当前活跃基座规范请查阅 [SPEC.md](../SPEC.md) 与 [architecture.md](../architecture.md)。
+
 # 模型对比台（`@workbench/plugin-harness-compare`）基线与 UI 精简 Spec（SSOT）
 
 > **文档状态**：基线定稿 + M5 Phase C（C1 UI v2 + C2 P1/P2 收尾 + `#7.6` 实证）已全部落地（按 [TODO.md](../../TODO.md)）  
 > **总规范与台账**：[SPEC.md](../SPEC.md) · [TODO.md](../../TODO.md)  
 > **插件位置**：`plugins/harness-compare/`（已注册于 `workbench.yml`）  
-> **已归档原型**：[harness-compare-ui-v2.html](../archive/harness-compare-ui-v2.html)  
-> **历史红队快照**：[redteam-review-2026-12-03.md](../archive/redteam-review-2026-12-03.md)
+> **已归档原型**：[harness-compare-ui-v2.html](./harness-compare-ui-v2.html)  
+> **历史红队快照**：[redteam-review-2026-12-03.md](./redteam-review-2026-12-03.md)
 
 ---
 
@@ -98,7 +101,7 @@
 - **外露「统计」直达入口（6 入口方案）**：经用户最终拍板，顶栏采纳 **6 入口方案**——在保留简洁性的前提下于右侧直达外露 **`统计`** 按钮（一键打开 `StatsDrawer` 进行遥测、历史排行、人工裁决、Diff 与盲测揭晓），顶栏结构为 `历史 / + 新对比 ｜ 实验设置 / + 栏 (N) / 统计 / 更多 ▾`；`盲测模式` 与 `渠道与密钥管理` 保留在 `更多 ▾` 菜单内，菜单项移除误导性的 `↗` 箭头，窄屏抽屉长表单（如 `JSON Schema（严格校验）`）采用单列布局避免截断。
 
 #### 原型验收覆盖与源码侧待办跟踪
-- **原型侧已验收并归档（原 `docs/specs/prototypes/harness-compare-ui-v2.html` 已归档至 [docs/archive/harness-compare-ui-v2.html](../archive/harness-compare-ui-v2.html)）**：
+- **原型侧已验收并归档（原 `docs/specs/prototypes/harness-compare-ui-v2.html` 已归档至 [docs/archive/harness-compare-ui-v2.html](./harness-compare-ui-v2.html)）**：
   - **RT-07 / RT-08 / RT-25**：已逐字内联宿主 `tokens.css` / `base.css` 与 `.dsh-*` 原语、切换 `body[data-ds-dark-theme]` 确保亮/暗对比度 `>= 4.5:1`，盲测弹窗零模型名泄露。
   - **RT-27**：已补齐 5 种状态流完整交互（空态回显实验约束、运行态抽屉只读锁/`Thoughts`/单栏中止、完成与盲测态模型下拉/单栏覆写禁用/删栏/合规徽标/揭晓裁决、`无痕中` 徽标、步骤过滤、工具预设及 Schema / Markdown 编辑器）。
   - **RT-28（原型侧）**：已改 `.columns-grid` 为横向弹性滚动容器（支持 3–4 栏无折行裁切），并改为全视口遮罩抽屉避免遮挡发送区。
@@ -135,4 +138,4 @@
 | :--- | :--- | :--- |
 | **Slice 1 · 实验设置右侧抽屉化（✅ 已完成 · 关闭 RT-29 及 RT-24/25/28 Slice 1 对应项）** | 1. **联动范围**：已同步修改 `ExperimentControlPanel.vue`（拆出 `useExperimentPanelState.ts`，改用宿主 `--dsw-alias-*` / `.dsh-*` 原语，合入执行引擎、隔离模式、`cwd` 与 `role="dialog" aria-modal="true"`）、`CompareTopBar.vue`（移出引擎、隔离模式与 `cwd` 控件及原 `cwdInputRef`）与 `CompareArenaPage.vue`（抽屉互斥管理与全视口遮罩、Esc 监听）。<br>2. **`v-show` flush 陷阱修复（RT-24）**：抽屉使用 `v-show="experimentOpen"`，关闭抽屉（点击遮罩、关闭按钮、按 `Escape`、抽屉互斥切换）与发送前均显式调用 `experimentPanelRef.value?.flushPendingEdits()`（覆盖 `jsonSchema`、`markdownTemplate`、`sharedSystemPrompt` 及迁入抽屉的 `cwd` 草稿）。<br>3. **窄屏遮挡与无障碍（RT-28 / RT-29）**：`StatsDrawer` 在 `<= 1120px` / 嵌入态切为全视口遮罩抽屉避免遮挡底层发送/停止按钮，全抽屉/弹层/浮层补齐 `Escape` 关闭、全视口遮罩、`role="dialog" aria-modal="true"` 与焦点回归。<br>4. **必交测试更新（RT-24）**：已将 `batch2-regressions.spec.ts` Slice 1 选择器（及 `phase-a-p0-e2e.spec.ts` 对应锚点）迁移至稳定 `data-testid`，并新增 `ui-v2-slice1.spec.ts` 验证全链路。 | `pnpm --filter @workbench/plugin-harness-compare typecheck; pnpm --filter @workbench/plugin-harness-compare build; .\node_modules\.bin\vitest.cmd run plugins/harness-compare/test/batch2-regressions.spec.ts plugins/harness-compare/test/ui-v2-slice1.spec.ts` |
 | **Slice 2 · 顶栏极致瘦身（✅ 已完成 · 关闭 RT-30 及 RT-24/25 Slice 2 对应项）** | 1. 按已拍板的 **6 入口方案（RT-30）** 改造 `CompareTopBar.vue`（保留 `历史`、`新对比`、`实验设置`、`+ 栏 (N)`、`统计`、`更多 ▾`，无痕/盲测态左侧附轻徽标，将 `盲测模式`、`渠道与密钥管理`、`无痕`、`记忆`、`同步滚动`、`步骤过滤` 与导出收敛至 `更多 ▾` 菜单，移除 `↗` 箭头，全量复用 `.dsh-*` 与 `--dsw-alias-*`）。<br>2. `CompareArenaPage.vue` 联动关闭 `更多` 菜单并在从菜单打开渠道弹窗关闭后把焦点归还 `更多` 按钮；`ProviderManagerModal.vue`（`<=820px`）、`ExperimentControlPanel.vue`、`StatsVerdictTab.vue` 保障 780px 抽屉/弹窗长表单单列无截断。<br>3. 已将 `batch1-regressions.spec.ts`、`batch2-regressions.spec.ts`、`phase-a-p0-e2e.spec.ts`、`ui-v2-slice1.spec.ts` 迁移至稳定 `data-testid` 与 `更多` 菜单交互路径，并新增 `ui-v2-slice2.spec.ts` 实测闭环。 | `pnpm run typecheck; pnpm run build; pnpm run test` |
-| **Slice 3 · 对话极简风对比栏与原型归档（✅ 已完成 · 关闭 RT-24 / RT-25 / RT-28）** | 1. **联动范围**：`CompareColumn.vue` 栏头收敛为 1 行极简结构（移除 `.hc-col-meta` 次级行，保留模型下拉/盲测标签、`栏 A/B` 重复消歧、Token/耗时与状态微标、`hc-col-param-adapt-badge` 及中止/覆写/删栏操作）；`ColumnTurnResponse.vue` 将工具调用默认折叠为 1 行摘要胶囊 `hc-tool-capsule`（点击原地展开入参与结果明细）；`ColumnOverrideBox.vue` 防止 `Escape` 与卸载重复提交；`CompareArenaPage.vue` 接入覆写盒 `Escape` 关闭（含未失焦 `systemPrompt` 草稿落盘与焦点回归）；`CompareComposer.vue` 移除 `sticky bottom: 12px` 避免遮挡 3–4 栏横向滚动条。<br>2. **原生复用与对比度（RT-25）**：栏头操作改用 `.dsh-btn .dsh-btn-sm` 原语，次要文本改用 `--dsw-alias-text-secondary`，零平行令牌。<br>3. **测试与原型归档（RT-24 / RT-28）**：已将 `batch2-regressions.spec.ts` 栏头/流式/覆写选择器迁移至 `data-testid`，新增 `ui-v2-slice3.spec.ts` 验证 780px 4 栏横向弹性滚动不折行不重叠、胶囊折叠与 `Escape` 闭环，并将终审原型归档至 [docs/archive/harness-compare-ui-v2.html](../archive/harness-compare-ui-v2.html)。 | `pnpm run typecheck; pnpm run build; pnpm run test` |
+| **Slice 3 · 对话极简风对比栏与原型归档（✅ 已完成 · 关闭 RT-24 / RT-25 / RT-28）** | 1. **联动范围**：`CompareColumn.vue` 栏头收敛为 1 行极简结构（移除 `.hc-col-meta` 次级行，保留模型下拉/盲测标签、`栏 A/B` 重复消歧、Token/耗时与状态微标、`hc-col-param-adapt-badge` 及中止/覆写/删栏操作）；`ColumnTurnResponse.vue` 将工具调用默认折叠为 1 行摘要胶囊 `hc-tool-capsule`（点击原地展开入参与结果明细）；`ColumnOverrideBox.vue` 防止 `Escape` 与卸载重复提交；`CompareArenaPage.vue` 接入覆写盒 `Escape` 关闭（含未失焦 `systemPrompt` 草稿落盘与焦点回归）；`CompareComposer.vue` 移除 `sticky bottom: 12px` 避免遮挡 3–4 栏横向滚动条。<br>2. **原生复用与对比度（RT-25）**：栏头操作改用 `.dsh-btn .dsh-btn-sm` 原语，次要文本改用 `--dsw-alias-text-secondary`，零平行令牌。<br>3. **测试与原型归档（RT-24 / RT-28）**：已将 `batch2-regressions.spec.ts` 栏头/流式/覆写选择器迁移至 `data-testid`，新增 `ui-v2-slice3.spec.ts` 验证 780px 4 栏横向弹性滚动不折行不重叠、胶囊折叠与 `Escape` 闭环，并将终审原型归档至 [docs/archive/harness-compare-ui-v2.html](./harness-compare-ui-v2.html)。 | `pnpm run typecheck; pnpm run build; pnpm run test` |

@@ -10,8 +10,29 @@ export type AccessAction =
   | `event:${string}`
   | `stream:${string}`
 
+export const DEFAULT_TENANT_ID = 'default' as const
+
+/**
+ * Normalizes a tenant identifier. Missing or blank values map to `DEFAULT_TENANT_ID`.
+ * Rejects NUL bytes and ASCII control characters to prevent scoped key injection.
+ */
+export function normalizeTenantId(tenantId?: string): string {
+  if (tenantId === undefined) return DEFAULT_TENANT_ID
+  const trimmed = tenantId.trim()
+  if (trimmed.length === 0) return DEFAULT_TENANT_ID
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const code = trimmed.charCodeAt(i)
+    if (code < 0x20 || code === 0x7f) {
+      throw new Error('INVALID_TENANT_ID: tenantId must not contain control characters')
+    }
+  }
+  return trimmed
+}
+
 export interface AccessRule {
   nodeId: string
+  /** Optional tenant scope for this rule (defaults to `DEFAULT_TENANT_ID`). */
+  tenantId?: string
   /**
    * Explicit allowed actions. Supports exact match (e.g. "rpc:demo.echo")
    * or single trailing segment wildcard ("rpc:demo.*", "rpc:demo/*").
@@ -31,6 +52,10 @@ export interface AccessPolicy {
 export interface AccessPrincipal {
   nodeId: string
   trustTier: TrustTier
+  /** Optional tenant scope bound by the gateway (defaults to `DEFAULT_TENANT_ID`). */
+  tenantId?: string
+  /** Cryptographically verified peer EndpointId when connected via iroh. */
+  peerEndpointId?: string
 }
 
 export type AccessDecision =
@@ -45,6 +70,8 @@ export interface GuardContext {
   principal: AccessPrincipal
   action: AccessAction
   targetNodeId?: string
+  /** Target resource tenant scope when checking cross-tenant isolation. */
+  targetTenantId?: string
   params?: unknown
 }
 
@@ -93,8 +120,10 @@ export function evaluateAccess(
   }
 
   const allowWildcardAll = Boolean(policy.allowWildcardAll)
+  const principalTenant = normalizeTenantId(principal.tenantId)
   for (const rule of policy.rules) {
     if (rule.nodeId !== principal.nodeId) continue
+    if (normalizeTenantId(rule.tenantId) !== principalTenant) continue
     for (const pat of rule.allowActions) {
       if (matchActionPattern(pat, action, allowWildcardAll)) {
         return { kind: 'allow' }
@@ -113,6 +142,7 @@ export function isAgentToolAllowed(
   policy: AccessPolicy | undefined,
   nodeId: string,
   cap: CapabilityDescriptor,
+  tenantId?: string,
 ): boolean {
   if (cap.kind !== 'command' || cap.exposeToAgent !== true) {
     return false
@@ -122,8 +152,10 @@ export function isAgentToolAllowed(
   }
 
   const allowWildcardAll = Boolean(policy.allowWildcardAll)
+  const targetTenant = normalizeTenantId(tenantId)
   for (const rule of policy.rules) {
     if (rule.nodeId !== nodeId) continue
+    if (normalizeTenantId(rule.tenantId) !== targetTenant) continue
     if (!Array.isArray(rule.allowAgentTools)) continue
     for (const pat of rule.allowAgentTools) {
       if (matchActionPattern(pat, cap.id, allowWildcardAll)) {
@@ -132,6 +164,25 @@ export function isAgentToolAllowed(
     }
   }
   return false
+}
+
+/**
+ * Monotonic guard enforcing strict tenant isolation.
+ * Un-scoped `owner-inproc` callers abstain; any tenant mismatch is hard-denied.
+ */
+export function createTenantIsolationGuard(): MonotonicGuard {
+  return (req: GuardContext): GuardDecision => {
+    if (req.targetTenantId === undefined) {
+      return { kind: 'abstain' }
+    }
+    if (req.principal.trustTier === 'owner-inproc' && req.principal.tenantId === undefined) {
+      return { kind: 'abstain' }
+    }
+    if (normalizeTenantId(req.principal.tenantId) !== normalizeTenantId(req.targetTenantId)) {
+      return { kind: 'deny', reason: 'cross-tenant-forbidden' }
+    }
+    return { kind: 'abstain' }
+  }
 }
 
 /**

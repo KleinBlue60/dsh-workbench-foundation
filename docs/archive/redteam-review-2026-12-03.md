@@ -1,7 +1,7 @@
 # 工作台基座 & 模型对比台只读红队复核报告
 
 > **归档说明**：本文档为 **2026-12-03 Slice 1 之前的历史时点红队审查快照（`RT-01`–`RT-38`，共 38 项）**，仅作历史溯源留存。其中部分条目已在 Slice 1 修复、消解或通过原型重修关闭。  
-> **实时状态与排期请查阅**：总台账 [TODO.md](../../TODO.md) · 宿主基线 [host-workbench-baseline.md](../specs/host-workbench-baseline.md) · 对比台基线 [harness-compare-baseline.md](../specs/harness-compare-baseline.md)
+> **实时状态与排期请查阅**：总台账 [TODO.md](../../TODO.md) · 宿主基线（已归档） [host-workbench-baseline.md](./host-workbench-baseline.md) · 对比台基线（已归档） [harness-compare-baseline.md](./harness-compare-baseline.md)
 
 > **审查范围**：`docs/specs/host-workbench-baseline.md`、`docs/specs/harness-compare-baseline.md`、`docs/specs/prototypes/harness-compare-ui-v2.html`，以及 `packages/kernel`、`packages/web`、`packages/dsh-bridge`、`packages/client-sdk`、`packages/shared`、`plugins/harness-compare`。  
 > **复核来源**：`host-redteam`（`#6`）、`compare-redteam`（`#7`）、`ux-redteam`（`#8`）全量发现逐条代码/原型复核。  

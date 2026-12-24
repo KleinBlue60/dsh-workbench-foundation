@@ -1,6 +1,7 @@
 import {
   evaluateAccess,
   isAgentToolAllowed,
+  normalizeTenantId,
   type AccessPrincipal,
   type CapabilityDescriptor,
 } from '@workbench/protocol'
@@ -75,11 +76,12 @@ export class DshToolBridge {
     capability: CapabilityDescriptor
   }> {
     const policy = this.bus.getPolicy()
+    const agentTenantId = normalizeTenantId(this.agentPrincipal.tenantId)
     const items: Array<{ toolName: string; nodeId: string; capability: CapabilityDescriptor }> = []
 
-    for (const node of this.bus.listNodes()) {
+    for (const node of this.bus.listNodes(agentTenantId)) {
       for (const cap of node.manifest.provides) {
-        if (!isAgentToolAllowed(policy, node.manifest.nodeId, cap)) continue
+        if (!isAgentToolAllowed(policy, node.manifest.nodeId, cap, agentTenantId)) continue
         if (evaluateAccess(policy, this.agentPrincipal, `rpc:${cap.id}`).kind !== 'allow') continue
         items.push({
           toolName: `device__${sanitizeToolSegment(node.manifest.nodeId)}__${sanitizeToolSegment(cap.id)}`,
@@ -106,7 +108,14 @@ export class DshToolBridge {
           },
           execute: async (args) => {
             this.assertAgentToolStillAllowed(item.nodeId, item.capability.id)
-            return this.bus.invoke(item.nodeId, item.capability.id, args, this.agentPrincipal)
+            return this.bus.invoke(
+              item.nodeId,
+              item.capability.id,
+              args,
+              this.agentPrincipal,
+              undefined,
+              normalizeTenantId(this.agentPrincipal.tenantId),
+            )
           },
         })
         this.disposers.push(dispose)
@@ -170,7 +179,14 @@ export class DshToolBridge {
           throw new Error('INVALID_ARGS: nodeId and method are required')
         }
         this.assertAgentToolStillAllowed(args.nodeId, args.method)
-        return this.bus.invoke(args.nodeId, args.method, args.params, this.agentPrincipal)
+        return this.bus.invoke(
+          args.nodeId,
+          args.method,
+          args.params,
+          this.agentPrincipal,
+          undefined,
+          normalizeTenantId(this.agentPrincipal.tenantId),
+        )
       },
     })
 
@@ -178,9 +194,10 @@ export class DshToolBridge {
   }
 
   private assertAgentToolStillAllowed(nodeId: string, method: string): void {
-    const manifest = this.bus.getNodeManifest(nodeId)
+    const agentTenantId = normalizeTenantId(this.agentPrincipal.tenantId)
+    const manifest = this.bus.getNodeManifest(nodeId, agentTenantId)
     const cap = manifest?.provides.find((c) => c.id === method)
-    if (!cap || !isAgentToolAllowed(this.bus.getPolicy(), nodeId, cap)) {
+    if (!cap || !isAgentToolAllowed(this.bus.getPolicy(), nodeId, cap, agentTenantId)) {
       throw new Error(`AGENT_TOOL_FORBIDDEN: ${nodeId}.${method}`)
     }
   }

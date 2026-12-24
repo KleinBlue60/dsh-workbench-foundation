@@ -9,7 +9,7 @@
 
 | 维度 | 基线规格 | 说明 |
 | :--- | :--- | :--- |
-| **运行时与包管理** | Node.js `>= 22.0.0`（兼容 DSH `0.3.0-rc.1` 内置 Node `24.22.3`）、pnpm `>= 9.0.0` | 原生 ESM（`"type": "module"`），Monorepo Workspace（`packages/*`） |
+| **运行时与包管理** | Node.js `>= 22.0.0`（兼容 DSH `0.3.0-rc.1` 内置 Node `24.22.3`）、pnpm `>= 9.0.0` | 原生 ESM（`"type": "module"`），Monorepo Workspace（`packages/*`、`nodes/*`、`plugins/*`） |
 | **语言与类型检查** | TypeScript `5.7+` | 严格模式 + `verbatimModuleSyntax`，全仓执行 `pnpm run typecheck` |
 | **宿主运行时** | DeepSeek Harness `0.3.0-rc.1+`（Cordis v4） | `dsh-gateway` 作为零外部 `dependencies` 的单文件 Bundle 挂载于 DSH 宿主 |
 | **测试框架** | Vitest `3+` + Python `3.12`（跨语言 E2E） | 覆盖协议单测、Node SDK、真实 `stdio` 子进程与真实 Python WS 节点 |
@@ -23,14 +23,22 @@ packages/protocol (零依赖叶子包，无 node:* / 无 DSH / 无传输库)
        ^
        ├────────── packages/node-sdk (DeviceNode + StdioTransport + WsClientTransport)
        │                  ^
+       │                  └── nodes/android-adb (真实 Android 手机 ADB 原子节点)
+       ├────────── packages/transport-iroh (原生 Rust iroh 跨网加密传输与 tcp-tunnel/v1)
+       │                  ^
        └────────── packages/dsh-gateway (DSH 0.3.0 Cordis Bundle，esbuild 打包)
+
+plugins/dsh-task-board (顶层独立任务看板插件；packages/* 与 nodes/* 对其零反向依赖)
 ```
 
 | 包路径 | 包名 | 职责定位 | 硬性约束 |
 | :--- | :--- | :--- | :--- |
 | `packages/protocol` | `@workbench/protocol` | 零依赖协议叶子层 | 禁止导入 `@workbench/*`、`cordis`、`@deepseek-ai/*`、`ws`、`node:*`、`vue`、`react`、`hono` |
 | `packages/node-sdk` | `@workbench/node-sdk` | 通用设备 / 原子节点 SDK | 禁止导入 `@workbench/dsh-gateway`、`cordis`、`@deepseek-ai/*` 或 UI 框架 |
+| `packages/transport-iroh` | `@workbench/transport-iroh` | 原生 Rust `iroh` 跨网加密传输与隧道 | 供 `dsh-gateway` 与远程节点复用，禁止反向依赖 `dsh-gateway` 或 `plugins/*` |
 | `packages/dsh-gateway` | `@workbench/dsh-gateway` | DSH 0.3.0 插件网关 | `package.json` 必须满足 `engines.dsh: "^0.3.0-rc.1"` 与 `dependencies: {}`；禁止引入 `hono`、`vue`、`node:sqlite` |
+| `nodes/android-adb` | `@workbench/node-android-adb` | Android ADB 真实设备原子节点 | 基于 `@workbench/node-sdk`，禁止反向依赖 `dsh-gateway` 或 `plugins/*` |
+| `plugins/dsh-task-board` | `@workbench/dsh-task-board` | DSH 任务看板插件（原生事件流 + 标准 MCP/HTTP/SSE） | `package.json` 必须满足 `engines.dsh: "^0.3.0-rc.1"` 与 `dependencies: {}`；禁止 `packages/*`、`nodes/*` 反向依赖 |
 
 上述规则由 [scripts/check-arch.mjs](../scripts/check-arch.mjs) 与 [.devflow/config.json](../.devflow/config.json) 强制校验（`pnpm run check:arch`），并强制单文件 `<= 800` 行及生产代码零 `@ts-ignore` / `@ts-expect-error` / `@ts-nocheck`。
 

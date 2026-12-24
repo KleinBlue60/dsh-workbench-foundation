@@ -7,11 +7,13 @@ import {
 } from '@workbench/protocol'
 import {
   loadNativeIroh,
+  type IrohRelayMode,
   type NativeIrohServerInstance,
   type NativeServerEvent,
 } from './native-loader.js'
 import {
   DEFAULT_IROH_ALPN,
+  TCP_TUNNEL_ALPN,
   loadOrCreateSecretKeyHex,
   normalizeEndpointId,
 } from './ticket.js'
@@ -29,14 +31,24 @@ function truncateCloseReason(reason: string): string {
   return buf.subarray(0, end).toString('utf8')
 }
 
+export interface IrohServerTunnelOptions {
+  enabled?: boolean
+  alpn?: string
+  maxStreamsPerPeer?: number
+  idleTimeoutMs?: number
+  peerTargets?: Record<string, number>
+}
+
 export interface IrohServerEndpointOptions {
   secretKeyHex?: string
   secretKeyPath?: string
   alpn?: string
-  relayMode?: 'default' | 'disabled'
+  relayMode?: IrohRelayMode
+  relayUrls?: string[]
   allowedPeerIds?: string[]
   allowAnyPeer?: boolean
   maxFrameBytes?: number
+  tunnel?: IrohServerTunnelOptions
 }
 
 export class IrohServerTransportChannel implements TransportChannel {
@@ -174,6 +186,7 @@ export class IrohServerEndpoint implements TransportEndpoint {
   private native?: NativeIrohServerInstance
   private _endpointId = ''
   private _ticket = ''
+  private _tunnelTicket?: string
   private startPromise?: Promise<void>
   private lifecycleEpoch = 0
 
@@ -191,6 +204,10 @@ export class IrohServerEndpoint implements TransportEndpoint {
     return this._ticket
   }
 
+  get tunnelTicket(): string | undefined {
+    return this._tunnelTicket
+  }
+
   onChannel(handler: (channel: IrohServerTransportChannel) => void): () => void {
     this.channelHandlers.add(handler)
     return () => {
@@ -205,13 +222,26 @@ export class IrohServerEndpoint implements TransportEndpoint {
     const myEpoch = ++this.lifecycleEpoch
     const run = (async () => {
       const { NativeIrohServer } = loadNativeIroh()
+      const tunnelOpts = this.options.tunnel
+      const peerTunnelTargets = tunnelOpts?.peerTargets
+        ? Object.entries(tunnelOpts.peerTargets).map(([endpointId, targetPort]) => ({
+            endpointId: normalizeEndpointId(endpointId),
+            targetPort,
+          }))
+        : undefined
       const native = new NativeIrohServer({
         secretKeyHex: this.secretKeyHex,
         alpn: this.options.alpn ?? DEFAULT_IROH_ALPN,
         relayMode: this.options.relayMode ?? 'default',
+        relayUrls: this.options.relayUrls,
         allowedPeerIds: this.options.allowedPeerIds?.map(normalizeEndpointId),
         allowAnyPeer: this.options.allowAnyPeer ?? false,
         maxFrameBytes: this.options.maxFrameBytes ?? DEFAULT_MAX_FRAME_BYTES,
+        tunnelEnabled: tunnelOpts?.enabled ?? false,
+        tunnelAlpn: tunnelOpts?.alpn ?? TCP_TUNNEL_ALPN,
+        tunnelMaxStreamsPerPeer: tunnelOpts?.maxStreamsPerPeer,
+        tunnelIdleTimeoutMs: tunnelOpts?.idleTimeoutMs,
+        peerTunnelTargets,
       })
 
       native.setEventHandler((event) => {
@@ -227,6 +257,7 @@ export class IrohServerEndpoint implements TransportEndpoint {
       this.native = native
       this._endpointId = info.endpointId
       this._ticket = info.ticket
+      this._tunnelTicket = info.tunnelTicket ?? undefined
     })()
 
     this.startPromise = run
@@ -286,6 +317,30 @@ export class IrohServerEndpoint implements TransportEndpoint {
   async listAllowedPeers(): Promise<string[]> {
     if (!this.native) throw new Error('IrohServerEndpoint is not started')
     return this.native.listAllowedPeers()
+  }
+
+  async setPeerTunnelTarget(endpointId: string, targetPort: number): Promise<void> {
+    if (!this.native) throw new Error('IrohServerEndpoint is not started')
+    if (!Number.isInteger(targetPort) || targetPort < 1 || targetPort > 65535) {
+      throw new Error(`INVALID_TUNNEL_PORT: port must be an integer in 1..65535, got ${targetPort}`)
+    }
+    await this.native.setPeerTunnelTarget(normalizeEndpointId(endpointId), targetPort)
+  }
+
+  async clearPeerTunnelTarget(endpointId: string): Promise<void> {
+    if (!this.native) throw new Error('IrohServerEndpoint is not started')
+    await this.native.clearPeerTunnelTarget(normalizeEndpointId(endpointId))
+  }
+
+  async getPeerTunnelTarget(endpointId: string): Promise<number | undefined> {
+    if (!this.native) throw new Error('IrohServerEndpoint is not started')
+    const val = await this.native.getPeerTunnelTarget(normalizeEndpointId(endpointId))
+    return typeof val === 'number' ? val : undefined
+  }
+
+  async getActiveTunnelStreamCount(endpointId: string): Promise<number> {
+    if (!this.native) throw new Error('IrohServerEndpoint is not started')
+    return this.native.getActiveTunnelStreamCount(normalizeEndpointId(endpointId))
   }
 
   async stop(): Promise<void> {

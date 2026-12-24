@@ -1,11 +1,14 @@
+> [!NOTE]
+> **已归档（v1 历史计划）**：本文记录 v1 Stage 1A/1B 实施计划（已完结，目标包已在 v2 移除）。当前活跃基座规范请查阅 [SPEC.md](../SPEC.md) 与 [architecture.md](../architecture.md)。
+
 # 工作台基座 · 超薄重构与单机多会话/多 Harness 一期实施计划（SSOT）
 
 > **日期**：2026-12-06（2026-12-07 同步进度）  
 > **计划状态**：定稿 · **Slice 1 已验收完成（2026-12-06）**；按 [TODO.md](../../TODO.md) 排期先完成 Phase A（对比台 P0 止血 `RT-04`/`05`/`06`），随后依次推进 Slice 2–4（一期聚焦单机多会话与多 Harness 交流，手机端另开会话专研，终局将 2.1 内核底座替换为 Rust Sidecar）  
 > **总规范入口**：[SPEC.md](../SPEC.md) · **实时台账**：[TODO.md](../../TODO.md)  
-> **架构 SSOT**：[workbench-atom-canvas-spec.md](../specs/workbench-atom-canvas-spec.md)（v3.2）  
+> **架构 SSOT**：[workbench-atom-canvas-spec.md](./workbench-atom-canvas-spec.md)（v3.2）  
 > **设计宪法**：[DESIGN.md](../DESIGN.md)  
-> **宿主缺陷基线**：[host-workbench-baseline.md](../specs/host-workbench-baseline.md)
+> **宿主缺陷基线**：[host-workbench-baseline.md](./host-workbench-baseline.md)
 
 ---
 

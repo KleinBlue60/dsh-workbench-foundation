@@ -1,13 +1,15 @@
 mod framing;
 mod ticket;
+mod tunnel;
 
 use std::collections::{HashMap, HashSet};
+use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use iroh::endpoint::{presets, Connection};
-use iroh::{Endpoint, RelayMode};
+use iroh::{Endpoint, RelayMap, RelayMode, RelayUrl};
 use napi::bindgen_prelude::*;
 use napi::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
 use napi_derive::napi;
@@ -22,6 +24,10 @@ use crate::ticket::{
     decode_ticket, encode_ticket_from_addr, parse_secret_key_hex, ticket_to_endpoint_addr,
     DEFAULT_ALPN,
 };
+use crate::tunnel::{
+    handle_tunnel_connection, validate_tunnel_port, NativeTunnelTargetEntry, TunnelConnEntry,
+    TunnelServerState, DEFAULT_IDLE_TIMEOUT_MS, DEFAULT_MAX_STREAMS_PER_PEER, TCP_TUNNEL_ALPN,
+};
 
 #[napi(object)]
 #[derive(Debug, Clone)]
@@ -29,9 +35,15 @@ pub struct NativeServerOptions {
     pub secret_key_hex: String,
     pub alpn: Option<String>,
     pub relay_mode: Option<String>,
+    pub relay_urls: Option<Vec<String>>,
     pub allowed_peer_ids: Option<Vec<String>>,
     pub allow_any_peer: Option<bool>,
     pub max_frame_bytes: Option<u32>,
+    pub tunnel_enabled: Option<bool>,
+    pub tunnel_alpn: Option<String>,
+    pub tunnel_max_streams_per_peer: Option<u32>,
+    pub tunnel_idle_timeout_ms: Option<u32>,
+    pub peer_tunnel_targets: Option<Vec<NativeTunnelTargetEntry>>,
 }
 
 #[napi(object)]
@@ -39,6 +51,7 @@ pub struct NativeServerOptions {
 pub struct NativeServerInfo {
     pub endpoint_id: String,
     pub ticket: String,
+    pub tunnel_ticket: Option<String>,
 }
 
 #[napi(object)]
@@ -58,6 +71,7 @@ pub struct NativeClientOptions {
     pub secret_key_hex: String,
     pub ticket: String,
     pub relay_mode: Option<String>,
+    pub relay_urls: Option<Vec<String>>,
     pub max_frame_bytes: Option<u32>,
 }
 
@@ -119,14 +133,60 @@ type ClientTsfn = ThreadsafeFunction<
     true,
 >;
 
-fn normalize_peer_id(peer_id: &str) -> String {
+pub(crate) fn normalize_peer_id(peer_id: &str) -> String {
     peer_id.trim().to_lowercase()
 }
 
-fn is_relay_disabled(relay_mode: Option<&str>) -> Result<bool> {
+#[derive(Debug, Clone)]
+pub(crate) enum ParsedRelayMode {
+    Default,
+    Disabled,
+    Custom(Vec<String>),
+}
+
+pub(crate) fn parse_relay_mode(
+    relay_mode: Option<&str>,
+    relay_urls: Option<Vec<String>>,
+) -> Result<ParsedRelayMode> {
     match relay_mode.unwrap_or("default") {
-        "default" => Ok(false),
-        "disabled" => Ok(true),
+        "default" => Ok(ParsedRelayMode::Default),
+        "disabled" => {
+            if let Some(urls) = relay_urls {
+                if urls.iter().any(|u| !u.trim().is_empty()) {
+                    return Err(Error::from_reason(
+                        "relayUrls cannot be set when relayMode is 'disabled'",
+                    ));
+                }
+            }
+            Ok(ParsedRelayMode::Disabled)
+        }
+        "custom" => {
+            let raw_urls = relay_urls.unwrap_or_default();
+            if raw_urls.is_empty() {
+                return Err(Error::from_reason(
+                    "relayUrls must be a non-empty array when relayMode is 'custom'",
+                ));
+            }
+            let mut validated = Vec::with_capacity(raw_urls.len());
+            for raw in raw_urls {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(Error::from_reason("relayUrls entries must not be empty"));
+                }
+                if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+                    return Err(Error::from_reason(format!(
+                        "Invalid relayUrl scheme (expected http:// or https://): {trimmed}"
+                    )));
+                }
+                RelayUrl::from_str(trimmed)
+                    .map_err(|e| Error::from_reason(format!("Invalid relayUrl '{trimmed}': {e}")))?;
+                validated.push(trimmed.to_string());
+            }
+            RelayMap::try_from_iter(validated.iter().map(String::as_str)).map_err(|e| {
+                Error::from_reason(format!("Failed to construct custom RelayMap: {e}"))
+            })?;
+            Ok(ParsedRelayMode::Custom(validated))
+        }
         other => Err(Error::from_reason(format!("Unsupported relayMode: {other}"))),
     }
 }
@@ -165,25 +225,47 @@ async fn resolve_reader_close_reason(
     msg
 }
 
-async fn bind_endpoint(secret_key_hex: &str, alpns: Vec<Vec<u8>>, relay_disabled: bool) -> Result<Endpoint> {
+pub(crate) async fn bind_endpoint(
+    secret_key_hex: &str,
+    alpns: Vec<Vec<u8>>,
+    relay_mode: &ParsedRelayMode,
+) -> Result<Endpoint> {
     let secret_key = parse_secret_key_hex(secret_key_hex).map_err(Error::from_reason)?;
-    let endpoint = if relay_disabled {
-        Endpoint::builder(presets::Minimal)
+    let endpoint = match relay_mode {
+        ParsedRelayMode::Disabled => Endpoint::builder(presets::Minimal)
             .secret_key(secret_key)
             .relay_mode(RelayMode::Disabled)
             .alpns(alpns)
             .bind()
             .await
-            .map_err(|e| Error::from_reason(format!("Failed to bind local iroh endpoint: {e}")))?
-    } else {
-        let ep = Endpoint::builder(presets::N0)
-            .secret_key(secret_key)
-            .alpns(alpns)
-            .bind()
-            .await
-            .map_err(|e| Error::from_reason(format!("Failed to bind iroh endpoint: {e}")))?;
-        let _ = tokio::time::timeout(Duration::from_secs(5), ep.online()).await;
-        ep
+            .map_err(|e| Error::from_reason(format!("Failed to bind local iroh endpoint: {e}")))?,
+        ParsedRelayMode::Default => {
+            let ep = Endpoint::builder(presets::N0)
+                .secret_key(secret_key)
+                .alpns(alpns)
+                .bind()
+                .await
+                .map_err(|e| Error::from_reason(format!("Failed to bind iroh endpoint: {e}")))?;
+            let _ = tokio::time::timeout(Duration::from_secs(5), ep.online()).await;
+            ep
+        }
+        ParsedRelayMode::Custom(urls) => {
+            let relay_map =
+                RelayMap::try_from_iter(urls.iter().map(String::as_str)).map_err(|e| {
+                    Error::from_reason(format!("Failed to construct custom RelayMap: {e}"))
+                })?;
+            let ep = Endpoint::builder(presets::Minimal)
+                .secret_key(secret_key)
+                .relay_mode(RelayMode::Custom(relay_map))
+                .alpns(alpns)
+                .bind()
+                .await
+                .map_err(|e| {
+                    Error::from_reason(format!("Failed to bind custom-relay iroh endpoint: {e}"))
+                })?;
+            let _ = tokio::time::timeout(Duration::from_secs(5), ep.online()).await;
+            ep
+        }
     };
     Ok(endpoint)
 }
@@ -192,12 +274,13 @@ async fn bind_endpoint(secret_key_hex: &str, alpns: Vec<Vec<u8>>, relay_disabled
 pub struct NativeIrohServer {
     secret_key_hex: String,
     alpn: String,
-    relay_disabled: bool,
+    relay_mode: ParsedRelayMode,
     max_frame_bytes: usize,
     allow_any_peer: bool,
     allowed_peers: Arc<RwLock<HashSet<String>>>,
     pending_conns: Arc<RwLock<HashMap<u32, PendingConn>>>,
     active_conns: Arc<RwLock<HashMap<u32, ActiveConn>>>,
+    tunnel: TunnelServerState,
     endpoint: Arc<Mutex<Option<Endpoint>>>,
     accept_task: Arc<Mutex<Option<JoinHandle<()>>>>,
     callback: Arc<Mutex<Option<Arc<ServerTsfn>>>>,
@@ -209,7 +292,7 @@ pub struct NativeIrohServer {
 impl NativeIrohServer {
     #[napi(constructor)]
     pub fn new(options: NativeServerOptions) -> Result<Self> {
-        let relay_disabled = is_relay_disabled(options.relay_mode.as_deref())?;
+        let relay_mode = parse_relay_mode(options.relay_mode.as_deref(), options.relay_urls)?;
         let max_frame_bytes = options
             .max_frame_bytes
             .map(|n| n as usize)
@@ -228,15 +311,59 @@ impl NativeIrohServer {
             }
         }
 
+        let tunnel_enabled = options.tunnel_enabled.unwrap_or(false);
+        let tunnel_alpn = options
+            .tunnel_alpn
+            .unwrap_or_else(|| TCP_TUNNEL_ALPN.to_string());
+        let alpn = options.alpn.unwrap_or_else(|| DEFAULT_ALPN.to_string());
+        if tunnel_enabled && tunnel_alpn == alpn {
+            return Err(Error::from_reason(
+                "tunnelAlpn must be distinct from control alpn",
+            ));
+        }
+        let max_streams_per_peer = options
+            .tunnel_max_streams_per_peer
+            .unwrap_or(DEFAULT_MAX_STREAMS_PER_PEER) as usize;
+        if max_streams_per_peer == 0 {
+            return Err(Error::from_reason("tunnelMaxStreamsPerPeer must be > 0"));
+        }
+        let idle_timeout_ms = options
+            .tunnel_idle_timeout_ms
+            .map(|v| v as u64)
+            .unwrap_or(DEFAULT_IDLE_TIMEOUT_MS);
+        if idle_timeout_ms == 0 {
+            return Err(Error::from_reason("tunnelIdleTimeoutMs must be > 0"));
+        }
+        let mut initial_targets = HashMap::new();
+        if let Some(entries) = options.peer_tunnel_targets {
+            for entry in entries {
+                let norm = normalize_peer_id(&entry.endpoint_id);
+                if norm.is_empty() {
+                    return Err(Error::from_reason(
+                        "peerTunnelTargets endpointId must not be empty",
+                    ));
+                }
+                let port = validate_tunnel_port(entry.target_port)?;
+                initial_targets.insert(norm, port);
+            }
+        }
+
         Ok(Self {
             secret_key_hex: options.secret_key_hex,
-            alpn: options.alpn.unwrap_or_else(|| DEFAULT_ALPN.to_string()),
-            relay_disabled,
+            alpn,
+            relay_mode,
             max_frame_bytes,
             allow_any_peer: options.allow_any_peer.unwrap_or(false),
             allowed_peers: Arc::new(RwLock::new(initial_peers)),
             pending_conns: Arc::new(RwLock::new(HashMap::new())),
             active_conns: Arc::new(RwLock::new(HashMap::new())),
+            tunnel: TunnelServerState::new(
+                tunnel_enabled,
+                tunnel_alpn,
+                max_streams_per_peer,
+                Duration::from_millis(idle_timeout_ms),
+                initial_targets,
+            ),
             endpoint: Arc::new(Mutex::new(None)),
             accept_task: Arc::new(Mutex::new(None)),
             callback: Arc::new(Mutex::new(None)),
@@ -272,16 +399,20 @@ impl NativeIrohServer {
         };
 
         self.stopping.store(false, Ordering::SeqCst);
-        let endpoint = bind_endpoint(
-            &self.secret_key_hex,
-            vec![self.alpn.as_bytes().to_vec()],
-            self.relay_disabled,
-        )
-        .await?;
+        let mut alpns = vec![self.alpn.as_bytes().to_vec()];
+        if self.tunnel.enabled {
+            alpns.push(self.tunnel.alpn.as_bytes().to_vec());
+        }
+        let endpoint = bind_endpoint(&self.secret_key_hex, alpns, &self.relay_mode).await?;
 
         let addr = endpoint.addr();
         let endpoint_id = addr.id.to_string().to_lowercase();
         let ticket = encode_ticket_from_addr(&addr, &self.alpn).map_err(Error::from_reason)?;
+        let tunnel_ticket = if self.tunnel.enabled {
+            Some(encode_ticket_from_addr(&addr, &self.tunnel.alpn).map_err(Error::from_reason)?)
+        } else {
+            None
+        };
 
         {
             let mut ep_guard = self.endpoint.lock().await;
@@ -299,6 +430,7 @@ impl NativeIrohServer {
         let allow_any_peer = self.allow_any_peer;
         let pending_conns = self.pending_conns.clone();
         let active_conns = self.active_conns.clone();
+        let tunnel_state = self.tunnel.clone_shared();
         let next_conn_id = self.next_conn_id.clone();
         let stopping = self.stopping.clone();
         let max_frame_bytes = self.max_frame_bytes;
@@ -311,6 +443,7 @@ impl NativeIrohServer {
                 let allowed_peers = allowed_peers.clone();
                 let pending_conns = pending_conns.clone();
                 let active_conns = active_conns.clone();
+                let tunnel_state = tunnel_state.clone_shared();
                 let next_conn_id = next_conn_id.clone();
                 let stopping = stopping.clone();
                 let tsfn = tsfn.clone();
@@ -323,6 +456,20 @@ impl NativeIrohServer {
 
                     let remote_id = conn.remote_id().to_string().to_lowercase();
                     let conn_id = next_conn_id.fetch_add(1, Ordering::Relaxed);
+
+                    if tunnel_state.enabled && conn.alpn() == tunnel_state.alpn.as_bytes() {
+                        handle_tunnel_connection(
+                            conn,
+                            conn_id,
+                            remote_id,
+                            allow_any_peer,
+                            allowed_peers,
+                            stopping,
+                            tunnel_state,
+                        )
+                        .await;
+                        return;
+                    }
 
                     // Phase 1: Atomically check allowlist & register as pending BEFORE accept_bi()
                     // Strict lock order: allowed_peers -> pending_conns -> active_conns
@@ -497,6 +644,7 @@ impl NativeIrohServer {
         Ok(NativeServerInfo {
             endpoint_id,
             ticket,
+            tunnel_ticket,
         })
     }
 
@@ -511,14 +659,114 @@ impl NativeIrohServer {
     }
 
     #[napi]
+    pub async fn set_peer_tunnel_target(&self, endpoint_id: String, target_port: u32) -> Result<()> {
+        let norm = normalize_peer_id(&endpoint_id);
+        if norm.is_empty() {
+            return Err(Error::from_reason("endpointId must not be empty"));
+        }
+        let port = validate_tunnel_port(target_port)?;
+        let mut tunnel_to_close: Vec<TunnelConnEntry> = Vec::new();
+        let mut handles_to_abort = Vec::new();
+        {
+            let mut targets = self.tunnel.peer_targets.write().await;
+            let prev = targets.insert(norm.clone(), port);
+            if prev.is_some() && prev != Some(port) {
+                let mut tconns = self.tunnel.conns.write().await;
+                let ids: Vec<u32> = tconns
+                    .iter()
+                    .filter(|(_, c)| c.remote_id == norm)
+                    .map(|(id, _)| *id)
+                    .collect();
+                for id in ids {
+                    if let Some(entry) = tconns.remove(&id) {
+                        tunnel_to_close.push(entry);
+                    }
+                }
+                handles_to_abort = self.tunnel.abort_peer_streams(&norm);
+            }
+        }
+        for entry in &tunnel_to_close {
+            if entry.conn.close_reason().is_none() {
+                entry
+                    .conn
+                    .close(CLOSE_CODE_FORBIDDEN.into(), b"TUNNEL_TARGET_CHANGED");
+            }
+        }
+        for h in handles_to_abort {
+            h.abort();
+        }
+        Ok(())
+    }
+
+    #[napi]
+    pub async fn clear_peer_tunnel_target(&self, endpoint_id: String) -> Result<()> {
+        let norm = normalize_peer_id(&endpoint_id);
+        let mut tunnel_to_close: Vec<TunnelConnEntry> = Vec::new();
+        let handles_to_abort;
+        {
+            let mut targets = self.tunnel.peer_targets.write().await;
+            targets.remove(&norm);
+            let mut tconns = self.tunnel.conns.write().await;
+            let ids: Vec<u32> = tconns
+                .iter()
+                .filter(|(_, c)| c.remote_id == norm)
+                .map(|(id, _)| *id)
+                .collect();
+            for id in ids {
+                if let Some(entry) = tconns.remove(&id) {
+                    tunnel_to_close.push(entry);
+                }
+            }
+            handles_to_abort = self.tunnel.abort_peer_streams(&norm);
+        }
+        for entry in &tunnel_to_close {
+            if entry.conn.close_reason().is_none() {
+                entry
+                    .conn
+                    .close(CLOSE_CODE_FORBIDDEN.into(), b"TUNNEL_TARGET_REVOKED");
+            }
+        }
+        for h in handles_to_abort {
+            h.abort();
+        }
+        Ok(())
+    }
+
+    #[napi]
+    pub async fn get_peer_tunnel_target(&self, endpoint_id: String) -> Result<Option<u32>> {
+        let norm = normalize_peer_id(&endpoint_id);
+        Ok(self
+            .tunnel
+            .peer_targets
+            .read()
+            .await
+            .get(&norm)
+            .copied()
+            .map(|p| p as u32))
+    }
+
+    #[napi]
+    pub async fn get_active_tunnel_stream_count(&self, endpoint_id: String) -> Result<u32> {
+        let norm = normalize_peer_id(&endpoint_id);
+        Ok(self.tunnel.active_stream_count(&norm) as u32)
+    }
+
+    #[napi]
     pub async fn revoke_peer(&self, endpoint_id: String) -> Result<()> {
         let norm = normalize_peer_id(&endpoint_id);
         let mut pending_to_close: Vec<PendingConn> = Vec::new();
         let mut active_to_close: Vec<ActiveConn> = Vec::new();
+        let mut tunnel_to_close: Vec<TunnelConnEntry> = Vec::new();
+        let handles_to_abort;
         {
-            // Strict lock order: allowed_peers -> pending_conns -> active_conns
+            // Strict lock order: allowed_peers -> peer_targets -> pending_conns -> active_conns -> tunnel.conns -> tunnel.streams_state
             let mut allowed = self.allowed_peers.write().await;
             allowed.remove(&norm);
+
+            {
+                let mut targets = self.tunnel.peer_targets.write().await;
+                targets.remove(&norm);
+            }
 
             {
                 let mut pending = self.pending_conns.write().await;
@@ -547,6 +795,21 @@ impl NativeIrohServer {
                     }
                 }
             }
+
+            {
+                let mut tconns = self.tunnel.conns.write().await;
+                let tunnel_ids: Vec<u32> = tconns
+                    .iter()
+                    .filter(|(_, c)| c.remote_id == norm)
+                    .map(|(id, _)| *id)
+                    .collect();
+                for id in tunnel_ids {
+                    if let Some(entry) = tconns.remove(&id) {
+                        tunnel_to_close.push(entry);
+                    }
+                }
+                handles_to_abort = self.tunnel.abort_peer_streams(&norm);
+            }
         }
         // Close QUIC connections BEFORE dropping send_tx so peers see PEER_REVOKED immediately
         for entry in &pending_to_close {
@@ -559,8 +822,17 @@ impl NativeIrohServer {
                 entry.conn.close(CLOSE_CODE_FORBIDDEN.into(), b"PEER_REVOKED");
             }
         }
+        for entry in &tunnel_to_close {
+            if entry.conn.close_reason().is_none() {
+                entry.conn.close(CLOSE_CODE_FORBIDDEN.into(), b"PEER_REVOKED");
+            }
+        }
+        for h in handles_to_abort {
+            h.abort();
+        }
         drop(pending_to_close);
         drop(active_to_close);
+        drop(tunnel_to_close);
         Ok(())
     }
 
@@ -662,6 +934,27 @@ impl NativeIrohServer {
         }
         drop(conns);
 
+        let tunnel_conns: Vec<TunnelConnEntry> = self
+            .tunnel
+            .conns
+            .write()
+            .await
+            .drain()
+            .map(|(_, v)| v)
+            .collect();
+        let handles_to_abort = self.tunnel.abort_all_streams();
+        for entry in &tunnel_conns {
+            if entry.conn.close_reason().is_none() {
+                entry
+                    .conn
+                    .close(CLOSE_CODE_GOING_AWAY.into(), b"SERVER_STOPPED");
+            }
+        }
+        for h in handles_to_abort {
+            h.abort();
+        }
+        drop(tunnel_conns);
+
         if let Some(ep) = self.endpoint.lock().await.take() {
             ep.close().await;
         }
@@ -675,7 +968,7 @@ impl NativeIrohServer {
 pub struct NativeIrohClient {
     secret_key_hex: String,
     ticket: String,
-    relay_disabled: bool,
+    relay_mode: ParsedRelayMode,
     max_frame_bytes: usize,
     callback: Arc<Mutex<Option<Arc<ClientTsfn>>>>,
     endpoint: Arc<Mutex<Option<Endpoint>>>,
@@ -690,7 +983,7 @@ pub struct NativeIrohClient {
 impl NativeIrohClient {
     #[napi(constructor)]
     pub fn new(options: NativeClientOptions) -> Result<Self> {
-        let relay_disabled = is_relay_disabled(options.relay_mode.as_deref())?;
+        let relay_mode = parse_relay_mode(options.relay_mode.as_deref(), options.relay_urls)?;
         let max_frame_bytes = options
             .max_frame_bytes
             .map(|n| n as usize)
@@ -701,7 +994,7 @@ impl NativeIrohClient {
         Ok(Self {
             secret_key_hex: options.secret_key_hex,
             ticket: options.ticket,
-            relay_disabled,
+            relay_mode,
             max_frame_bytes,
             callback: Arc::new(Mutex::new(None)),
             endpoint: Arc::new(Mutex::new(None)),
@@ -741,11 +1034,17 @@ impl NativeIrohClient {
         self.closing.store(false, Ordering::SeqCst);
 
         let ticket_data = decode_ticket(&self.ticket).map_err(Error::from_reason)?;
-        let (addr, alpn) = ticket_to_endpoint_addr(&ticket_data, self.relay_disabled)
+        let (relay_disabled, custom_relay_urls) = match &self.relay_mode {
+            ParsedRelayMode::Default => (false, None),
+            ParsedRelayMode::Disabled => (true, None),
+            ParsedRelayMode::Custom(urls) => (false, Some(urls.as_slice())),
+        };
+        let (addr, alpn) = ticket_to_endpoint_addr(&ticket_data, relay_disabled, custom_relay_urls)
             .map_err(Error::from_reason)?;
         let remote_endpoint_id = addr.id.to_string().to_lowercase();
 
-        let endpoint = bind_endpoint(&self.secret_key_hex, vec![alpn.clone()], self.relay_disabled).await?;
+        let endpoint =
+            bind_endpoint(&self.secret_key_hex, vec![alpn.clone()], &self.relay_mode).await?;
         if self.closing.load(Ordering::SeqCst) {
             endpoint.close().await;
             return Err(Error::from_reason("NativeIrohClient closed during connect"));
