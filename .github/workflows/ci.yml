@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Build, Arch Check, Typecheck & Test
+    runs-on: ubuntu-latest
+    env:
+      WORKBENCH_SKIP_NATIVE_REBUILD: "1"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache native transport-iroh addon
+        uses: actions/cache@v4
+        with:
+          path: packages/transport-iroh/dist/workbench-transport-iroh.linux-x64.node
+          key: iroh-native-linux-x64-${{ hashFiles('packages/transport-iroh/native/Cargo.toml', 'packages/transport-iroh/native/Cargo.lock', 'packages/transport-iroh/native/src/**') }}
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build workspace
+        run: pnpm run build
+
+      - name: Architecture & boundary gate
+        run: pnpm run check:arch
+
+      - name: Typecheck
+        run: pnpm run typecheck
+
+      - name: Test suite
+        run: pnpm run test

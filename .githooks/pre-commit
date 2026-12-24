@@ -1,0 +1,16 @@
+#!/usr/bin/env sh
+set -eu
+
+# Block accidentally staged secret/env files
+staged_secrets=$(git -c core.quotepath=false diff --cached --name-only --diff-filter=ACM | grep -E '(^|/)(\.env(\.[^/]+)?|.*\.(pem|key))$' | grep -Ev '(^|/)\.env(\.[^/]+)*\.(example|sample|template)$' || true)
+if [ -n "$staged_secrets" ]; then
+  echo "[pre-commit] Blocked: refusing to commit sensitive file(s):" >&2
+  printf '%s\n' "$staged_secrets" >&2
+  exit 1
+fi
+
+echo "[pre-commit] Running check:arch..."
+pnpm run check:arch
+
+echo "[pre-commit] Running typecheck..."
+pnpm run typecheck

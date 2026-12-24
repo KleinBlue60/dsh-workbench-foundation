@@ -1,0 +1,16 @@
+#!/usr/bin/env sh
+set -eu
+
+export WORKBENCH_SKIP_NATIVE_REBUILD="${WORKBENCH_SKIP_NATIVE_REBUILD:-1}"
+
+echo "[pre-push] Running build (WORKBENCH_SKIP_NATIVE_REBUILD=$WORKBENCH_SKIP_NATIVE_REBUILD)..."
+pnpm run build
+
+echo "[pre-push] Running check:arch..."
+pnpm run check:arch
+
+echo "[pre-push] Running typecheck..."
+pnpm run typecheck
+
+echo "[pre-push] Running test..."
+pnpm run test
