@@ -54,8 +54,10 @@ export class WsClientTransport implements TransportChannel {
 
   constructor(options: WsClientTransportOptions) {
     const parsedUrl = new URL(options.url)
-    if (parsedUrl.searchParams.has('token')) {
-      throw new Error('TOKEN_IN_QUERY_FORBIDDEN: pass authToken via options.authToken, not URL query')
+    for (const key of parsedUrl.searchParams.keys()) {
+      if (key.toLowerCase() === 'token') {
+        throw new Error('TOKEN_IN_QUERY_FORBIDDEN: pass authToken via options.authToken, not URL query')
+      }
     }
     this.url = options.url
     this.authToken = options.authToken
@@ -67,6 +69,14 @@ export class WsClientTransport implements TransportChannel {
 
   get negotiatedProtocol(): string | undefined {
     return this.ws?.protocol || undefined
+  }
+
+  get bufferedAmount(): number {
+    return this.ws?.bufferedAmount ?? 0
+  }
+
+  getBufferedBytes(): number {
+    return this.ws?.bufferedAmount ?? 0
   }
 
   async open(): Promise<void> {

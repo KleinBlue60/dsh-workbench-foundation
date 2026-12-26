@@ -288,6 +288,7 @@ export function createPhysicalSafetyGuard(config: PhysicalSafetyConfig = {}): Ph
     }
 
     let maxDisp = 0
+    let latestPrevAtMs = 0
     if (rule.workspaceEnvelope) {
       const coordSrc = isPlainObject(obj.pose) ? obj.pose : isPlainObject(obj.position) ? obj.position : obj
       const coords: Record<'x' | 'y' | 'z', number> = { x: 0, y: 0, z: 0 }
@@ -301,10 +302,10 @@ export function createPhysicalSafetyGuard(config: PhysicalSafetyConfig = {}): Ph
       const [px, py, pz] = ['x', 'y', 'z'].map((a) => getPreviousState(tenantId, nodeId, a))
       if (px && typeof px.value === 'number' && py && typeof py.value === 'number' && pz && typeof pz.value === 'number') {
         maxDisp = Math.hypot(coords.x - px.value, coords.y - py.value, coords.z - pz.value)
+        latestPrevAtMs = Math.max(latestPrevAtMs, px.atMs, py.atMs, pz.atMs)
       }
     }
 
-    let latestPrevAtMs = 0
     for (const [field, maxDelta] of Object.entries(rule.maxDeltaPerCall ?? {})) {
       if (!Object.prototype.hasOwnProperty.call(obj, field) || obj[field] === undefined) continue
       const prev = getPreviousState(tenantId, nodeId, field)
@@ -348,8 +349,14 @@ export function createPhysicalSafetyGuard(config: PhysicalSafetyConfig = {}): Ph
           return deny('PHYSICAL_BOUNDS_EXCEEDED: durationMs must be a positive finite number')
         }
         dtSec = obj.durationMs / 1000
-      } else if (latestPrevAtMs > 0 && nowMs > latestPrevAtMs) {
-        dtSec = (nowMs - latestPrevAtMs) / 1000
+      } else if (latestPrevAtMs > 0) {
+        if (nowMs <= latestPrevAtMs) {
+          if (maxDisp > 0) {
+            return deny('PHYSICAL_BOUNDS_EXCEEDED: zero or non-positive elapsed time for non-zero displacement')
+          }
+        } else {
+          dtSec = (nowMs - latestPrevAtMs) / 1000
+        }
       }
       if (maxDisp > 0 && dtSec !== undefined && dtSec > 0) {
         const impliedVel = maxDisp / dtSec

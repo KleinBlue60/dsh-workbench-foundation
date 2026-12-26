@@ -278,20 +278,71 @@ export function registerIrohPairingRoutes(
         return
       }
 
-      const label = typeof parsed.data.label === 'string' ? parsed.data.label : undefined
-      const tenantId = typeof parsed.data.tenantId === 'string' ? parsed.data.tenantId : undefined
+      if (parsed.data.label !== undefined && typeof parsed.data.label !== 'string') {
+        writeJson(res, 400, {
+          ok: false,
+          code: 'INVALID_LABEL',
+          error: 'label must be a string',
+        })
+        return
+      }
+      const label = parsed.data.label
+
+      if (
+        parsed.data.tenantId !== undefined &&
+        (typeof parsed.data.tenantId !== 'string' || parsed.data.tenantId.trim().length === 0)
+      ) {
+        writeJson(res, 400, {
+          ok: false,
+          code: 'INVALID_TENANT_ID',
+          error: 'tenantId must be a non-empty string',
+        })
+        return
+      }
+      const tenantId =
+        typeof parsed.data.tenantId === 'string' ? parsed.data.tenantId.trim() : undefined
+
+      if (
+        parsed.data.allowedNodeIds !== undefined &&
+        (!Array.isArray(parsed.data.allowedNodeIds) ||
+          !parsed.data.allowedNodeIds.every((x) => typeof x === 'string' && x.trim().length > 0))
+      ) {
+        writeJson(res, 400, {
+          ok: false,
+          code: 'INVALID_ALLOWED_NODE_IDS',
+          error: 'allowedNodeIds must be an array of non-empty strings',
+        })
+        return
+      }
       const allowedNodeIds = Array.isArray(parsed.data.allowedNodeIds)
-        ? parsed.data.allowedNodeIds.filter((x): x is string => typeof x === 'string')
+        ? (parsed.data.allowedNodeIds as string[]).map((x) => x.trim())
         : undefined
+
+      if (
+        parsed.data.tunnelTargetPort !== undefined &&
+        (typeof parsed.data.tunnelTargetPort !== 'number' ||
+          !Number.isInteger(parsed.data.tunnelTargetPort) ||
+          parsed.data.tunnelTargetPort < 1 ||
+          parsed.data.tunnelTargetPort > 65535)
+      ) {
+        writeJson(res, 400, {
+          ok: false,
+          code: 'INVALID_TUNNEL_PORT',
+          error: `tunnelTargetPort must be an integer in 1..65535, got ${String(parsed.data.tunnelTargetPort)}`,
+        })
+        return
+      }
       const tunnelTargetPort =
         typeof parsed.data.tunnelTargetPort === 'number' ? parsed.data.tunnelTargetPort : undefined
 
+      let allowedOnController = false
       if (irohController) {
         try {
           await irohController.allowPeer(
             normId,
             tenantId ? { tenantId, allowedNodeIds, tunnelTargetPort } : undefined,
           )
+          allowedOnController = true
         } catch (err) {
           writeJson(res, 502, {
             ok: false,
@@ -312,6 +363,9 @@ export function registerIrohPairingRoutes(
         })
         writeJson(res, 200, { ok: true, peer: record })
       } catch (err) {
+        if (allowedOnController && irohController) {
+          await irohController.revokePeer(normId).catch(() => {})
+        }
         writeJson(res, 400, {
           ok: false,
           code: 'APPROVE_FAILED',

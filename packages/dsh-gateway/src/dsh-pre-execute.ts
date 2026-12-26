@@ -424,17 +424,31 @@ export function createDshPreExecuteHooks(options: DshPreExecuteHooksOptions): Ds
         }
       }
       if (ledger && pinned.ledgerApprovalId !== undefined) {
-        const recOrPromise = ledger.getById(pinned.ledgerApprovalId)
-        if (!isPromiseLike(recOrPromise) && recOrPromise) {
-          if (
-            recOrPromise.state === 'denied' ||
-            recOrPromise.state === 'superseded' ||
-            recOrPromise.state === 'expired'
-          ) {
+        try {
+          const recOrPromise = ledger.getById(pinned.ledgerApprovalId)
+          if (isPromiseLike(recOrPromise)) {
+            void recOrPromise.catch(() => {})
             return {
               kind: 'deny',
-              reason: `APPROVAL_${recOrPromise.state.toUpperCase()}: approval record is ${recOrPromise.state}`,
+              reason: 'APPROVAL_LEDGER_UNAVAILABLE: sync tools.guard requires synchronous ApprovalLedgerPort.getById (fail-closed)',
             }
+          }
+          if (recOrPromise) {
+            if (
+              recOrPromise.state === 'denied' ||
+              recOrPromise.state === 'superseded' ||
+              recOrPromise.state === 'expired'
+            ) {
+              return {
+                kind: 'deny',
+                reason: `APPROVAL_${recOrPromise.state.toUpperCase()}: approval record is ${recOrPromise.state}`,
+              }
+            }
+          }
+        } catch {
+          return {
+            kind: 'deny',
+            reason: 'APPROVAL_LEDGER_UNAVAILABLE: durable approval ledger check failed',
           }
         }
       }
@@ -454,7 +468,14 @@ export function createDshPreExecuteHooks(options: DshPreExecuteHooksOptions): Ds
       try {
         for (const sc of [undefined, { tenantId }, { tenantId, nodeId: target.nodeId }]) {
           const latched = estopStore.isLatched(sc)
-          if (!isPromiseLike(latched) && latched) {
+          if (isPromiseLike(latched)) {
+            void latched.catch(() => {})
+            return {
+              kind: 'deny',
+              reason: 'ESTOP_LATCHED: sync tools.guard requires synchronous EstopStorePort.isLatched (fail-closed)',
+            }
+          }
+          if (latched) {
             return { kind: 'deny', reason: 'ESTOP_LATCHED: device emergency stop is latched' }
           }
         }

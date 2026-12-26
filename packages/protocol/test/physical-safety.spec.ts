@@ -375,6 +375,100 @@ describe('@workbench/protocol PhysicalSafetyGuard (ISO 10218-1/2:2025)', () => {
     ).toEqual({ kind: 'allow' })
   })
 
+  it('enforces maxVelocityPerSec/maxAccelPerSec2 for workspaceEnvelope without durationMs and fails closed on same-ms bursts', async () => {
+    let clockMs = 50_000
+    const controller = createPhysicalSafetyGuard({
+      now: () => clockMs,
+      rules: [
+        {
+          nodeId: 'arm-1',
+          method: 'arm.move_pose',
+          requiredFields: ['x', 'y', 'z', 'speedPct'],
+          numericRanges: { speedPct: [1, 40] },
+          workspaceEnvelope: { x: [-400, 400], y: [-400, 400], z: [20, 500] },
+          maxVelocityPerSec: 200,
+          maxAccelPerSec2: 150,
+        },
+        {
+          nodeId: 'arm-1',
+          method: 'arm.move_joints',
+          requiredFields: ['joints'],
+          maxDeltaPerCall: { joints: 30 },
+          maxVelocityPerSec: 40,
+        },
+      ],
+    })
+
+    controller.recordConfirmedState(
+      'arm-1',
+      { x: 0, y: 0, z: 100, joints: [0, 0, 0, 0, 0, 0] },
+      'default',
+      clockMs,
+    )
+
+    const callPose = (params: Record<string, unknown>) =>
+      runMonotonicGuards([controller.guard], {
+        phase: 'post-lookup',
+        principal: OWNER,
+        action: 'rpc:arm.move_pose',
+        targetNodeId: 'arm-1',
+        targetTenantId: 'default',
+        sideEffects: 'physical',
+        capability: makeCap('arm.move_pose', 'physical'),
+        params,
+      })
+
+    const callJoints = (params: Record<string, unknown>) =>
+      runMonotonicGuards([controller.guard], {
+        phase: 'post-lookup',
+        principal: OWNER,
+        action: 'rpc:arm.move_joints',
+        targetNodeId: 'arm-1',
+        targetTenantId: 'default',
+        sideEffects: 'physical',
+        capability: makeCap('arm.move_joints', 'physical'),
+        params,
+      })
+
+    // 1. Same-ms burst (nowMs === latestPrevAtMs) with non-zero displacement fails closed for both pose and joints
+    expect(await callPose({ x: 10, y: 0, z: 100, speedPct: 20 })).toMatchObject({
+      kind: 'deny',
+      reason: expect.stringContaining('PHYSICAL_BOUNDS_EXCEEDED'),
+    })
+    expect(await callJoints({ joints: [5, 0, 0, 0, 0, 0] })).toMatchObject({
+      kind: 'deny',
+      reason: expect.stringContaining('PHYSICAL_BOUNDS_EXCEEDED'),
+    })
+
+    // Zero displacement at same-ms is allowed
+    expect(await callPose({ x: 0, y: 0, z: 100, speedPct: 20 })).toEqual({ kind: 'allow' })
+
+    // 2. Backwards clock (nowMs < latestPrevAtMs) with non-zero displacement also fails closed
+    clockMs = 49_900
+    expect(await callPose({ x: 10, y: 0, z: 100, speedPct: 20 })).toMatchObject({
+      kind: 'deny',
+      reason: expect.stringContaining('PHYSICAL_BOUNDS_EXCEEDED'),
+    })
+
+    // 3. Workspace envelope implied velocity without durationMs: 100mm / 0.2s = 500/s > 200/s -> denied
+    clockMs = 50_200
+    expect(await callPose({ x: 100, y: 0, z: 100, speedPct: 20 })).toMatchObject({
+      kind: 'deny',
+      reason: expect.stringContaining('implied velocity'),
+    })
+
+    // 4. Workspace envelope implied acceleration without durationMs: 50mm / 0.5s = 100/s, accel 200/s^2 > 150/s^2 -> denied
+    clockMs = 50_500
+    expect(await callPose({ x: 50, y: 0, z: 100, speedPct: 20 })).toMatchObject({
+      kind: 'deny',
+      reason: expect.stringContaining('implied acceleration'),
+    })
+
+    // 5. Valid pose move within velocity (50/s) and accel (50/s^2) bounds -> allowed
+    clockMs = 51_000
+    expect(await callPose({ x: 50, y: 0, z: 100, speedPct: 20 })).toEqual({ kind: 'allow' })
+  })
+
   it('enforces owner-inproc-only resetEstop and persists latches across controller restarts via EstopStorePort', async () => {
     const store = makeMemoryEstopStore()
     const rule: PhysicalBoundsRule = {

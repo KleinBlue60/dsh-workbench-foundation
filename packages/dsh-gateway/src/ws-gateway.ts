@@ -225,7 +225,14 @@ function normalizeNodeTokens(
   return out
 }
 
-class WsServerTransport implements TransportChannel {
+function hasTokenQueryParam(url: URL): boolean {
+  for (const key of url.searchParams.keys()) {
+    if (key.toLowerCase() === 'token') return true
+  }
+  return false
+}
+
+export class WsServerTransport implements TransportChannel {
   readonly kind = 'websocket'
   private readonly ws: WebSocket
   private readonly frameHandlers = new Set<(frame: WireFrame) => void>()
@@ -314,6 +321,14 @@ class WsServerTransport implements TransportChannel {
         // Ignore close listener errors
       }
     }
+  }
+
+  get bufferedAmount(): number {
+    return this.ws.bufferedAmount
+  }
+
+  getBufferedBytes(): number {
+    return this.ws.bufferedAmount
   }
 
   async send(frame: WireFrame, _opts?: TransportSendOptions): Promise<void> {
@@ -489,7 +504,7 @@ export class WsGatewayServer {
       writeJson(res, 400, { ok: false, code: 'INVALID_URL' })
       return
     }
-    if (url.searchParams.has('token')) {
+    if (hasTokenQueryParam(url)) {
       writeJson(res, 400, { ok: false, code: 'TOKEN_IN_QUERY_FORBIDDEN' })
       return
     }
@@ -541,7 +556,7 @@ export class WsGatewayServer {
       rejectUpgrade(socket, 400, 'Bad Request')
       return
     }
-    if (url.searchParams.has('token')) {
+    if (hasTokenQueryParam(url)) {
       rejectUpgrade(socket, 400, 'TOKEN_IN_QUERY_FORBIDDEN')
       return
     }

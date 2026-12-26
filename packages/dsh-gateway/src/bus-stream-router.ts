@@ -28,11 +28,15 @@ export const DEFAULT_STREAM_BACKPRESSURE_POLICY: Readonly<StreamBackpressurePoli
   wsHighWaterBytes: 65_536,
 })
 
+export const DEFAULT_MAX_TRACKED_STREAMS = 4096
+
 export interface BusStreamRouterOptions extends Partial<StreamBackpressurePolicy> {
   /** Injectable clock in ms for deterministic downsampling tests (defaults to Date.now). */
   now?: () => number
   /** Retry delay (ms) when a subscriber socket exceeds wsHighWaterBytes (default 10ms). */
   highWaterRetryMs?: number
+  /** Upper bound on tracked `(tenant, node, channel, stream)` seq entries (default 4096). */
+  maxTrackedStreams?: number
 }
 
 export interface StreamRouterMetrics {
@@ -107,6 +111,7 @@ export class BusStreamRouter {
   private readonly policy: StreamBackpressurePolicy
   private readonly now: () => number
   private readonly highWaterRetryMs: number
+  private readonly maxTrackedStreams: number
 
   private readonly streamListeners = new Set<ScopedStreamListener>()
   private readonly lastSeqByStream = new Map<string, number>()
@@ -127,6 +132,7 @@ export class BusStreamRouter {
     }
     this.now = options.now ?? (() => Date.now())
     this.highWaterRetryMs = Math.max(1, options.highWaterRetryMs ?? 10)
+    this.maxTrackedStreams = Math.max(1, options.maxTrackedStreams ?? DEFAULT_MAX_TRACKED_STREAMS)
   }
 
   onStream(
@@ -277,6 +283,12 @@ export class BusStreamRouter {
     if (lastSeq !== undefined && frame.seq <= lastSeq) {
       this.staleDroppedFrames += 1
       return false
+    }
+    if (lastSeq !== undefined) {
+      this.lastSeqByStream.delete(seqKey)
+    } else if (this.lastSeqByStream.size >= this.maxTrackedStreams) {
+      const oldestKey = this.lastSeqByStream.keys().next().value
+      if (oldestKey !== undefined) this.lastSeqByStream.delete(oldestKey)
     }
     this.lastSeqByStream.set(seqKey, frame.seq)
 

@@ -145,11 +145,17 @@ function matchesJsonType(value: unknown, expected: string): boolean {
   }
 }
 
+const MAX_SCHEMA_VALIDATION_DEPTH = 32
+
 function validateValueAgainstSchema(
   value: unknown,
   schema: Record<string, unknown>,
   path: string,
+  depth = 0,
 ): string | undefined {
+  if (depth > MAX_SCHEMA_VALIDATION_DEPTH) {
+    return `${path} exceeds maximum nesting depth (${MAX_SCHEMA_VALIDATION_DEPTH})`
+  }
   if (schema.type !== undefined) {
     const allowedTypes = Array.isArray(schema.type)
       ? schema.type.filter((t): t is string => typeof t === 'string')
@@ -191,6 +197,12 @@ function validateValueAgainstSchema(
     if (typeof schema.maxItems === 'number' && value.length > schema.maxItems) {
       return `${path} must have at most ${schema.maxItems} items`
     }
+    if (isPlainRecord(schema.items)) {
+      for (let i = 0; i < value.length; i += 1) {
+        const err = validateValueAgainstSchema(value[i], schema.items, `${path}[${i}]`, depth + 1)
+        if (err) return err
+      }
+    }
   }
 
   if (isPlainRecord(value)) {
@@ -218,7 +230,7 @@ function validateValueAgainstSchema(
       for (const [key, propSchema] of Object.entries(properties)) {
         if (!Object.prototype.hasOwnProperty.call(value, key) || value[key] === undefined) continue
         if (!isPlainRecord(propSchema)) continue
-        const err = validateValueAgainstSchema(value[key], propSchema, `${path}.${key}`)
+        const err = validateValueAgainstSchema(value[key], propSchema, `${path}.${key}`, depth + 1)
         if (err) return err
       }
     }

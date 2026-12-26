@@ -455,4 +455,127 @@ describe('@workbench/dsh-gateway R1/R2 DSH native tools/pre-execute + tools.guar
       reason: expect.stringContaining('ESTOP_LATCHED'),
     })
   })
+
+  it('fails closed in sync onToolsGuard when ApprovalLedgerPort or EstopStorePort returns a Promise, and flushes pre-injection E-Stop latches on injection', async () => {
+    const { ledger: syncLedger, estopStore: syncEstop } = makeInMemoryLedgerAndEstop()
+
+    let ledgerReturnsPromise = true
+    let estopReturnsPromise = false
+
+    const asyncAwareLedger: ApprovalLedgerPort = {
+      ...syncLedger,
+      getById: (id) =>
+        ledgerReturnsPromise ? Promise.resolve(syncLedger.getById(id)) : syncLedger.getById(id),
+    }
+    const asyncAwareEstop: EstopStorePort = {
+      ...syncEstop,
+      isLatched: (scope) =>
+        estopReturnsPromise ? Promise.resolve(false) : syncEstop.isLatched(scope),
+    }
+
+    let preExecListener!: DshPreExecuteListener
+    let syncGuard!: (execution: DshToolGuardExecution) => DshToolGuardResult
+    let injectStoresCb: ((subCtx: DshCordisContext) => void) | undefined
+    let busRef!: DeviceCapabilityBus
+
+    const mockCtx: DshCordisContext = {
+      provide(key, val) {
+        if (key === 'deviceBus') busRef = val as DeviceCapabilityBus
+      },
+      effect(factory) {
+        cleanups.push(factory())
+      },
+      inject(deps, cb) {
+        if (deps.includes('approvalLedger') && deps.includes('estopStore')) {
+          injectStoresCb = cb
+        }
+        if (deps.includes('tools')) {
+          cb({
+            inject: mockCtx.inject,
+            effect: mockCtx.effect,
+            on(_event, listener) {
+              preExecListener = listener
+              return () => {}
+            },
+            tools: {
+              register() {
+                return () => {}
+              },
+              guard(fn) {
+                syncGuard = fn
+                return () => {}
+              },
+            },
+          })
+        }
+      },
+    }
+
+    apply(mockCtx, {
+      wsEnabled: false,
+      agentToolMode: 'lazy',
+      physicalSafety: {
+        rules: [
+          {
+            nodeId: 'arm-1',
+            method: 'arm.set_label',
+          },
+        ],
+      },
+      accessRules: [
+        { nodeId: 'arm-1', allowActions: [], allowAgentTools: ['arm.set_label'] },
+        { nodeId: 'dsh-agent', allowActions: ['rpc:arm.set_label'] },
+      ],
+    })
+    buses.push(busRef)
+
+    // P2-2: Trigger E-Stop BEFORE estopStore is injected -> buffered and flushed upon injection!
+    busRef.getPhysicalSafety()!.triggerEstop('early-panic', { tenantId: 'default', nodeId: 'arm-1' })
+    expect(syncEstop.isLatched({ tenantId: 'default', nodeId: 'arm-1' })).toBe(false)
+
+    injectStoresCb!({
+      inject: mockCtx.inject,
+      effect: mockCtx.effect,
+      approvalLedger: asyncAwareLedger,
+      estopStore: asyncAwareEstop,
+    })
+    await new Promise((r) => setTimeout(r, 10))
+    expect(syncEstop.isLatched({ tenantId: 'default', nodeId: 'arm-1' })).toBe(true)
+
+    // Reset E-Stop so we can test Promise-returning guards in isolation
+    busRef
+      .getPhysicalSafety()!
+      .resetEstop({ nodeId: 'host', trustTier: 'owner-inproc' }, 'cleared', {
+        tenantId: 'default',
+        nodeId: 'arm-1',
+      })
+
+    const [host1, peer1] = createMockTransportPair()
+    const att1 = busRef.attachTransport(host1, { expectedTrustTier: 'remote-node' })
+    await peer1.send({ type: 'hello', manifest: makeArmManifest() })
+    await att1
+
+    const nextAllow = async (): Promise<DshPreToolDecision> => ({ kind: 'allow' })
+    const args = { nodeId: 'arm-1', method: 'arm.set_label', params: { label: 'zone-B' } }
+
+    // 1. Async ApprovalLedgerPort.getById -> sync onToolsGuard denies fail-closed
+    expect(await preExecListener({ callId: 'p-ledger', name: 'device__invoke', args }, nextAllow)).toMatchObject({
+      kind: 'ask',
+    })
+    expect(syncGuard({ callId: 'p-ledger', name: 'device__invoke', args })).toMatchObject({
+      kind: 'deny',
+      reason: expect.stringContaining('APPROVAL_LEDGER_UNAVAILABLE'),
+    })
+
+    // 2. Async EstopStorePort.isLatched -> sync onToolsGuard denies fail-closed even when Promise resolves false
+    ledgerReturnsPromise = false
+    estopReturnsPromise = true
+    expect(await preExecListener({ callId: 'p-estop', name: 'device__invoke', args }, nextAllow)).toMatchObject({
+      kind: 'ask',
+    })
+    expect(syncGuard({ callId: 'p-estop', name: 'device__invoke', args })).toMatchObject({
+      kind: 'deny',
+      reason: expect.stringContaining('ESTOP_LATCHED'),
+    })
+  })
 })

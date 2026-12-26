@@ -4527,6 +4527,7 @@ function createPhysicalSafetyGuard(config = {}) {
       }
     }
     let maxDisp = 0;
+    let latestPrevAtMs = 0;
     if (rule.workspaceEnvelope) {
       const coordSrc = isPlainObject(obj.pose) ? obj.pose : isPlainObject(obj.position) ? obj.position : obj;
       const coords = { x: 0, y: 0, z: 0 };
@@ -4542,9 +4543,9 @@ function createPhysicalSafetyGuard(config = {}) {
       const [px, py, pz] = ["x", "y", "z"].map((a) => getPreviousState(tenantId, nodeId, a));
       if (px && typeof px.value === "number" && py && typeof py.value === "number" && pz && typeof pz.value === "number") {
         maxDisp = Math.hypot(coords.x - px.value, coords.y - py.value, coords.z - pz.value);
+        latestPrevAtMs = Math.max(latestPrevAtMs, px.atMs, py.atMs, pz.atMs);
       }
     }
-    let latestPrevAtMs = 0;
     for (const [field, maxDelta] of Object.entries(rule.maxDeltaPerCall ?? {})) {
       if (!Object.prototype.hasOwnProperty.call(obj, field) || obj[field] === void 0)
         continue;
@@ -4592,8 +4593,14 @@ function createPhysicalSafetyGuard(config = {}) {
           return deny("PHYSICAL_BOUNDS_EXCEEDED: durationMs must be a positive finite number");
         }
         dtSec = obj.durationMs / 1e3;
-      } else if (latestPrevAtMs > 0 && nowMs > latestPrevAtMs) {
-        dtSec = (nowMs - latestPrevAtMs) / 1e3;
+      } else if (latestPrevAtMs > 0) {
+        if (nowMs <= latestPrevAtMs) {
+          if (maxDisp > 0) {
+            return deny("PHYSICAL_BOUNDS_EXCEEDED: zero or non-positive elapsed time for non-zero displacement");
+          }
+        } else {
+          dtSec = (nowMs - latestPrevAtMs) / 1e3;
+        }
       }
       if (maxDisp > 0 && dtSec !== void 0 && dtSec > 0) {
         const impliedVel = maxDisp / dtSec;
@@ -4718,6 +4725,7 @@ var DEFAULT_MAX_EVENTS_PER_CHANNEL = 2048;
 var DEFAULT_MAX_IDEMPOTENCY_KEYS = 4096;
 var DEFAULT_MAX_EVENT_RESUME_BATCH = 200;
 var DEFAULT_MAX_STATE_ENTRIES = 4096;
+var DEFAULT_MAX_CHANNELS = 2048;
 function cloneReadonlyCapability(cap) {
   const cloned = structuredClone(cap);
   if (cloned.inputSchema) Object.freeze(cloned.inputSchema);
@@ -4751,18 +4759,19 @@ var BusStateEventStore = class {
   maxIdempotencyKeys;
   maxEventResumeBatch;
   maxStateEntries;
+  maxChannels;
   states = /* @__PURE__ */ new Map();
   channelLogs = /* @__PURE__ */ new Map();
   channelNextSeq = /* @__PURE__ */ new Map();
   channelIdempotency = /* @__PURE__ */ new Map();
   stateListeners = /* @__PURE__ */ new Set();
   eventListeners = /* @__PURE__ */ new Set();
-  streamListeners = /* @__PURE__ */ new Set();
   constructor(options = {}) {
     this.maxEventsPerChannel = options.maxEventsPerChannel ?? DEFAULT_MAX_EVENTS_PER_CHANNEL;
     this.maxIdempotencyKeys = options.maxIdempotencyKeys ?? DEFAULT_MAX_IDEMPOTENCY_KEYS;
     this.maxEventResumeBatch = options.maxEventResumeBatch ?? DEFAULT_MAX_EVENT_RESUME_BATCH;
     this.maxStateEntries = options.maxStateEntries ?? DEFAULT_MAX_STATE_ENTRIES;
+    this.maxChannels = Math.max(1, options.maxChannels ?? DEFAULT_MAX_CHANNELS);
   }
   onState(listener, filter) {
     const entry = {
@@ -4780,13 +4789,15 @@ var BusStateEventStore = class {
     this.eventListeners.add(entry);
     return () => this.eventListeners.delete(entry);
   }
-  onStream(listener, filter) {
-    const entry = {
-      fn: listener,
-      tenantId: filter?.tenantId !== void 0 ? normalizeTenantId(filter.tenantId) : void 0
-    };
-    this.streamListeners.add(entry);
-    return () => this.streamListeners.delete(entry);
+  evictOldestChannelIfNeeded(channelKey) {
+    if (this.channelNextSeq.has(channelKey)) return;
+    while (this.channelNextSeq.size >= this.maxChannels || this.channelLogs.size >= this.maxChannels || this.channelIdempotency.size >= this.maxChannels) {
+      const oldestKey = this.channelNextSeq.keys().next().value ?? this.channelLogs.keys().next().value ?? this.channelIdempotency.keys().next().value;
+      if (oldestKey === void 0) break;
+      this.channelNextSeq.delete(oldestKey);
+      this.channelLogs.delete(oldestKey);
+      this.channelIdempotency.delete(oldestKey);
+    }
   }
   getState(nodeId, key, tenantId = DEFAULT_TENANT_ID) {
     return this.states.get(makeScopedStateKey(tenantId, nodeId, key));
@@ -4811,26 +4822,32 @@ var BusStateEventStore = class {
   publishEvent(tenantId, env) {
     const channelKey = makeScopedChannelKey(tenantId, env.channelId);
     let seen = this.channelIdempotency.get(channelKey);
-    if (!seen) {
-      seen = /* @__PURE__ */ new Set();
-      this.channelIdempotency.set(channelKey, seen);
-    }
-    if (seen.has(env.idempotencyKey)) {
+    if (seen?.has(env.idempotencyKey)) {
       return { duplicate: true, seq: env.seq };
     }
+    this.evictOldestChannelIfNeeded(channelKey);
+    if (!seen) {
+      seen = /* @__PURE__ */ new Set();
+    } else {
+      this.channelIdempotency.delete(channelKey);
+    }
+    this.channelIdempotency.set(channelKey, seen);
     if (seen.size >= this.maxIdempotencyKeys) {
       const oldestKey = seen.values().next().value;
       if (oldestKey !== void 0) seen.delete(oldestKey);
     }
     seen.add(env.idempotencyKey);
     const assignedSeq = (this.channelNextSeq.get(channelKey) ?? 0) + 1;
+    this.channelNextSeq.delete(channelKey);
     this.channelNextSeq.set(channelKey, assignedSeq);
     const stored = { ...env, seq: assignedSeq };
     let log = this.channelLogs.get(channelKey);
     if (!log) {
       log = [];
-      this.channelLogs.set(channelKey, log);
+    } else {
+      this.channelLogs.delete(channelKey);
     }
+    this.channelLogs.set(channelKey, log);
     log.push(stored);
     if (log.length > this.maxEventsPerChannel) log.shift();
     for (const listener of this.eventListeners) {
@@ -4856,15 +4873,6 @@ var BusStateEventStore = class {
   }
   getResumeBatch(channelId, afterSeq, tenantId = DEFAULT_TENANT_ID) {
     return this.getChannelEvents(channelId, afterSeq, tenantId, this.maxEventResumeBatch);
-  }
-  emitStream(tenantId, frame, sourceNodeId) {
-    for (const listener of this.streamListeners) {
-      if (listener.tenantId !== void 0 && listener.tenantId !== tenantId) continue;
-      try {
-        listener.fn(frame, sourceNodeId);
-      } catch {
-      }
-    }
   }
   async handleChannelFrame(entry, frame, deps) {
     const transport = entry.transport;
@@ -4988,53 +4996,6 @@ var BusStateEventStore = class {
         }
         return true;
       }
-      case "stream:data": {
-        const cap = entry.streamCaps.get(frame.streamId);
-        if (!cap) return true;
-        const preOk = await deps.checkPreGuardsOnly(
-          entry.principal,
-          `stream:${frame.streamId}`,
-          entry.manifest.nodeId,
-          entry.tenantId
-        );
-        if (!preOk) return true;
-        const post = await deps.checkPostGuards(
-          entry.principal,
-          `stream:${frame.streamId}`,
-          entry.manifest.nodeId,
-          entry.tenantId,
-          cap
-        );
-        if (!post.ok) return true;
-        this.emitStream(entry.tenantId, frame, entry.manifest.nodeId);
-        return true;
-      }
-      case "stream:ctrl": {
-        if (!frame.targetNodeId) return true;
-        const preAuth = await deps.checkPreAuth(
-          entry.principal,
-          `stream:${frame.streamId}`,
-          frame.targetNodeId,
-          void 0,
-          entry.tenantId
-        );
-        if (!preAuth.ok) return true;
-        const target = deps.nodes.get(makeScopedNodeKey(entry.tenantId, frame.targetNodeId));
-        if (!target?.transport) return true;
-        const cap = target.streamCaps.get(frame.streamId);
-        if (!cap) return true;
-        const post = await deps.checkPostGuards(
-          entry.principal,
-          `stream:${frame.streamId}`,
-          frame.targetNodeId,
-          entry.tenantId,
-          cap
-        );
-        if (!post.ok) return true;
-        await target.transport.send(frame, { priority: "control" }).catch(() => {
-        });
-        return true;
-      }
       default:
         return false;
     }
@@ -5084,7 +5045,11 @@ function attachTransportWithHandshake(transport, options, host) {
         return;
       }
       if (attachedEntry) {
-        host.removeAttachedNode(attachedNodeKey, attachedEntry, reason);
+        const closedEntry = attachedEntry;
+        attachedEntry = void 0;
+        unsubFrame();
+        unsubClose();
+        host.removeAttachedNode(attachedNodeKey, closedEntry, reason);
       }
     });
     const failHello = (code, message, errMsg) => {
@@ -5160,9 +5125,15 @@ function attachTransportWithHandshake(transport, options, host) {
           },
           { priority: "control" }
         ).then(() => resolve4(cloneReadonlyManifest(manifest))).catch((err) => {
-          if (attachedEntry) {
-            host.removeAttachedNode(nodeKey, attachedEntry, "hello-ack-failed");
+          const failedEntry = attachedEntry;
+          attachedEntry = void 0;
+          unsubFrame();
+          unsubClose();
+          if (failedEntry) {
+            host.removeAttachedNode(nodeKey, failedEntry, "hello-ack-failed");
           }
+          void transport.close().catch(() => {
+          });
           reject(err instanceof Error ? err : new Error(String(err)));
         });
         return;
@@ -5181,6 +5152,7 @@ var DEFAULT_STREAM_BACKPRESSURE_POLICY = Object.freeze({
   dropStrategy: "drop-oldest",
   wsHighWaterBytes: 65536
 });
+var DEFAULT_MAX_TRACKED_STREAMS = 4096;
 var KEY_SEP3 = "\0";
 function makeStreamSourceKey(tenantId, sourceNodeId, streamId) {
   return `${tenantId}${KEY_SEP3}${sourceNodeId}${KEY_SEP3}${streamId}`;
@@ -5203,6 +5175,7 @@ var BusStreamRouter = class {
   policy;
   now;
   highWaterRetryMs;
+  maxTrackedStreams;
   streamListeners = /* @__PURE__ */ new Set();
   lastSeqByStream = /* @__PURE__ */ new Map();
   subsBySource = /* @__PURE__ */ new Map();
@@ -5220,6 +5193,7 @@ var BusStreamRouter = class {
     };
     this.now = options.now ?? (() => Date.now());
     this.highWaterRetryMs = Math.max(1, options.highWaterRetryMs ?? 10);
+    this.maxTrackedStreams = Math.max(1, options.maxTrackedStreams ?? DEFAULT_MAX_TRACKED_STREAMS);
   }
   onStream(listener, filter) {
     const entry = {
@@ -5348,6 +5322,12 @@ var BusStreamRouter = class {
     if (lastSeq !== void 0 && frame.seq <= lastSeq) {
       this.staleDroppedFrames += 1;
       return false;
+    }
+    if (lastSeq !== void 0) {
+      this.lastSeqByStream.delete(seqKey);
+    } else if (this.lastSeqByStream.size >= this.maxTrackedStreams) {
+      const oldestKey = this.lastSeqByStream.keys().next().value;
+      if (oldestKey !== void 0) this.lastSeqByStream.delete(oldestKey);
     }
     this.lastSeqByStream.set(seqKey, frame.seq);
     for (const listener of this.streamListeners) {
@@ -6159,7 +6139,11 @@ function matchesJsonType(value, expected) {
       return true;
   }
 }
-function validateValueAgainstSchema(value, schema, path) {
+var MAX_SCHEMA_VALIDATION_DEPTH = 32;
+function validateValueAgainstSchema(value, schema, path, depth = 0) {
+  if (depth > MAX_SCHEMA_VALIDATION_DEPTH) {
+    return `${path} exceeds maximum nesting depth (${MAX_SCHEMA_VALIDATION_DEPTH})`;
+  }
   if (schema.type !== void 0) {
     const allowedTypes = Array.isArray(schema.type) ? schema.type.filter((t) => typeof t === "string") : typeof schema.type === "string" ? [schema.type] : [];
     if (allowedTypes.length > 0 && !allowedTypes.some((t) => matchesJsonType(value, t))) {
@@ -6193,6 +6177,12 @@ function validateValueAgainstSchema(value, schema, path) {
     if (typeof schema.maxItems === "number" && value.length > schema.maxItems) {
       return `${path} must have at most ${schema.maxItems} items`;
     }
+    if (isPlainRecord(schema.items)) {
+      for (let i = 0; i < value.length; i += 1) {
+        const err = validateValueAgainstSchema(value[i], schema.items, `${path}[${i}]`, depth + 1);
+        if (err) return err;
+      }
+    }
   }
   if (isPlainRecord(value)) {
     for (const key of Object.keys(value)) {
@@ -6219,7 +6209,7 @@ function validateValueAgainstSchema(value, schema, path) {
       for (const [key, propSchema] of Object.entries(properties)) {
         if (!Object.prototype.hasOwnProperty.call(value, key) || value[key] === void 0) continue;
         if (!isPlainRecord(propSchema)) continue;
-        const err = validateValueAgainstSchema(value[key], propSchema, `${path}.${key}`);
+        const err = validateValueAgainstSchema(value[key], propSchema, `${path}.${key}`, depth + 1);
         if (err) return err;
       }
     }
@@ -6732,14 +6722,29 @@ function createDshPreExecuteHooks(options) {
         };
       }
       if (ledger && pinned.ledgerApprovalId !== void 0) {
-        const recOrPromise = ledger.getById(pinned.ledgerApprovalId);
-        if (!isPromiseLike2(recOrPromise) && recOrPromise) {
-          if (recOrPromise.state === "denied" || recOrPromise.state === "superseded" || recOrPromise.state === "expired") {
+        try {
+          const recOrPromise = ledger.getById(pinned.ledgerApprovalId);
+          if (isPromiseLike2(recOrPromise)) {
+            void recOrPromise.catch(() => {
+            });
             return {
               kind: "deny",
-              reason: `APPROVAL_${recOrPromise.state.toUpperCase()}: approval record is ${recOrPromise.state}`
+              reason: "APPROVAL_LEDGER_UNAVAILABLE: sync tools.guard requires synchronous ApprovalLedgerPort.getById (fail-closed)"
             };
           }
+          if (recOrPromise) {
+            if (recOrPromise.state === "denied" || recOrPromise.state === "superseded" || recOrPromise.state === "expired") {
+              return {
+                kind: "deny",
+                reason: `APPROVAL_${recOrPromise.state.toUpperCase()}: approval record is ${recOrPromise.state}`
+              };
+            }
+          }
+        } catch {
+          return {
+            kind: "deny",
+            reason: "APPROVAL_LEDGER_UNAVAILABLE: durable approval ledger check failed"
+          };
         }
       }
     } else {
@@ -6757,7 +6762,15 @@ function createDshPreExecuteHooks(options) {
       try {
         for (const sc of [void 0, { tenantId }, { tenantId, nodeId: target.nodeId }]) {
           const latched = estopStore.isLatched(sc);
-          if (!isPromiseLike2(latched) && latched) {
+          if (isPromiseLike2(latched)) {
+            void latched.catch(() => {
+            });
+            return {
+              kind: "deny",
+              reason: "ESTOP_LATCHED: sync tools.guard requires synchronous EstopStorePort.isLatched (fail-closed)"
+            };
+          }
+          if (latched) {
             return { kind: "deny", reason: "ESTOP_LATCHED: device emergency stop is latched" };
           }
         }
@@ -7389,16 +7402,50 @@ function registerIrohPairingRoutes(options) {
         });
         return;
       }
-      const label = typeof parsed.data.label === "string" ? parsed.data.label : void 0;
-      const tenantId = typeof parsed.data.tenantId === "string" ? parsed.data.tenantId : void 0;
-      const allowedNodeIds = Array.isArray(parsed.data.allowedNodeIds) ? parsed.data.allowedNodeIds.filter((x) => typeof x === "string") : void 0;
+      if (parsed.data.label !== void 0 && typeof parsed.data.label !== "string") {
+        writeJson(res, 400, {
+          ok: false,
+          code: "INVALID_LABEL",
+          error: "label must be a string"
+        });
+        return;
+      }
+      const label = parsed.data.label;
+      if (parsed.data.tenantId !== void 0 && (typeof parsed.data.tenantId !== "string" || parsed.data.tenantId.trim().length === 0)) {
+        writeJson(res, 400, {
+          ok: false,
+          code: "INVALID_TENANT_ID",
+          error: "tenantId must be a non-empty string"
+        });
+        return;
+      }
+      const tenantId = typeof parsed.data.tenantId === "string" ? parsed.data.tenantId.trim() : void 0;
+      if (parsed.data.allowedNodeIds !== void 0 && (!Array.isArray(parsed.data.allowedNodeIds) || !parsed.data.allowedNodeIds.every((x) => typeof x === "string" && x.trim().length > 0))) {
+        writeJson(res, 400, {
+          ok: false,
+          code: "INVALID_ALLOWED_NODE_IDS",
+          error: "allowedNodeIds must be an array of non-empty strings"
+        });
+        return;
+      }
+      const allowedNodeIds = Array.isArray(parsed.data.allowedNodeIds) ? parsed.data.allowedNodeIds.map((x) => x.trim()) : void 0;
+      if (parsed.data.tunnelTargetPort !== void 0 && (typeof parsed.data.tunnelTargetPort !== "number" || !Number.isInteger(parsed.data.tunnelTargetPort) || parsed.data.tunnelTargetPort < 1 || parsed.data.tunnelTargetPort > 65535)) {
+        writeJson(res, 400, {
+          ok: false,
+          code: "INVALID_TUNNEL_PORT",
+          error: `tunnelTargetPort must be an integer in 1..65535, got ${String(parsed.data.tunnelTargetPort)}`
+        });
+        return;
+      }
       const tunnelTargetPort = typeof parsed.data.tunnelTargetPort === "number" ? parsed.data.tunnelTargetPort : void 0;
+      let allowedOnController = false;
       if (irohController) {
         try {
           await irohController.allowPeer(
             normId,
             tenantId ? { tenantId, allowedNodeIds, tunnelTargetPort } : void 0
           );
+          allowedOnController = true;
         } catch (err) {
           writeJson(res, 502, {
             ok: false,
@@ -7418,6 +7465,10 @@ function registerIrohPairingRoutes(options) {
         });
         writeJson(res, 200, { ok: true, peer: record });
       } catch (err) {
+        if (allowedOnController && irohController) {
+          await irohController.revokePeer(normId).catch(() => {
+          });
+        }
         writeJson(res, 400, {
           ok: false,
           code: "APPROVE_FAILED",
@@ -8104,6 +8155,7 @@ var IrohGatewayBridge = class {
   config;
   multiTenantEnabled;
   peerTenantsMap = /* @__PURE__ */ new Map();
+  pairingStore;
   tenantWebManager;
   endpoint;
   unsubChannel;
@@ -8111,10 +8163,11 @@ var IrohGatewayBridge = class {
   lastError;
   startPromise;
   lifecycleEpoch = 0;
-  constructor(bus, config = {}, injectedEndpoint) {
+  constructor(bus, config = {}, injectedEndpoint, pairingStore) {
     this.bus = bus;
     this.config = config;
     this.injectedEndpoint = injectedEndpoint;
+    this.pairingStore = pairingStore ?? config.pairingStore;
     this.multiTenantEnabled = config.peerTenants !== void 0;
     if (config.peerTenants) {
       for (const [peerId, binding] of Object.entries(config.peerTenants)) {
@@ -8153,6 +8206,9 @@ var IrohGatewayBridge = class {
   }
   getTenantWebManager() {
     return this.tenantWebManager;
+  }
+  getPairingStore() {
+    return this.pairingStore;
   }
   getPeerTunnelTargetPort(endpointId) {
     return this.peerTenantsMap.get(normalizeEndpointId(endpointId))?.tunnelTargetPort;
@@ -8220,6 +8276,50 @@ var IrohGatewayBridge = class {
     }
     return count > 0 ? out : void 0;
   }
+  hydrateFromPairingStore() {
+    const revokedSet = /* @__PURE__ */ new Set();
+    const persistedPeerIds = [];
+    if (this.pairingStore) {
+      for (const tomb of this.pairingStore.listRevocations()) {
+        const norm = normalizeEndpointId(tomb.endpointId);
+        if (!norm) continue;
+        revokedSet.add(norm);
+        this.peerTenantsMap.delete(norm);
+      }
+      for (const rec of this.pairingStore.listPeers()) {
+        const norm = normalizeEndpointId(rec.endpointId);
+        if (!norm || revokedSet.has(norm)) continue;
+        if (rec.tenantId) {
+          if (rec.tunnelTargetPort !== void 0) {
+            validateTunnelTargetPort(rec.tunnelTargetPort);
+          }
+          const binding = {
+            tenantId: rec.tenantId,
+            allowedNodeIds: rec.allowedNodeIds ? [...rec.allowedNodeIds] : void 0,
+            tunnelTargetPort: rec.tunnelTargetPort
+          };
+          this.assertNoCrossTenantPortCollisions(norm, binding);
+          this.peerTenantsMap.set(norm, binding);
+        }
+        if (!this.multiTenantEnabled || this.peerTenantsMap.has(norm)) {
+          persistedPeerIds.push(norm);
+        }
+      }
+    }
+    const staticAllowed = this.config.allowedPeerIds?.map(normalizeEndpointId).filter((id) => id.length > 0 && !revokedSet.has(id));
+    let effectiveAllowedPeers;
+    if (this.multiTenantEnabled) {
+      const staticTenantIds = Object.keys(this.config.peerTenants ?? {}).map(normalizeEndpointId).filter((id) => id.length > 0 && !revokedSet.has(id));
+      const baseStatic = staticAllowed !== void 0 ? staticTenantIds.filter((id) => new Set(staticAllowed).has(id)) : staticTenantIds;
+      effectiveAllowedPeers = Array.from(/* @__PURE__ */ new Set([...baseStatic, ...persistedPeerIds]));
+    } else if (staticAllowed !== void 0 || persistedPeerIds.length > 0 || revokedSet.size > 0) {
+      effectiveAllowedPeers = Array.from(/* @__PURE__ */ new Set([...staticAllowed ?? [], ...persistedPeerIds]));
+    }
+    return {
+      effectiveAllowedPeers,
+      revokedPeerIds: Array.from(revokedSet)
+    };
+  }
   async start() {
     if (this.endpoint) return this.getStatus();
     if (this.startPromise) return this.startPromise;
@@ -8228,6 +8328,7 @@ var IrohGatewayBridge = class {
     const run = (async () => {
       let unsub;
       try {
+        const { effectiveAllowedPeers, revokedPeerIds } = this.hydrateFromPairingStore();
         await this.ensureTenantWebInstances();
         if (this.lifecycleEpoch !== myEpoch) {
           await this.tenantWebManager?.stopAll().catch(() => {
@@ -8246,16 +8347,6 @@ var IrohGatewayBridge = class {
             this.tenantWebManager = void 0;
             return this.getStatus();
           }
-          let effectiveAllowedPeers = this.config.allowedPeerIds?.map(normalizeEndpointId);
-          if (this.multiTenantEnabled) {
-            const tenantPeerIds = Array.from(this.peerTenantsMap.keys());
-            if (effectiveAllowedPeers !== void 0) {
-              const allowSet = new Set(effectiveAllowedPeers);
-              effectiveAllowedPeers = tenantPeerIds.filter((id) => allowSet.has(id));
-            } else {
-              effectiveAllowedPeers = tenantPeerIds;
-            }
-          }
           endpoint = new mod.IrohServerEndpoint({
             secretKeyPath: this.config.secretKeyPath,
             secretKeyHex: this.config.secretKeyHex,
@@ -8272,10 +8363,6 @@ var IrohGatewayBridge = class {
               peerTargets
             } : void 0
           });
-        } else if (tunnelEnabled && peerTargets && endpoint.setPeerTunnelTarget) {
-          for (const [peerId, port] of Object.entries(peerTargets)) {
-            await endpoint.setPeerTunnelTarget(peerId, port);
-          }
         }
         unsub = endpoint.onChannel((channel) => {
           const rawPeerId = channel.remoteEndpointId;
@@ -8303,6 +8390,30 @@ var IrohGatewayBridge = class {
             });
           }
           return this.getStatus();
+        }
+        if (this.injectedEndpoint) {
+          if (this.pairingStore) {
+            for (const revokedId of revokedPeerIds) {
+              await endpoint.revokePeer(revokedId).catch(() => {
+              });
+            }
+            for (const peerId of effectiveAllowedPeers ?? []) {
+              await endpoint.allowPeer(peerId);
+            }
+          }
+          if (tunnelEnabled && peerTargets && endpoint.setPeerTunnelTarget) {
+            for (const [peerId, port] of Object.entries(peerTargets)) {
+              await endpoint.setPeerTunnelTarget(peerId, port);
+            }
+          }
+          if (this.lifecycleEpoch !== myEpoch) {
+            unsub();
+            if (this.endpoint !== endpoint) {
+              await endpoint.stop().catch(() => {
+              });
+            }
+            return this.getStatus();
+          }
         }
         this.unsubChannel = unsub;
         this.endpoint = endpoint;
@@ -8371,6 +8482,25 @@ var IrohGatewayBridge = class {
     } finally {
       await this.bus.disconnectNodesByPeer(norm);
     }
+  }
+  async listAllowedPeers() {
+    if (!this.endpoint) throw new Error("IrohGatewayBridge is not started");
+    return this.endpoint.listAllowedPeers();
+  }
+  async openPairingWindow(token, ttlMs = 6e4) {
+    if (!this.endpoint) throw new Error("IrohGatewayBridge is not started");
+    if (typeof this.endpoint.openPairingWindow !== "function") {
+      throw new Error("Iroh endpoint does not support openPairingWindow");
+    }
+    return this.endpoint.openPairingWindow(token, ttlMs);
+  }
+  async closePairingWindow() {
+    if (!this.endpoint?.closePairingWindow) return;
+    await this.endpoint.closePairingWindow();
+  }
+  async listPendingPairings() {
+    if (!this.endpoint?.listPendingPairings) return [];
+    return await this.endpoint.listPendingPairings();
   }
   async stop() {
     this.lifecycleEpoch += 1;
@@ -8881,6 +9011,12 @@ function normalizeNodeTokens(raw) {
   }
   return out;
 }
+function hasTokenQueryParam(url) {
+  for (const key of url.searchParams.keys()) {
+    if (key.toLowerCase() === "token") return true;
+  }
+  return false;
+}
 var WsServerTransport = class {
   kind = "websocket";
   ws;
@@ -8961,6 +9097,12 @@ var WsServerTransport = class {
       } catch {
       }
     }
+  }
+  get bufferedAmount() {
+    return this.ws.bufferedAmount;
+  }
+  getBufferedBytes() {
+    return this.ws.bufferedAmount;
   }
   async send(frame, _opts) {
     if (this.closed || this.ws.readyState !== 1) {
@@ -9114,7 +9256,7 @@ var WsGatewayServer = class {
       writeJson2(res, 400, { ok: false, code: "INVALID_URL" });
       return;
     }
-    if (url.searchParams.has("token")) {
+    if (hasTokenQueryParam(url)) {
       writeJson2(res, 400, { ok: false, code: "TOKEN_IN_QUERY_FORBIDDEN" });
       return;
     }
@@ -9154,7 +9296,7 @@ var WsGatewayServer = class {
       rejectUpgrade(socket, 400, "Bad Request");
       return;
     }
-    if (url.searchParams.has("token")) {
+    if (hasTokenQueryParam(url)) {
       rejectUpgrade(socket, 400, "TOKEN_IN_QUERY_FORBIDDEN");
       return;
     }
@@ -9232,7 +9374,10 @@ function reportGatewayError(ctx, scope, err) {
 function hasTokenInQuery(rawUrl) {
   if (!rawUrl) return false;
   try {
-    return new URL(rawUrl, "http://dsh.invalid").searchParams.has("token");
+    for (const key of new URL(rawUrl, "http://dsh.invalid").searchParams.keys()) {
+      if (key.toLowerCase() === "token") return true;
+    }
+    return false;
   } catch {
     return /[?&]token(?:=|&|$)/i.test(rawUrl);
   }
@@ -9321,19 +9466,72 @@ function apply(ctx, config = {}) {
   const policy = { rules: config.accessRules ?? [], allowWildcardAll: false };
   let injectedLedger;
   let injectedEstopStore;
+  const pendingMemoryLatches = /* @__PURE__ */ new Map();
   const delegatedEstopStore = {
-    latch: (input) => injectedEstopStore ? injectedEstopStore.latch(input) : {
-      scopeKey: "memory",
-      tenantId: input.scope?.tenantId ?? "default",
-      nodeId: input.scope?.nodeId ?? null,
-      latched: true,
-      reason: input.reason,
-      latchedBy: input.latchedBy,
-      latchedAtMs: input.nowMs ?? Date.now()
+    latch: (input) => {
+      if (injectedEstopStore) return injectedEstopStore.latch(input);
+      const scopeKey = formatEstopScopeKey(input.scope);
+      const nowMs = input.nowMs ?? Date.now();
+      pendingMemoryLatches.set(scopeKey, {
+        scope: input.scope,
+        reason: input.reason,
+        latchedBy: input.latchedBy,
+        nowMs
+      });
+      return {
+        scopeKey,
+        tenantId: input.scope?.tenantId ?? "default",
+        nodeId: input.scope?.nodeId ?? null,
+        latched: true,
+        reason: input.reason,
+        latchedBy: input.latchedBy,
+        latchedAtMs: nowMs
+      };
     },
-    reset: (input) => injectedEstopStore ? injectedEstopStore.reset(input) : null,
-    isLatched: (scope) => injectedEstopStore ? injectedEstopStore.isLatched(scope) : false,
-    listActiveLatches: (tenantId) => injectedEstopStore ? injectedEstopStore.listActiveLatches(tenantId) : []
+    reset: (input) => {
+      if (injectedEstopStore) return injectedEstopStore.reset(input);
+      const scopeKey = formatEstopScopeKey(input.scope);
+      const existing = pendingMemoryLatches.get(scopeKey);
+      if (!existing) return null;
+      pendingMemoryLatches.delete(scopeKey);
+      return {
+        scopeKey,
+        tenantId: existing.scope?.tenantId ?? "default",
+        nodeId: existing.scope?.nodeId ?? null,
+        latched: false,
+        reason: existing.reason,
+        latchedBy: existing.latchedBy,
+        latchedAtMs: existing.nowMs,
+        resetBy: input.resetBy,
+        resetAtMs: input.nowMs ?? Date.now()
+      };
+    },
+    isLatched: (scope) => {
+      if (injectedEstopStore) return injectedEstopStore.isLatched(scope);
+      if (pendingMemoryLatches.has("global")) return true;
+      if (scope?.tenantId !== void 0 && pendingMemoryLatches.has(formatEstopScopeKey({ tenantId: scope.tenantId }))) {
+        return true;
+      }
+      return pendingMemoryLatches.has(formatEstopScopeKey(scope));
+    },
+    listActiveLatches: (tenantId) => {
+      if (injectedEstopStore) return injectedEstopStore.listActiveLatches(tenantId);
+      const out = [];
+      for (const [scopeKey, entry] of pendingMemoryLatches.entries()) {
+        const recTenant = entry.scope?.tenantId ?? "default";
+        if (tenantId !== void 0 && scopeKey !== "global" && recTenant !== tenantId) continue;
+        out.push({
+          scopeKey,
+          tenantId: recTenant,
+          nodeId: entry.scope?.nodeId ?? null,
+          latched: true,
+          reason: entry.reason,
+          latchedBy: entry.latchedBy,
+          latchedAtMs: entry.nowMs
+        });
+      }
+      return out;
+    }
   };
   const physicalSafety = config.physicalSafety ? isSafetyController(config.physicalSafety) ? config.physicalSafety : createPhysicalSafetyGuard({
     ...config.physicalSafety,
@@ -9358,7 +9556,8 @@ function apply(ctx, config = {}) {
     allowedOrigins: config.allowedOrigins,
     allowedHosts: config.allowedHosts
   }) : void 0;
-  const irohBridge = config.iroh?.enabled ? new IrohGatewayBridge(bus, config.iroh) : void 0;
+  const irohPairingStore = config.iroh?.enabled ? config.iroh.pairingStore ?? new IrohPairingStore({ dshHome: config.irohPairingDshHome }) : void 0;
+  const irohBridge = config.iroh?.enabled && irohPairingStore ? new IrohGatewayBridge(bus, config.iroh, void 0, irohPairingStore) : void 0;
   for (const spec of config.stdioNodes ?? []) {
     void stdioHost.startNode(spec).catch((err) => {
       transportErrors.stdio[spec.id] = err instanceof Error ? err.message : String(err);
@@ -9386,8 +9585,21 @@ function apply(ctx, config = {}) {
   ctx.inject(["approvalLedger", "estopStore"], (subCtx) => {
     injectedLedger = resolveService(subCtx, "approvalLedger");
     injectedEstopStore = resolveService(subCtx, "estopStore");
-    if (injectedEstopStore && physicalSafety) {
-      void physicalSafety.syncFromStore().catch((err) => reportGatewayError(ctx, "physicalSafety.syncFromStore", err));
+    if (injectedEstopStore) {
+      const store = injectedEstopStore;
+      const buffered = Array.from(pendingMemoryLatches.values());
+      pendingMemoryLatches.clear();
+      void (async () => {
+        for (const entry of buffered) {
+          const res = store.latch(entry);
+          if (res && typeof res.then === "function") {
+            await res;
+          }
+        }
+        if (physicalSafety) {
+          await physicalSafety.syncFromStore();
+        }
+      })().catch((err) => reportGatewayError(ctx, "physicalSafety.syncFromStore", err));
     }
     subCtx.effect?.(() => () => {
       injectedLedger = void 0;
@@ -9437,10 +9649,10 @@ function apply(ctx, config = {}) {
         });
       }
     });
-    const disposePairing = irohBridge ? registerIrohPairingRoutes({
+    const disposePairing = irohBridge && irohPairingStore ? registerIrohPairingRoutes({
       webServer: subCtx.webServer,
       connection: () => resolveService(subCtx, "connection"),
-      store: new IrohPairingStore({ dshHome: config.irohPairingDshHome }),
+      store: irohPairingStore,
       irohController: irohBridge
     }) : void 0;
     const disposeNodes = subCtx.webServer.register({
@@ -9453,7 +9665,7 @@ function apply(ctx, config = {}) {
         if (!tenantQuery.ok) {
           return writeJson3(res, 400, { ok: false, code: "INVALID_TENANT_ID", error: "Invalid tenantId query parameter" });
         }
-        const etag = `"v${bus.registryVersion}"`;
+        const etag = `"v${bus.registryVersion}:${tenantQuery.tenantId ?? "*"}"`;
         if (req.headers?.["if-none-match"] === etag && !irohBridge) {
           res.writeHead(304, { "Cache-Control": "no-store", ETag: etag });
           return void res.end();
@@ -9475,10 +9687,12 @@ export {
   BusStateEventStore,
   BusStreamRouter,
   DEFAULT_AGENT_PRINCIPAL,
+  DEFAULT_MAX_CHANNELS,
   DEFAULT_MAX_EVENTS_PER_CHANNEL,
   DEFAULT_MAX_EVENT_RESUME_BATCH,
   DEFAULT_MAX_IDEMPOTENCY_KEYS,
   DEFAULT_MAX_STATE_ENTRIES,
+  DEFAULT_MAX_TRACKED_STREAMS,
   DEFAULT_NORMAL_EVICT_TIMEOUT_MS,
   DEFAULT_NORMAL_PING_INTERVAL_MS,
   DEFAULT_PHYSICAL_WATCHDOG_TIMEOUT_MS,
@@ -9494,6 +9708,7 @@ export {
   TenantWebManager,
   WORKBENCH_WS_SUBPROTOCOL,
   WsGatewayServer,
+  WsServerTransport,
   admitDshRequest,
   admitOwnerRequest,
   apply,

@@ -92,7 +92,11 @@ export function attachTransportWithHandshake(
         return
       }
       if (attachedEntry) {
-        host.removeAttachedNode(attachedNodeKey, attachedEntry, reason)
+        const closedEntry = attachedEntry
+        attachedEntry = undefined
+        unsubFrame()
+        unsubClose()
+        host.removeAttachedNode(attachedNodeKey, closedEntry, reason)
       }
     })
 
@@ -175,9 +179,14 @@ export function attachTransportWithHandshake(
           )
           .then(() => resolve(cloneReadonlyManifest(manifest) as NodeManifest))
           .catch((err) => {
-            if (attachedEntry) {
-              host.removeAttachedNode(nodeKey, attachedEntry, 'hello-ack-failed')
+            const failedEntry = attachedEntry
+            attachedEntry = undefined
+            unsubFrame()
+            unsubClose()
+            if (failedEntry) {
+              host.removeAttachedNode(nodeKey, failedEntry, 'hello-ack-failed')
             }
+            void transport.close().catch(() => {})
             reject(err instanceof Error ? err : new Error(String(err)))
           })
         return

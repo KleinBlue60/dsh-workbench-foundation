@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import WebSocket, { WebSocketServer } from 'ws'
 import {
   PROTOCOL_VERSION,
   createPhysicalSafetyGuard,
@@ -10,7 +11,7 @@ import {
   type TransportSendOptions,
   type WireFrame,
 } from '@workbench/protocol'
-import { DeviceCapabilityBus } from '../src/index.js'
+import { DeviceCapabilityBus, WsServerTransport } from '../src/index.js'
 
 interface RecordedSend {
   frame: WireFrame
@@ -372,5 +373,153 @@ describe('@workbench/dsh-gateway Channel 4 Stream Router & Liveness/Watchdog Mon
     monitor.tick()
     expect(evicted).toEqual(['default:sensor-1'])
     expect(bus.getNodeManifest('sensor-1')).toBeUndefined()
+  })
+
+  it('triggers real WsServerTransport telemetry backpressure from ws.bufferedAmount and bounds/prunes lastSeqByStream', async () => {
+    const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 })
+    await new Promise<void>((resolve, reject) => {
+      wss.once('listening', () => resolve())
+      wss.once('error', reject)
+    })
+    const addr = wss.address()
+    const port = typeof addr === 'object' && addr ? addr.port : 0
+    const serverSocketReady = new Promise<WebSocket>((resolve) => {
+      wss.once('connection', (ws) => resolve(ws))
+    })
+
+    const clientWs = new WebSocket(`ws://127.0.0.1:${port}`)
+    const [serverWs] = await Promise.all([
+      serverSocketReady,
+      new Promise<void>((resolve, reject) => {
+        clientWs.once('open', () => resolve())
+        clientWs.once('error', reject)
+      }),
+    ])
+
+    const bus = new DeviceCapabilityBus({
+      policy: {
+        rules: [{ nodeId: 'ws-viewer', allowActions: ['stream:arm.telemetry'] }],
+      },
+      streamBackpressure: {
+        maxBufferedFrames: 4,
+        wsHighWaterBytes: 1024,
+        highWaterRetryMs: 5,
+        maxTrackedStreams: 3,
+      },
+    })
+    buses.push(bus)
+
+    try {
+      const serverTransport = new WsServerTransport(serverWs)
+      expect(serverTransport.bufferedAmount).toBe(serverWs.bufferedAmount)
+      expect(serverTransport.getBufferedBytes()).toBe(serverWs.bufferedAmount)
+
+      const prod = createControlledTransport()
+      const attProd = bus.attachTransport(prod.hostSide, { expectedTrustTier: 'remote-node' })
+      const attViewer = bus.attachTransport(serverTransport, { expectedTrustTier: 'remote-node' })
+
+      const receivedFrames: WireFrame[] = []
+      clientWs.on('message', (data) => {
+        receivedFrames.push(JSON.parse(data.toString('utf8')) as WireFrame)
+      })
+
+      await prod.peerSide.send({ type: 'hello', manifest: makeArmManifest('arm-real-ws', false) })
+      clientWs.send(JSON.stringify({ type: 'hello', manifest: makeArmManifest('ws-viewer', false) }))
+      await Promise.all([attProd, attViewer])
+
+      // Open stream subscription from real WS client
+      clientWs.send(
+        JSON.stringify({
+          type: 'stream:ctrl',
+          channelId: 'ch-ws',
+          streamId: 'arm.telemetry',
+          action: 'open',
+          targetNodeId: 'arm-real-ws',
+        }),
+      )
+      await new Promise((r) => setTimeout(r, 30))
+
+      // Pause client TCP reads and queue real bytes on serverWs so real ws.bufferedAmount exceeds 1024
+      const clientNetSocket = (clientWs as unknown as { _socket?: { pause?: () => void; resume?: () => void } })._socket
+      clientNetSocket?.pause?.()
+
+      const bigChunk = 'X'.repeat(64 * 1024)
+      for (let i = 0; i < 16 && serverWs.bufferedAmount <= 1024; i += 1) {
+        serverWs.send(JSON.stringify({ type: 'pong', ts: i, pad: bigChunk }))
+      }
+      expect(serverWs.bufferedAmount).toBeGreaterThan(1024)
+      expect(serverTransport.bufferedAmount).toBe(serverWs.bufferedAmount)
+      expect(serverTransport.getBufferedBytes()).toBe(serverWs.bufferedAmount)
+
+      // Send telemetry frames while real socket is above high-water threshold
+      for (let seq = 1; seq <= 12; seq += 1) {
+        await prod.peerSide.send({
+          type: 'stream:data',
+          channelId: 'ch-ws',
+          streamId: 'arm.telemetry',
+          seq,
+          encoding: 'json',
+          payload: { seq },
+        })
+      }
+      await new Promise((r) => setTimeout(r, 30))
+
+      const metricsUnderPressure = bus.getStreamMetrics()
+      expect(metricsUnderPressure.highWaterDrops).toBeGreaterThanOrEqual(1)
+      expect(metricsUnderPressure.droppedFrames).toBeGreaterThanOrEqual(8)
+
+      // Resume client reads -> newest buffered frames drain over real WS
+      clientNetSocket?.resume?.()
+      const deadline = Date.now() + 3000
+      while (
+        Date.now() < deadline &&
+        !receivedFrames.some((f) => f.type === 'stream:data' && f.seq === 12)
+      ) {
+        await new Promise((r) => setTimeout(r, 20))
+      }
+      const streamReceived = receivedFrames.filter((f): f is StreamDataFrame => f.type === 'stream:data')
+      expect(streamReceived.length).toBeGreaterThanOrEqual(1)
+      expect(streamReceived.length).toBeLessThanOrEqual(4)
+      expect(streamReceived[streamReceived.length - 1]?.seq).toBe(12)
+
+      // Verify maxTrackedStreams=3 caps lastSeqByStream via LRU eviction
+      const seenLocal: Array<{ ch: string; seq: number }> = []
+      bus.onStream((f) => seenLocal.push({ ch: f.channelId, seq: f.seq }))
+      for (const ch of ['dyn-1', 'dyn-2', 'dyn-3', 'dyn-4']) {
+        await prod.peerSide.send({
+          type: 'stream:data',
+          channelId: ch,
+          streamId: 'arm.telemetry',
+          seq: 10,
+          encoding: 'json',
+          payload: {},
+        })
+      }
+      await new Promise((r) => setTimeout(r, 20))
+      // dyn-1 was evicted when dyn-4 arrived -> seq 5 on dyn-1 is accepted again (not stale-dropped)
+      await prod.peerSide.send({
+        type: 'stream:data',
+        channelId: 'dyn-1',
+        streamId: 'arm.telemetry',
+        seq: 5,
+        encoding: 'json',
+        payload: {},
+      })
+      // dyn-4 is still tracked -> seq 5 on dyn-4 IS stale-dropped
+      await prod.peerSide.send({
+        type: 'stream:data',
+        channelId: 'dyn-4',
+        streamId: 'arm.telemetry',
+        seq: 5,
+        encoding: 'json',
+        payload: {},
+      })
+      await new Promise((r) => setTimeout(r, 20))
+      expect(seenLocal.some((x) => x.ch === 'dyn-1' && x.seq === 5)).toBe(true)
+      expect(seenLocal.some((x) => x.ch === 'dyn-4' && x.seq === 5)).toBe(false)
+    } finally {
+      clientWs.terminate()
+      await new Promise<void>((resolve) => wss.close(() => resolve()))
+    }
   })
 })

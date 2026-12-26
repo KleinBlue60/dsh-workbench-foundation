@@ -1,9 +1,12 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import {
   createPhysicalSafetyGuard,
+  formatEstopScopeKey,
   type AccessPolicy,
   type AccessRule,
   type ApprovalLedgerPort,
+  type EstopLatchRecord,
+  type EstopScope,
   type EstopStorePort,
   type PhysicalSafetyConfig,
   type PhysicalSafetyController,
@@ -99,7 +102,10 @@ function reportGatewayError(ctx: DshCordisContext, scope: string, err: unknown):
 function hasTokenInQuery(rawUrl: string | undefined): boolean {
   if (!rawUrl) return false
   try {
-    return new URL(rawUrl, 'http://dsh.invalid').searchParams.has('token')
+    for (const key of new URL(rawUrl, 'http://dsh.invalid').searchParams.keys()) {
+      if (key.toLowerCase() === 'token') return true
+    }
+    return false
   } catch {
     return /[?&]token(?:=|&|$)/i.test(rawUrl)
   }
@@ -203,15 +209,79 @@ export function apply(ctx: DshCordisContext, config: GatewayPluginConfig = {}): 
 
   let injectedLedger: ApprovalLedgerPort | undefined
   let injectedEstopStore: EstopStorePort | undefined
+  const pendingMemoryLatches = new Map<
+    string,
+    { scope?: EstopScope; reason: string; latchedBy: string; nowMs: number }
+  >()
 
   const delegatedEstopStore: EstopStorePort = {
-    latch: (input) => injectedEstopStore ? injectedEstopStore.latch(input) : {
-      scopeKey: 'memory', tenantId: input.scope?.tenantId ?? 'default', nodeId: input.scope?.nodeId ?? null,
-      latched: true, reason: input.reason, latchedBy: input.latchedBy, latchedAtMs: input.nowMs ?? Date.now(),
+    latch: (input) => {
+      if (injectedEstopStore) return injectedEstopStore.latch(input)
+      const scopeKey = formatEstopScopeKey(input.scope)
+      const nowMs = input.nowMs ?? Date.now()
+      pendingMemoryLatches.set(scopeKey, {
+        scope: input.scope,
+        reason: input.reason,
+        latchedBy: input.latchedBy,
+        nowMs,
+      })
+      return {
+        scopeKey,
+        tenantId: input.scope?.tenantId ?? 'default',
+        nodeId: input.scope?.nodeId ?? null,
+        latched: true,
+        reason: input.reason,
+        latchedBy: input.latchedBy,
+        latchedAtMs: nowMs,
+      }
     },
-    reset: (input) => injectedEstopStore ? injectedEstopStore.reset(input) : null,
-    isLatched: (scope) => injectedEstopStore ? injectedEstopStore.isLatched(scope) : false,
-    listActiveLatches: (tenantId) => injectedEstopStore ? injectedEstopStore.listActiveLatches(tenantId) : [],
+    reset: (input) => {
+      if (injectedEstopStore) return injectedEstopStore.reset(input)
+      const scopeKey = formatEstopScopeKey(input.scope)
+      const existing = pendingMemoryLatches.get(scopeKey)
+      if (!existing) return null
+      pendingMemoryLatches.delete(scopeKey)
+      return {
+        scopeKey,
+        tenantId: existing.scope?.tenantId ?? 'default',
+        nodeId: existing.scope?.nodeId ?? null,
+        latched: false,
+        reason: existing.reason,
+        latchedBy: existing.latchedBy,
+        latchedAtMs: existing.nowMs,
+        resetBy: input.resetBy,
+        resetAtMs: input.nowMs ?? Date.now(),
+      }
+    },
+    isLatched: (scope) => {
+      if (injectedEstopStore) return injectedEstopStore.isLatched(scope)
+      if (pendingMemoryLatches.has('global')) return true
+      if (
+        scope?.tenantId !== undefined &&
+        pendingMemoryLatches.has(formatEstopScopeKey({ tenantId: scope.tenantId }))
+      ) {
+        return true
+      }
+      return pendingMemoryLatches.has(formatEstopScopeKey(scope))
+    },
+    listActiveLatches: (tenantId) => {
+      if (injectedEstopStore) return injectedEstopStore.listActiveLatches(tenantId)
+      const out: EstopLatchRecord[] = []
+      for (const [scopeKey, entry] of pendingMemoryLatches.entries()) {
+        const recTenant = entry.scope?.tenantId ?? 'default'
+        if (tenantId !== undefined && scopeKey !== 'global' && recTenant !== tenantId) continue
+        out.push({
+          scopeKey,
+          tenantId: recTenant,
+          nodeId: entry.scope?.nodeId ?? null,
+          latched: true,
+          reason: entry.reason,
+          latchedBy: entry.latchedBy,
+          latchedAtMs: entry.nowMs,
+        })
+      }
+      return out
+    },
   }
 
   const physicalSafety: PhysicalSafetyController | undefined = config.physicalSafety
@@ -240,7 +310,13 @@ export function apply(ctx: DshCordisContext, config: GatewayPluginConfig = {}): 
         nodeTokens: config.nodeTokens, allowedOrigins: config.allowedOrigins, allowedHosts: config.allowedHosts,
       })
     : undefined
-  const irohBridge = config.iroh?.enabled ? new IrohGatewayBridge(bus, config.iroh) : undefined
+  const irohPairingStore = config.iroh?.enabled
+    ? (config.iroh.pairingStore ?? new IrohPairingStore({ dshHome: config.irohPairingDshHome }))
+    : undefined
+  const irohBridge =
+    config.iroh?.enabled && irohPairingStore
+      ? new IrohGatewayBridge(bus, config.iroh, undefined, irohPairingStore)
+      : undefined
 
   for (const spec of config.stdioNodes ?? []) {
     void stdioHost.startNode(spec).catch((err) => {
@@ -271,8 +347,21 @@ export function apply(ctx: DshCordisContext, config: GatewayPluginConfig = {}): 
   ctx.inject(['approvalLedger', 'estopStore'], (subCtx) => {
     injectedLedger = resolveService<ApprovalLedgerPort>(subCtx, 'approvalLedger')
     injectedEstopStore = resolveService<EstopStorePort>(subCtx, 'estopStore')
-    if (injectedEstopStore && physicalSafety) {
-      void physicalSafety.syncFromStore().catch((err) => reportGatewayError(ctx, 'physicalSafety.syncFromStore', err))
+    if (injectedEstopStore) {
+      const store = injectedEstopStore
+      const buffered = Array.from(pendingMemoryLatches.values())
+      pendingMemoryLatches.clear()
+      void (async () => {
+        for (const entry of buffered) {
+          const res = store.latch(entry)
+          if (res && typeof (res as Promise<unknown>).then === 'function') {
+            await res
+          }
+        }
+        if (physicalSafety) {
+          await physicalSafety.syncFromStore()
+        }
+      })().catch((err) => reportGatewayError(ctx, 'physicalSafety.syncFromStore', err))
     }
     subCtx.effect?.(() => () => {
       injectedLedger = undefined
@@ -327,14 +416,15 @@ export function apply(ctx: DshCordisContext, config: GatewayPluginConfig = {}): 
       },
     })
 
-    const disposePairing = irohBridge
-      ? registerIrohPairingRoutes({
-          webServer: subCtx.webServer,
-          connection: () => resolveService<DshConnectionLike>(subCtx, 'connection'),
-          store: new IrohPairingStore({ dshHome: config.irohPairingDshHome }),
-          irohController: irohBridge,
-        })
-      : undefined
+    const disposePairing =
+      irohBridge && irohPairingStore
+        ? registerIrohPairingRoutes({
+            webServer: subCtx.webServer,
+            connection: () => resolveService<DshConnectionLike>(subCtx, 'connection'),
+            store: irohPairingStore,
+            irohController: irohBridge,
+          })
+        : undefined
 
     const disposeNodes = subCtx.webServer.register({
       kind: 'prefix',
@@ -346,7 +436,7 @@ export function apply(ctx: DshCordisContext, config: GatewayPluginConfig = {}): 
         if (!tenantQuery.ok) {
           return writeJson(res, 400, { ok: false, code: 'INVALID_TENANT_ID', error: 'Invalid tenantId query parameter' })
         }
-        const etag = `"v${bus.registryVersion}"`
+        const etag = `"v${bus.registryVersion}:${tenantQuery.tenantId ?? '*'}"`
         if (req.headers?.['if-none-match'] === etag && !irohBridge) {
           res.writeHead(304, { 'Cache-Control': 'no-store', ETag: etag })
           return void res.end()

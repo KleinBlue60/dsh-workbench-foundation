@@ -5,17 +5,17 @@ import {
   type AccessPrincipal,
   type CapabilityDescriptor,
   type NodeManifest,
-  type StreamDataFrame,
   type SyncEventEnvelope,
   type TransportChannel,
   type WireFrame,
 } from '@workbench/protocol'
-import { makeScopedChannelKey, makeScopedNodeKey, makeScopedStateKey } from './tenant-scope.js'
+import { makeScopedChannelKey, makeScopedStateKey } from './tenant-scope.js'
 
 export const DEFAULT_MAX_EVENTS_PER_CHANNEL = 2048
 export const DEFAULT_MAX_IDEMPOTENCY_KEYS = 4096
 export const DEFAULT_MAX_EVENT_RESUME_BATCH = 200
 export const DEFAULT_MAX_STATE_ENTRIES = 4096
+export const DEFAULT_MAX_CHANNELS = 2048
 
 export interface StateRecord {
   tenantId: string
@@ -35,6 +35,7 @@ export interface BusStateEventStoreOptions {
   maxIdempotencyKeys?: number
   maxEventResumeBatch?: number
   maxStateEntries?: number
+  maxChannels?: number
 }
 
 export interface BusNodeRecord {
@@ -123,14 +124,15 @@ export function indexManifestCapabilities(manifest: NodeManifest): {
 }
 
 /**
- * Bounded Channel 2 (shared state), Channel 3 (resumable ordered events), and
- * Channel 4 (ephemeral stream) router & tenant-scoped listener store.
+ * Bounded Channel 2 (shared state) and Channel 3 (resumable ordered events)
+ * router & tenant-scoped listener store.
  */
 export class BusStateEventStore {
   private readonly maxEventsPerChannel: number
   private readonly maxIdempotencyKeys: number
   private readonly maxEventResumeBatch: number
   private readonly maxStateEntries: number
+  private readonly maxChannels: number
 
   private readonly states = new Map<string, StateRecord>()
   private readonly channelLogs = new Map<string, SyncEventEnvelope[]>()
@@ -139,15 +141,13 @@ export class BusStateEventStore {
 
   private readonly stateListeners = new Set<ScopedListener<(record: StateRecord) => void>>()
   private readonly eventListeners = new Set<ScopedListener<(env: SyncEventEnvelope) => void>>()
-  private readonly streamListeners = new Set<
-    ScopedListener<(frame: StreamDataFrame, sourceNodeId: string) => void>
-  >()
 
   constructor(options: BusStateEventStoreOptions = {}) {
     this.maxEventsPerChannel = options.maxEventsPerChannel ?? DEFAULT_MAX_EVENTS_PER_CHANNEL
     this.maxIdempotencyKeys = options.maxIdempotencyKeys ?? DEFAULT_MAX_IDEMPOTENCY_KEYS
     this.maxEventResumeBatch = options.maxEventResumeBatch ?? DEFAULT_MAX_EVENT_RESUME_BATCH
     this.maxStateEntries = options.maxStateEntries ?? DEFAULT_MAX_STATE_ENTRIES
+    this.maxChannels = Math.max(1, options.maxChannels ?? DEFAULT_MAX_CHANNELS)
   }
 
   onState(listener: (record: StateRecord) => void, filter?: TenantListenerFilter): () => void {
@@ -168,16 +168,22 @@ export class BusStateEventStore {
     return () => this.eventListeners.delete(entry)
   }
 
-  onStream(
-    listener: (frame: StreamDataFrame, sourceNodeId: string) => void,
-    filter?: TenantListenerFilter,
-  ): () => void {
-    const entry: ScopedListener<(frame: StreamDataFrame, sourceNodeId: string) => void> = {
-      fn: listener,
-      tenantId: filter?.tenantId !== undefined ? normalizeTenantId(filter.tenantId) : undefined,
+  private evictOldestChannelIfNeeded(channelKey: string): void {
+    if (this.channelNextSeq.has(channelKey)) return
+    while (
+      this.channelNextSeq.size >= this.maxChannels ||
+      this.channelLogs.size >= this.maxChannels ||
+      this.channelIdempotency.size >= this.maxChannels
+    ) {
+      const oldestKey =
+        this.channelNextSeq.keys().next().value ??
+        this.channelLogs.keys().next().value ??
+        this.channelIdempotency.keys().next().value
+      if (oldestKey === undefined) break
+      this.channelNextSeq.delete(oldestKey)
+      this.channelLogs.delete(oldestKey)
+      this.channelIdempotency.delete(oldestKey)
     }
-    this.streamListeners.add(entry)
-    return () => this.streamListeners.delete(entry)
   }
 
   getState(nodeId: string, key: string, tenantId: string = DEFAULT_TENANT_ID): StateRecord | undefined {
@@ -207,13 +213,16 @@ export class BusStateEventStore {
   publishEvent(tenantId: string, env: SyncEventEnvelope): PublishEventResult {
     const channelKey = makeScopedChannelKey(tenantId, env.channelId)
     let seen = this.channelIdempotency.get(channelKey)
-    if (!seen) {
-      seen = new Set<string>()
-      this.channelIdempotency.set(channelKey, seen)
-    }
-    if (seen.has(env.idempotencyKey)) {
+    if (seen?.has(env.idempotencyKey)) {
       return { duplicate: true, seq: env.seq }
     }
+    this.evictOldestChannelIfNeeded(channelKey)
+    if (!seen) {
+      seen = new Set<string>()
+    } else {
+      this.channelIdempotency.delete(channelKey)
+    }
+    this.channelIdempotency.set(channelKey, seen)
     if (seen.size >= this.maxIdempotencyKeys) {
       const oldestKey = seen.values().next().value
       if (oldestKey !== undefined) seen.delete(oldestKey)
@@ -221,14 +230,17 @@ export class BusStateEventStore {
     seen.add(env.idempotencyKey)
 
     const assignedSeq = (this.channelNextSeq.get(channelKey) ?? 0) + 1
+    this.channelNextSeq.delete(channelKey)
     this.channelNextSeq.set(channelKey, assignedSeq)
 
     const stored: SyncEventEnvelope = { ...env, seq: assignedSeq }
     let log = this.channelLogs.get(channelKey)
     if (!log) {
       log = []
-      this.channelLogs.set(channelKey, log)
+    } else {
+      this.channelLogs.delete(channelKey)
     }
+    this.channelLogs.set(channelKey, log)
     log.push(stored)
     if (log.length > this.maxEventsPerChannel) log.shift()
 
@@ -268,17 +280,6 @@ export class BusStateEventStore {
     tenantId: string = DEFAULT_TENANT_ID,
   ): SyncEventEnvelope[] {
     return this.getChannelEvents(channelId, afterSeq, tenantId, this.maxEventResumeBatch)
-  }
-
-  emitStream(tenantId: string, frame: StreamDataFrame, sourceNodeId: string): void {
-    for (const listener of this.streamListeners) {
-      if (listener.tenantId !== undefined && listener.tenantId !== tenantId) continue
-      try {
-        listener.fn(frame, sourceNodeId)
-      } catch {
-        // Isolate listener exceptions
-      }
-    }
   }
 
   async handleChannelFrame(
@@ -412,52 +413,6 @@ export class BusStateEventStore {
         for (const env of events) {
           await transport.send({ type: 'event:pub', envelope: env }, { priority: 'control' })
         }
-        return true
-      }
-      case 'stream:data': {
-        const cap = entry.streamCaps.get(frame.streamId)
-        if (!cap) return true
-        const preOk = await deps.checkPreGuardsOnly(
-          entry.principal,
-          `stream:${frame.streamId}`,
-          entry.manifest.nodeId,
-          entry.tenantId,
-        )
-        if (!preOk) return true
-        const post = await deps.checkPostGuards(
-          entry.principal,
-          `stream:${frame.streamId}`,
-          entry.manifest.nodeId,
-          entry.tenantId,
-          cap,
-        )
-        if (!post.ok) return true
-        this.emitStream(entry.tenantId, frame, entry.manifest.nodeId)
-        return true
-      }
-      case 'stream:ctrl': {
-        if (!frame.targetNodeId) return true
-        const preAuth = await deps.checkPreAuth(
-          entry.principal,
-          `stream:${frame.streamId}`,
-          frame.targetNodeId,
-          undefined,
-          entry.tenantId,
-        )
-        if (!preAuth.ok) return true
-        const target = deps.nodes.get(makeScopedNodeKey(entry.tenantId, frame.targetNodeId))
-        if (!target?.transport) return true
-        const cap = target.streamCaps.get(frame.streamId)
-        if (!cap) return true
-        const post = await deps.checkPostGuards(
-          entry.principal,
-          `stream:${frame.streamId}`,
-          frame.targetNodeId,
-          entry.tenantId,
-          cap,
-        )
-        if (!post.ok) return true
-        await target.transport.send(frame, { priority: 'control' }).catch(() => {})
         return true
       }
       default:

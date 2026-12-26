@@ -4,7 +4,23 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import type { DshWebServerLike } from '../src/index.js'
+import {
+  PROTOCOL_VERSION,
+  type NodeManifest,
+  type WireFrame,
+} from '@workbench/protocol'
+import {
+  IrohClientTransport,
+  deriveEndpointIdFromSecretKeyHex,
+  loadOrCreateSecretKeyHex,
+} from '@workbench/transport-iroh'
+import {
+  DeviceCapabilityBus,
+  IrohGatewayBridge,
+  apply,
+  type DshCordisContext,
+  type DshWebServerLike,
+} from '../src/index.js'
 import { IrohPairingStore } from '../src/iroh-pairing-store.js'
 import {
   registerIrohPairingRoutes,
@@ -282,5 +298,311 @@ describe('@workbench/dsh-gateway iroh pairing store & Owner-only HTTP routes', (
 
     dispose()
     expect(routes.size).toBe(0)
+  })
+
+  it('wires real IrohGatewayBridge + IrohPairingStore + routes: opens real pairing window, rolls back on store error, hydrates on restart, and enforces tombstones against static config', async () => {
+    const tmpHome = mkdtempSync(join(tmpdir(), 'dsh-pairing-real-iroh-'))
+    tempDirs.push(tmpHome)
+
+    const approvedPeerKey = loadOrCreateSecretKeyHex()
+    const approvedPeerId = deriveEndpointIdFromSecretKeyHex(approvedPeerKey)
+    const staticRevokedKey = loadOrCreateSecretKeyHex()
+    const staticRevokedId = deriveEndpointIdFromSecretKeyHex(staticRevokedKey)
+    const rollbackPeerId = 'c'.repeat(64)
+
+    const makeManifest = (nodeId: string): NodeManifest => ({
+      protocolVersion: PROTOCOL_VERSION,
+      nodeId,
+      name: `Paired ${nodeId}`,
+      version: '0.2.0',
+      trustTier: 'remote-node',
+      provides: [{ id: 'peer.ping', kind: 'command', description: 'Ping', exposeToAgent: true }],
+    })
+
+    const bus1 = new DeviceCapabilityBus()
+    const store1 = new IrohPairingStore({ dshHome: tmpHome })
+    const bridge1 = new IrohGatewayBridge(
+      bus1,
+      {
+        enabled: true,
+        relayMode: 'disabled',
+        allowedPeerIds: [staticRevokedId],
+      },
+      undefined,
+      store1,
+    )
+
+    const routes = new Map<
+      string,
+      (req: IncomingMessage, res: ServerResponse, peer?: unknown) => Promise<void> | void
+    >()
+    const webServer: DshWebServerLike = {
+      register(opts) {
+        routes.set(opts.path, opts.handler)
+        return () => routes.delete(opts.path)
+      },
+    }
+    const disposeRoutes = registerIrohPairingRoutes({
+      webServer,
+      store: store1,
+      irohController: bridge1,
+    })
+
+    const ownerPeer = { principal: { kind: 'owner' } }
+    let bus2: DeviceCapabilityBus | undefined
+    let bridge2: IrohGatewayBridge | undefined
+    let client1: IrohClientTransport | undefined
+    let client2: IrohClientTransport | undefined
+    let clientRevoked: IrohClientTransport | undefined
+    const applyCleanups: Array<() => void> = []
+
+    try {
+      const status1 = await bridge1.start()
+      expect(status1.endpointId).toBeTruthy()
+      expect(status1.ticket).toBeTruthy()
+      expect(await bridge1.listAllowedPeers()).toContain(staticRevokedId)
+
+      // 1. POST /iroh/pairing/open delegates to real IrohGatewayBridge -> non-null pairingTicket
+      const openRes = makeMockRes()
+      await routes.get('/api/workbench-gateway/iroh/pairing/open')!(
+        makeMockReq('POST', '/api/workbench-gateway/iroh/pairing/open', { ttlMs: 30_000 }),
+        openRes.res,
+        ownerPeer,
+      )
+      expect(openRes.getStatus()).toBe(200)
+      const openBody = openRes.getBody()
+      expect(typeof openBody.pairingTicket).toBe('string')
+      expect((openBody.pairingTicket as string).length).toBeGreaterThan(0)
+
+      // GET /iroh/peers queries live bridge.listPendingPairings cleanly
+      const listRes = makeMockRes()
+      await routes.get('/api/workbench-gateway/iroh/peers')!(
+        makeMockReq('GET', '/api/workbench-gateway/iroh/peers'),
+        listRes.res,
+        ownerPeer,
+      )
+      expect(listRes.getStatus()).toBe(200)
+      expect(listRes.getBody().endpointId).toBe(status1.endpointId)
+      await bridge1.closePairingWindow()
+
+      // 2. Invalid input rejected BEFORE allowPeer (never pollutes live endpoint allowlist)
+      const badPortRes = makeMockRes()
+      await routes.get('/api/workbench-gateway/iroh/peers/approve')!(
+        makeMockReq('POST', '/api/workbench-gateway/iroh/peers/approve', {
+          endpointId: rollbackPeerId,
+          tunnelTargetPort: 70_000,
+        }),
+        badPortRes.res,
+        ownerPeer,
+      )
+      expect(badPortRes.getStatus()).toBe(400)
+      expect(badPortRes.getBody().code).toBe('INVALID_TUNNEL_PORT')
+      expect(await bridge1.listAllowedPeers()).not.toContain(rollbackPeerId)
+
+      // 3. If store.approvePeer throws after allowPeer, route rolls back via bridge.revokePeer
+      const origApprove = store1.approvePeer.bind(store1)
+      store1.approvePeer = () => {
+        throw new Error('DISK_FULL_SIMULATED')
+      }
+      const failStoreRes = makeMockRes()
+      await routes.get('/api/workbench-gateway/iroh/peers/approve')!(
+        makeMockReq('POST', '/api/workbench-gateway/iroh/peers/approve', {
+          endpointId: rollbackPeerId,
+          label: 'Should Rollback',
+        }),
+        failStoreRes.res,
+        ownerPeer,
+      )
+      store1.approvePeer = origApprove
+      expect(failStoreRes.getStatus()).toBe(400)
+      expect(failStoreRes.getBody().code).toBe('APPROVE_FAILED')
+      expect(await bridge1.listAllowedPeers()).not.toContain(rollbackPeerId)
+
+      // 4. Approve real peer via HTTP route -> live allowlist updated + real QUIC handshake succeeds
+      const approveRes = makeMockRes()
+      await routes.get('/api/workbench-gateway/iroh/peers/approve')!(
+        makeMockReq('POST', '/api/workbench-gateway/iroh/peers/approve', {
+          endpointId: approvedPeerId,
+          label: 'Paired Phone',
+        }),
+        approveRes.res,
+        ownerPeer,
+      )
+      expect(approveRes.getStatus()).toBe(200)
+      expect(await bridge1.listAllowedPeers()).toContain(approvedPeerId)
+
+      client1 = new IrohClientTransport({
+        ticket: status1.ticket!,
+        secretKeyHex: approvedPeerKey,
+        relayMode: 'disabled',
+      })
+      const ack1 = new Promise<WireFrame>((resolveAck) => {
+        client1!.onFrame((f) => {
+          if (f.type === 'hello:ack') resolveAck(f)
+        })
+      })
+      await client1.open()
+      await client1.send({ type: 'hello', manifest: makeManifest('paired-node-1') })
+      expect(await ack1).toMatchObject({ type: 'hello:ack', ok: true })
+      await client1.close()
+      client1 = undefined
+
+      // 5. Revoke statically configured peer -> tombstone persisted
+      const revokeRes = makeMockRes()
+      await routes.get('/api/workbench-gateway/iroh/peers/revoke')!(
+        makeMockReq('POST', '/api/workbench-gateway/iroh/peers/revoke', {
+          endpointId: staticRevokedId,
+          reason: 'static-peer-compromised',
+        }),
+        revokeRes.res,
+        ownerPeer,
+      )
+      expect(revokeRes.getStatus()).toBe(200)
+
+      disposeRoutes()
+      await bridge1.stop()
+      await bus1.dispose()
+
+      // 6. Restart: new IrohGatewayBridge + reloaded IrohPairingStore with SAME static allowedPeerIds
+      bus2 = new DeviceCapabilityBus()
+      const store2 = new IrohPairingStore({ dshHome: tmpHome })
+      bridge2 = new IrohGatewayBridge(
+        bus2,
+        {
+          enabled: true,
+          relayMode: 'disabled',
+          allowedPeerIds: [staticRevokedId],
+        },
+        undefined,
+        store2,
+      )
+      const status2 = await bridge2.start()
+      const allowedAfterRestart = await bridge2.listAllowedPeers()
+      expect(allowedAfterRestart).toContain(approvedPeerId)
+      expect(allowedAfterRestart).not.toContain(staticRevokedId)
+
+      // Approved peer still connects over real QUIC after restart
+      client2 = new IrohClientTransport({
+        ticket: status2.ticket!,
+        secretKeyHex: approvedPeerKey,
+        relayMode: 'disabled',
+      })
+      const ack2 = new Promise<WireFrame>((resolveAck) => {
+        client2!.onFrame((f) => {
+          if (f.type === 'hello:ack') resolveAck(f)
+        })
+      })
+      await client2.open()
+      await client2.send({ type: 'hello', manifest: makeManifest('paired-node-restarted') })
+      expect(await ack2).toMatchObject({ type: 'hello:ack', ok: true })
+      await client2.close()
+      client2 = undefined
+
+      // Static peer blocked by revocation tombstone is rejected over real QUIC with PEER_NOT_ALLOWED
+      clientRevoked = new IrohClientTransport({
+        ticket: status2.ticket!,
+        secretKeyHex: staticRevokedKey,
+        relayMode: 'disabled',
+      })
+      const revokedClosedReason = new Promise<string>((resolveClose) => {
+        clientRevoked!.onClose((reason) => resolveClose(reason ?? ''))
+      })
+      try {
+        await clientRevoked.open()
+        const reason = await Promise.race([
+          revokedClosedReason,
+          new Promise<string>((_, rejectTimeout) =>
+            setTimeout(() => rejectTimeout(new Error('Expected revoked peer to close')), 5000),
+          ),
+        ])
+        expect(reason).toContain('PEER_NOT_ALLOWED')
+      } catch (err) {
+        expect(String(err)).toMatch(/PEER_NOT_ALLOWED|closed/i)
+      }
+      await clientRevoked.close()
+      clientRevoked = undefined
+
+      await bridge2.stop()
+      bridge2 = undefined
+      await bus2.dispose()
+      bus2 = undefined
+
+      // 7. Full plugin apply() instantiates shared IrohPairingStore alongside IrohGatewayBridge & hydrates across restart
+      const pluginRoutes = new Map<
+        string,
+        (req: IncomingMessage, res: ServerResponse, peer?: unknown) => Promise<void> | void
+      >()
+      const pluginCtx: DshCordisContext = {
+        effect(factory) {
+          applyCleanups.push(factory())
+        },
+        inject(deps, cb) {
+          if (deps.includes('webServer')) {
+            cb({
+              inject: pluginCtx.inject,
+              effect: pluginCtx.effect,
+              webServer: {
+                register(opts) {
+                  pluginRoutes.set(opts.path, opts.handler)
+                  return () => pluginRoutes.delete(opts.path)
+                },
+              },
+            })
+          }
+        },
+      }
+      apply(pluginCtx, {
+        wsEnabled: false,
+        irohPairingDshHome: tmpHome,
+        iroh: {
+          enabled: true,
+          relayMode: 'disabled',
+          allowedPeerIds: [staticRevokedId],
+        },
+      })
+
+      const deadline = Date.now() + 8000
+      let pluginEndpointId: string | null = null
+      while (Date.now() < deadline && !pluginEndpointId) {
+        const pr = makeMockRes()
+        await pluginRoutes.get('/api/workbench-gateway/iroh/peers')!(
+          makeMockReq('GET', '/api/workbench-gateway/iroh/peers'),
+          pr.res,
+          ownerPeer,
+        )
+        const body = pr.getBody()
+        if (typeof body.endpointId === 'string' && body.endpointId.length > 0) {
+          pluginEndpointId = body.endpointId
+          expect((body.peers as Array<{ endpointId: string }>).map((p) => p.endpointId)).toContain(
+            approvedPeerId,
+          )
+          expect(
+            (body.revocations as Array<{ endpointId: string }>).map((r) => r.endpointId),
+          ).toContain(staticRevokedId)
+          break
+        }
+        await new Promise((r) => setTimeout(r, 30))
+      }
+      expect(pluginEndpointId).toBeTruthy()
+
+      const pluginOpenRes = makeMockRes()
+      await pluginRoutes.get('/api/workbench-gateway/iroh/pairing/open')!(
+        makeMockReq('POST', '/api/workbench-gateway/iroh/pairing/open', { ttlMs: 30_000 }),
+        pluginOpenRes.res,
+        ownerPeer,
+      )
+      expect(pluginOpenRes.getStatus()).toBe(200)
+      expect(typeof pluginOpenRes.getBody().pairingTicket).toBe('string')
+      expect((pluginOpenRes.getBody().pairingTicket as string).length).toBeGreaterThan(0)
+    } finally {
+      for (const fn of applyCleanups.splice(0)) fn()
+      await client1?.close().catch(() => {})
+      await client2?.close().catch(() => {})
+      await clientRevoked?.close().catch(() => {})
+      await bridge1.stop().catch(() => {})
+      await bridge2?.stop().catch(() => {})
+      await bus1.dispose().catch(() => {})
+      await bus2?.dispose().catch(() => {})
+    }
   })
 })

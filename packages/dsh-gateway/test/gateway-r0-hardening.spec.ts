@@ -15,6 +15,7 @@ import {
   apply,
   renderBoundedToolOutput,
   sanitizeUntrustedDescription,
+  validateArgsAgainstSchema,
   type DshCordisContext,
   type DshToolDefinition,
 } from '../src/index.js'
@@ -363,6 +364,17 @@ describe('@workbench/dsh-gateway R0-A2 bus, auth & tool-bridge hardening', () =>
     expect(qRes.getStatus()).toBe(400)
     expect(qRes.getBody().code).toBe('TOKEN_IN_QUERY_FORBIDDEN')
 
+    const qResUpper = makeMockRes()
+    expect(
+      await admitOwnerRequest(
+        { admit: async () => ({ peer: { principal: { kind: 'owner' } } }) },
+        { ...baseReq, url: '/api/workbench-gateway/nodes?Token=leaked' } as IncomingMessage,
+        qResUpper.res,
+      ),
+    ).toBe(false)
+    expect(qResUpper.getStatus()).toBe(400)
+    expect(qResUpper.getBody().code).toBe('TOKEN_IN_QUERY_FORBIDDEN')
+
     for (const badPeer of [null, {}, { foo: 1 }, { id: '' }, { principal: null }, { principal: { kind: 'share-viewer' } }]) {
       const rDirect = makeMockRes()
       expect(await admitOwnerRequest(undefined, baseReq, rDirect.res, badPeer)).toBe(false)
@@ -463,7 +475,7 @@ describe('@workbench/dsh-gateway R0-A2 bus, auth & tool-bridge hardening', () =>
     expect(badTenantRes.getStatus()).toBe(400)
     expect(badTenantRes.getBody().code).toBe('INVALID_TENANT_ID')
 
-    // Valid /nodes -> Cache-Control: no-store + ETag + 304 on If-None-Match
+    // Valid /nodes -> Cache-Control: no-store + tenant-scoped ETag + 304 on matching If-None-Match
     const okNodes = makeMockRes()
     await nodesRoute!.handler(
       { headers: {}, url: '/api/workbench-gateway/nodes' } as IncomingMessage,
@@ -473,7 +485,7 @@ describe('@workbench/dsh-gateway R0-A2 bus, auth & tool-bridge hardening', () =>
     expect(okNodes.getStatus()).toBe(200)
     expect(okNodes.getHeaders()['Cache-Control']).toBe('no-store')
     const etag = okNodes.getHeaders().ETag
-    expect(etag).toMatch(/^"v\d+"$/)
+    expect(etag).toMatch(/^"v\d+:\*"$/)
 
     const notMod = makeMockRes()
     await nodesRoute!.handler(
@@ -482,6 +494,26 @@ describe('@workbench/dsh-gateway R0-A2 bus, auth & tool-bridge hardening', () =>
       ownerPeer,
     )
     expect(notMod.getStatus()).toBe(304)
+
+    // Distinct ?tenantId= queries produce distinct ETags and never cross-304
+    const aliceNodes = makeMockRes()
+    await nodesRoute!.handler(
+      { headers: { 'if-none-match': etag }, url: '/api/workbench-gateway/nodes?tenantId=alice' } as IncomingMessage,
+      aliceNodes.res,
+      ownerPeer,
+    )
+    expect(aliceNodes.getStatus()).toBe(200)
+    const aliceEtag = aliceNodes.getHeaders().ETag
+    expect(aliceEtag).toMatch(/^"v\d+:alice"$/)
+
+    const bobWithAliceEtag = makeMockRes()
+    await nodesRoute!.handler(
+      { headers: { 'if-none-match': aliceEtag }, url: '/api/workbench-gateway/nodes?tenantId=bob' } as IncomingMessage,
+      bobWithAliceEtag.res,
+      ownerPeer,
+    )
+    expect(bobWithAliceEtag.getStatus()).toBe(200)
+    expect(bobWithAliceEtag.getHeaders().ETag).toMatch(/^"v\d+:bob"$/)
   })
 
   it('hardens DshToolBridge: zero lazy thrashing, 64 KiB output cap, sanitized descriptions, inputSchema & AbortSignal', async () => {
@@ -601,5 +633,152 @@ describe('@workbench/dsh-gateway R0-A2 bus, auth & tool-bridge hardening', () =>
     expect(Buffer.byteLength(cappedList, 'utf8')).toBeLessThanOrEqual(64 * 1024)
     expect(Buffer.byteLength(cappedInvoke, 'utf8')).toBeLessThanOrEqual(64 * 1024)
     expect(Buffer.byteLength(cappedDirect, 'utf8')).toBeLessThanOrEqual(64 * 1024)
+  })
+
+  it('prevents ghost-node execution on hello:ack send failure, validates schema.items recursively, and bounds BusStateEventStore channels', async () => {
+    // 1. Ghost-node cleanup on hello:ack send failure (P1-4)
+    const bus = new DeviceCapabilityBus({
+      policy: {
+        rules: [
+          { nodeId: 'ghost-node', allowActions: ['rpc:local.run'] },
+          { nodeId: 'ev-node', allowActions: ['event:sensor.alerts'] },
+        ],
+      },
+      maxChannels: 3,
+    })
+    buses.push(bus)
+
+    let localExecuted = 0
+    bus.registerLocalNode(
+      {
+        protocolVersion: PROTOCOL_VERSION,
+        nodeId: 'local-target',
+        name: 'Local Target',
+        version: '0.2.0',
+        trustTier: 'owner-inproc',
+        provides: [{ id: 'local.run', kind: 'command', description: 'Run local command' }],
+      },
+      {
+        'local.run': () => {
+          localExecuted += 1
+          return { ok: true }
+        },
+      },
+    )
+
+    const allRegisteredFrameHandlers: Array<(frame: WireFrame) => void> = []
+    const activeFrameHandlers = new Set<(frame: WireFrame) => void>()
+    const activeCloseHandlers = new Set<(reason?: string) => void>()
+    let closeCalled = 0
+
+    const brokenAckTransport: TransportChannel = {
+      kind: 'broken-ack',
+      async send(frame) {
+        if (frame.type === 'hello:ack') {
+          throw new Error('HELLO_ACK_WRITE_FAIL')
+        }
+      },
+      onFrame(fn) {
+        allRegisteredFrameHandlers.push(fn)
+        activeFrameHandlers.add(fn)
+        return () => activeFrameHandlers.delete(fn)
+      },
+      onClose(fn) {
+        activeCloseHandlers.add(fn)
+        return () => activeCloseHandlers.delete(fn)
+      },
+      async close() {
+        closeCalled += 1
+      },
+    }
+
+    const attPromise = bus.attachTransport(brokenAckTransport, { expectedTrustTier: 'remote-node' })
+    for (const fn of [...activeFrameHandlers]) {
+      fn({ type: 'hello', manifest: makeNodeManifest('ghost-node') })
+    }
+    await expect(attPromise).rejects.toThrow(/HELLO_ACK_WRITE_FAIL/)
+
+    expect(closeCalled).toBe(1)
+    expect(activeFrameHandlers.size).toBe(0)
+    expect(activeCloseHandlers.size).toBe(0)
+    expect(bus.getNodeManifest('ghost-node')).toBeUndefined()
+
+    // Even if a buggy transport invokes previously captured frame callbacks after failure, nothing executes!
+    for (const fn of allRegisteredFrameHandlers) {
+      fn({ type: 'rpc:req', id: 'ghost-rpc-1', targetNodeId: 'local-target', method: 'local.run' })
+    }
+    await new Promise((r) => setTimeout(r, 25))
+    expect(localExecuted).toBe(0)
+
+    // 2. Recursive schema.items validation (P1-14)
+    const arraySchema = {
+      type: 'object',
+      required: ['waypoints'],
+      properties: {
+        waypoints: {
+          type: 'array',
+          minItems: 1,
+          items: {
+            type: 'object',
+            required: ['x', 'y'],
+            additionalProperties: false,
+            properties: {
+              x: { type: 'number', minimum: -100, maximum: 100 },
+              y: { type: 'number', minimum: -100, maximum: 100 },
+            },
+          },
+        },
+        scores: {
+          type: 'array',
+          items: { type: 'integer', minimum: 0, maximum: 10 },
+        },
+      },
+    }
+    expect(validateArgsAgainstSchema({ waypoints: [{ x: 10, y: -20 }], scores: [0, 5, 10] }, arraySchema)).toEqual({
+      ok: true,
+    })
+    expect(validateArgsAgainstSchema({ waypoints: [{ x: 150, y: 0 }] }, arraySchema)).toMatchObject({
+      ok: false,
+      error: expect.stringContaining('params.waypoints[0].x'),
+    })
+    expect(validateArgsAgainstSchema({ waypoints: [{ x: 0 }] }, arraySchema)).toMatchObject({
+      ok: false,
+      error: expect.stringContaining('params.waypoints[0].y is required'),
+    })
+    expect(validateArgsAgainstSchema({ waypoints: [{ x: 0, y: 0 }], scores: [1, 'bad'] }, arraySchema)).toMatchObject({
+      ok: false,
+      error: expect.stringContaining('params.scores[1]'),
+    })
+    const pollutedItems = JSON.parse('{"waypoints":[{"x":0,"y":0,"__proto__":{"pwn":true}}]}')
+    expect(validateArgsAgainstSchema(pollutedItems, arraySchema)).toMatchObject({
+      ok: false,
+      error: expect.stringContaining('__proto__ is forbidden'),
+    })
+
+    // 3. BusStateEventStore maxChannels LRU cap (P2-4)
+    const [evHost, evPeer] = createMockTransportPair()
+    const attEv = bus.attachTransport(evHost, { expectedTrustTier: 'remote-node' })
+    await evPeer.send({ type: 'hello', manifest: makeNodeManifest('ev-node') })
+    await attEv
+
+    for (let ch = 1; ch <= 5; ch += 1) {
+      await evPeer.send({
+        type: 'event:pub',
+        envelope: {
+          channelId: `dyn-ch-${ch}`,
+          seq: 1,
+          idempotencyKey: `k-${ch}`,
+          topic: 'sensor.alerts',
+          sourceNodeId: 'ev-node',
+          ts: Date.now(),
+        },
+      })
+    }
+    await new Promise((r) => setTimeout(r, 30))
+    expect(bus.getChannelEvents('dyn-ch-1')).toHaveLength(0)
+    expect(bus.getChannelEvents('dyn-ch-2')).toHaveLength(0)
+    expect(bus.getChannelEvents('dyn-ch-3')).toHaveLength(1)
+    expect(bus.getChannelEvents('dyn-ch-4')).toHaveLength(1)
+    expect(bus.getChannelEvents('dyn-ch-5')).toHaveLength(1)
   })
 })
