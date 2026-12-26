@@ -278,8 +278,13 @@ export function createSseLeaderController(options: SseLeaderOptions): SseLeaderC
   }
 
   const resignBroadcastLeader = () => {
+    if (electionTimer !== null) {
+      clearTimeout(electionTimer)
+      electionTimer = null
+    }
     if (!leader) return
     leader = false
+    lastLeaderHbAt = 0
     if (hbTimer !== null) {
       clearInterval(hbTimer)
       hbTimer = null
@@ -408,6 +413,13 @@ export function createSseLeaderController(options: SseLeaderOptions): SseLeaderC
     }
   }
 
+  const resumeBroadcastLeaseIfNeeded = () => {
+    if (stopped || mode !== 'broadcast_lease' || env.isDocumentHidden() || leader) return
+    const initialJitter = Math.min(500, Math.max(80, Math.floor(heartbeatIntervalMs / 6)))
+    scheduleLeaseElection(initialJitter + Math.floor(env.random() * 200))
+    broadcast({ type: 'leader-query', tabId })
+  }
+
   const onVisibilityChange: EventListener = () => {
     if (stopped) return
     if (mode === 'direct_fallback') {
@@ -415,6 +427,19 @@ export function createSseLeaderController(options: SseLeaderOptions): SseLeaderC
       else openSseAsLeader()
     } else if (mode === 'web_locks' && !env.isDocumentHidden() && !leader && !lockAbort) {
       acquireWebLock()
+    } else if (mode === 'broadcast_lease' && !env.isDocumentHidden() && !leader) {
+      resumeBroadcastLeaseIfNeeded()
+    }
+  }
+
+  const onPageShow: EventListener = () => {
+    if (stopped) return
+    if (mode === 'direct_fallback') {
+      if (!env.isDocumentHidden() && !source) openSseAsLeader()
+    } else if (mode === 'web_locks' && !env.isDocumentHidden() && !leader && !lockAbort) {
+      acquireWebLock()
+    } else if (mode === 'broadcast_lease' && !env.isDocumentHidden() && !leader) {
+      resumeBroadcastLeaseIfNeeded()
     }
   }
 
@@ -443,6 +468,7 @@ export function createSseLeaderController(options: SseLeaderOptions): SseLeaderC
         channel.onmessage = handleChannelMessage
       }
       env.addWindowListener('pagehide', onPageHideOrFreeze)
+      env.addWindowListener('pageshow', onPageShow)
       env.addWindowListener('beforeunload', onPageHideOrFreeze)
       env.addDocumentListener('freeze', onPageHideOrFreeze)
       env.addDocumentListener('visibilitychange', onVisibilityChange)
@@ -473,6 +499,7 @@ export function createSseLeaderController(options: SseLeaderOptions): SseLeaderC
       if (stopped) return
       stopped = true
       env.removeWindowListener('pagehide', onPageHideOrFreeze)
+      env.removeWindowListener('pageshow', onPageShow)
       env.removeWindowListener('beforeunload', onPageHideOrFreeze)
       env.removeDocumentListener('freeze', onPageHideOrFreeze)
       env.removeDocumentListener('visibilitychange', onVisibilityChange)

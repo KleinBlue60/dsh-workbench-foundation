@@ -163,14 +163,14 @@ export async function rehearseShadowMerge(
   let mergedCleanly = false
   let conflictOutput: string | null = null
   const commandResults: ShadowMergeCommandResult[] = []
-  let shadowCleanedUp = false
+  let result: ShadowMergeRehearsalResult | null = null
 
   try {
     const mergeRes = runGit(shadowDir, ['merge', '--no-ff', '--no-commit', branchName])
     if (!mergeRes.ok) {
       conflictOutput = `${mergeRes.stdout}\n${mergeRes.stderr}`.trim()
       runGit(shadowDir, ['merge', '--abort'])
-      return {
+      result = {
         ok: false,
         mergedCleanly: false,
         baseHeadSha,
@@ -180,31 +180,33 @@ export async function rehearseShadowMerge(
         durationMs: Date.now() - startedAt,
         shadowCleanedUp: false,
       }
-    }
-    mergedCleanly = true
+    } else {
+      mergedCleanly = true
 
-    const cmdEnv = input.env ?? buildMinimalEnvWhitelist({ targetKind: 'generic' })
-    const defaultTimeoutMs = input.timeoutMs ?? 60_000
-    for (const cmd of input.commands ?? []) {
-      const res = await runVerificationCommand(shadowDir, cmd, defaultTimeoutMs, cmdEnv)
-      commandResults.push(res)
-      if (res.timedOut || res.exitCode !== 0) {
-        break
+      const cmdEnv = input.env ?? buildMinimalEnvWhitelist({ targetKind: 'generic' })
+      const defaultTimeoutMs = input.timeoutMs ?? 60_000
+      for (const cmd of input.commands ?? []) {
+        const res = await runVerificationCommand(shadowDir, cmd, defaultTimeoutMs, cmdEnv)
+        commandResults.push(res)
+        if (res.timedOut || res.exitCode !== 0) {
+          break
+        }
+      }
+
+      const allCommandsPassed = commandResults.every((r) => !r.timedOut && r.exitCode === 0)
+      result = {
+        ok: mergedCleanly && allCommandsPassed,
+        mergedCleanly,
+        baseHeadSha: readGitHeadSha(shadowDir) ?? baseHeadSha,
+        branchHeadSha,
+        conflictOutput: null,
+        commandResults,
+        durationMs: Date.now() - startedAt,
+        shadowCleanedUp: false,
       }
     }
-
-    const allCommandsPassed = commandResults.every((r) => !r.timedOut && r.exitCode === 0)
-    return {
-      ok: mergedCleanly && allCommandsPassed,
-      mergedCleanly,
-      baseHeadSha: readGitHeadSha(shadowDir) ?? baseHeadSha,
-      branchHeadSha,
-      conflictOutput: null,
-      commandResults,
-      durationMs: Date.now() - startedAt,
-      shadowCleanedUp: true,
-    }
   } finally {
+    let cleaned = false
     try {
       runGit(shadowDir, ['merge', '--abort'])
     } catch {
@@ -217,9 +219,17 @@ export async function rehearseShadowMerge(
         rmSync(shadowDir, { recursive: true, force: true })
       }
       runGit(repoRoot, ['worktree', 'prune'])
-      shadowCleanedUp = !existsSync(shadowDir)
+      cleaned = !existsSync(shadowDir)
     } catch {
-      shadowCleanedUp = !existsSync(shadowDir)
+      cleaned = !existsSync(shadowDir)
+    }
+    if (result) {
+      result.shadowCleanedUp = cleaned
     }
   }
+
+  if (!result) {
+    throw new BoardDomainError('CONFLICT', 'Shadow merge rehearsal failed unexpectedly', 500)
+  }
+  return result
 }

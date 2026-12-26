@@ -143,6 +143,15 @@ describe('R2 Persistent Approval Ledger & E-Stop Store (Invariants A1–A4)', ()
         nowMs: clock + 300,
       }),
     ).toBeNull()
+    // P2-3: omitting manifestFingerprint when row has manifest_fingerprint IS NOT NULL MUST also fail
+    expect(
+      ledger.claimForExecution({
+        id: req1.id,
+        paramsSha256: paramsSha,
+        policyVersion: 1,
+        nowMs: clock + 300,
+      }),
+    ).toBeNull()
 
     // 20-way concurrent claim race -> EXACTLY 1 winner, 19 nulls!
     const claims = await Promise.all(

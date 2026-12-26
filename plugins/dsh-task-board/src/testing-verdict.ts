@@ -1,4 +1,10 @@
-import { readEvidenceBundle, recordDeliverySignoff } from './evidence-bundle.js'
+import { existsSync } from 'node:fs'
+import {
+  readEvidenceBundle,
+  recordDeliverySignoff,
+  resolveTaskEvidenceDir,
+  verifyEvidenceBundle,
+} from './evidence-bundle.js'
 import { linkAttachmentsToMessage } from './store-attachments.js'
 import type { TaskBoardStore } from './store.js'
 import {
@@ -57,16 +63,60 @@ export function submitTestingVerdict(
   const issueItems = input.items.filter((i) => i.status === 'issue')
   const passedItems = input.items.filter((i) => i.status === 'passed')
 
-  if (
-    (input.verdict === 'approve_local_merge' || input.verdict === 'approve_pr') &&
-    issueItems.length > 0
-  ) {
+  const isApproval =
+    input.verdict === 'approve_local_merge' || input.verdict === 'approve_pr'
+  if (isApproval && issueItems.length > 0) {
     throw new BoardDomainError(
       'TESTING_ISSUES_OPEN',
       `Cannot approve task "${task.id}" while ${issueItems.length} item(s) are marked as issue`,
       409,
       { issueItemIds: issueItems.map((i) => i.id) },
     )
+  }
+
+  const submittedBundleSha = input.bundleRootSha256?.trim() ?? ''
+  const expectedBundleDir = resolveTaskEvidenceDir(
+    task.projectId,
+    task.id,
+    task.specVersion,
+    input.dshHome,
+  )
+  const diskBundle = readEvidenceBundle(task.projectId, task.id, task.specVersion, input.dshHome)
+  let verifiedSignoffBundleSha: string | null = null
+  if (submittedBundleSha || (isApproval && (diskBundle || existsSync(expectedBundleDir)))) {
+    if (!diskBundle) {
+      throw new BoardDomainError(
+        'EVIDENCE_INTEGRITY_FAILED',
+        `Evidence bundle missing or unreadable for task "${task.id}" spec v${task.specVersion}`,
+        409,
+      )
+    }
+    const check = verifyEvidenceBundle(diskBundle.bundleDir)
+    if (!check.valid) {
+      throw new BoardDomainError(
+        'EVIDENCE_INTEGRITY_FAILED',
+        `Evidence bundle failed integrity check: ${check.mismatches.join(', ')}`,
+        409,
+        { mismatches: check.mismatches },
+      )
+    }
+    if (submittedBundleSha && submittedBundleSha !== diskBundle.manifest.rootSha256) {
+      throw new BoardDomainError(
+        'EVIDENCE_INTEGRITY_FAILED',
+        'bundleRootSha256 does not match the current evidence bundle manifest',
+        409,
+        {
+          expectedRootSha256: diskBundle.manifest.rootSha256,
+          submittedRootSha256: submittedBundleSha,
+        },
+      )
+    }
+    verifiedSignoffBundleSha = diskBundle.manifest.rootSha256
+  } else if (diskBundle) {
+    const check = verifyEvidenceBundle(diskBundle.bundleDir)
+    if (check.valid) {
+      verifiedSignoffBundleSha = diskBundle.manifest.rootSha256
+    }
   }
 
   let nextPreserveIds = [...task.mustPreserveItemIds]
@@ -123,27 +173,19 @@ export function submitTestingVerdict(
   })
 
   let signoffId: number | null = null
-  const diskBundle = readEvidenceBundle(task.projectId, task.id, task.specVersion, input.dshHome)
-  const signoffBundleSha =
-    input.bundleRootSha256?.trim() ||
-    diskBundle?.manifest.rootSha256 ||
-    input.artifactHash?.trim() ||
-    'unbundled'
-  const signoffVerdict =
-    input.verdict === 'approve_local_merge' || input.verdict === 'approve_pr'
-      ? 'approved'
-      : 'rejected'
-  const signoff = recordDeliverySignoff(store, {
-    taskId: task.id,
-    specVersion: task.specVersion,
-    bundleRootSha256: signoffBundleSha,
-    verdict: signoffVerdict,
-    actor: input.actor?.trim() || 'owner',
-    device: input.device ?? null,
-    viewport: input.viewport ?? null,
-    notes: input.note?.trim() || null,
-  })
-  signoffId = signoff.id
+  if (verifiedSignoffBundleSha) {
+    const signoff = recordDeliverySignoff(store, {
+      taskId: task.id,
+      specVersion: task.specVersion,
+      bundleRootSha256: verifiedSignoffBundleSha,
+      verdict: isApproval ? 'approved' : 'rejected',
+      actor: input.actor?.trim() || 'owner',
+      device: input.device ?? null,
+      viewport: input.viewport ?? null,
+      notes: input.note?.trim() || null,
+    })
+    signoffId = signoff.id
+  }
 
   if (input.verdict === 'partial_pass' || input.verdict === 'reject_impl') {
     const moved = store.transitionStage({

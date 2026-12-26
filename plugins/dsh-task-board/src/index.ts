@@ -626,12 +626,14 @@ export {
 export {
   acquireRepoMergeLock, assertPrPushAllowed, finalizeTaskAndCleanup, listPendingCleanups,
   normalizeRepoLockKey, reclaimPendingCleanups, rehearseShadowMerge, releaseRepoMergeLock,
-  resolveArchivesRoot, runPreflightChecks, submitTestingVerdict, type FinalizeTaskInput,
-  type RehearseShadowMergeInput, type RunPreflightInput, type ShadowMergeCommandSpec,
+  resolveArchivesRoot, runPreflightChecks, submitTestingVerdict, verifyHeldRepoMergeLock,
+  type FinalizeTaskInput, type RehearseShadowMergeInput, type RunPreflightInput,
+  type ShadowMergeCommandSpec,
 } from './preflight-merge.js'
 export {
   cancelMergeQueueItem, claimNextMerge, completeMergeQueueItem, drainMergeQueue,
-  enqueueMerge, failMergeQueueItem, listMergeQueue, type DrainMergeQueueResult, type EnqueueMergeInput,
+  enqueueMerge, failMergeQueueItem, listMergeQueue, type DrainMergeQueueExecutorContext,
+  type DrainMergeQueueResult, type EnqueueMergeInput,
 } from './merge-queue.js'
 export {
   generateEvidenceBundle, listDeliverySignoffs, readEvidenceBundle, recordDeliverySignoff,

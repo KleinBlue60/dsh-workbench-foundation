@@ -16,7 +16,7 @@ import type { MemoryOutboxWorker } from './memory-outbox-worker.js'
 import { finalizeTaskAndCleanup, rehearseShadowMerge } from './preflight-merge.js'
 import type { PreviewManager } from './preview-manager.js'
 import type { TaskBoardStore } from './store.js'
-import { getTaskWorktree } from './store-slice2.js'
+import { deleteTaskWorktreeRecord, getTaskWorktree } from './store-slice2.js'
 import {
   BoardDomainError,
   type DeliverySignoffVerdict,
@@ -126,27 +126,32 @@ export async function handlePipelineRoute(
       throw new BoardDomainError('INVALID_INPUT', 'bundleRootSha256 is required', 400)
     }
     const existing = readEvidenceBundle(task.projectId, task.id, task.specVersion, deps.dshHome)
-    if (existing) {
-      const check = verifyEvidenceBundle(existing.bundleDir)
-      if (!check.valid) {
-        throw new BoardDomainError(
-          'EVIDENCE_INTEGRITY_FAILED',
-          `Evidence bundle failed integrity check: ${check.mismatches.join(', ')}`,
-          409,
-          { mismatches: check.mismatches },
-        )
-      }
-      if (existing.manifest.rootSha256 !== bundleRootSha256) {
-        throw new BoardDomainError(
-          'EVIDENCE_INTEGRITY_FAILED',
-          'bundleRootSha256 does not match the current evidence bundle manifest',
-          409,
-          {
-            expectedRootSha256: existing.manifest.rootSha256,
-            submittedRootSha256: bundleRootSha256,
-          },
-        )
-      }
+    if (!existing) {
+      throw new BoardDomainError(
+        'EVIDENCE_INTEGRITY_FAILED',
+        `Evidence bundle missing for task "${task.id}" spec v${task.specVersion}`,
+        409,
+      )
+    }
+    const check = verifyEvidenceBundle(existing.bundleDir)
+    if (!check.valid) {
+      throw new BoardDomainError(
+        'EVIDENCE_INTEGRITY_FAILED',
+        `Evidence bundle failed integrity check: ${check.mismatches.join(', ')}`,
+        409,
+        { mismatches: check.mismatches },
+      )
+    }
+    if (existing.manifest.rootSha256 !== bundleRootSha256) {
+      throw new BoardDomainError(
+        'EVIDENCE_INTEGRITY_FAILED',
+        'bundleRootSha256 does not match the current evidence bundle manifest',
+        409,
+        {
+          expectedRootSha256: existing.manifest.rootSha256,
+          submittedRootSha256: bundleRootSha256,
+        },
+      )
     }
 
     const signoff = recordDeliverySignoff(store, {
@@ -225,7 +230,7 @@ export async function handlePipelineRoute(
     }
     const result = await drainMergeQueue(store, {
       repoRoot: project.rootPath,
-      executor: async (item) => {
+      executor: async (item, { heldMergeLockHolderId }) => {
         const rehearsal = await rehearseShadowMerge({
           projectRoot: project.rootPath,
           baseBranch: item.baseBranch,
@@ -239,7 +244,7 @@ export async function handlePipelineRoute(
           }
         }
         const savedWt = getTaskWorktree(store, item.taskId)
-        await finalizeTaskAndCleanup(
+        const finalized = await finalizeTaskAndCleanup(
           { store, previewManager, outboxWorker, dshHome: deps.dshHome },
           {
             taskId: item.taskId,
@@ -248,8 +253,15 @@ export async function handlePipelineRoute(
             branchName: item.branchName,
             baseBranch: item.baseBranch,
             expectedArtifactHash: savedWt?.lastArtifactHash ?? undefined,
+            heldMergeLockHolderId,
           },
         )
+        if (
+          finalized.worktreeCleanupStatus === 'removed' ||
+          finalized.worktreeCleanupStatus === 'already_absent'
+        ) {
+          deleteTaskWorktreeRecord(store, item.taskId)
+        }
         return { ok: true }
       },
     })

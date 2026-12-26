@@ -308,11 +308,11 @@ export class SqliteApprovalLedger implements ApprovalLedgerPort {
            SET state = 'executing', executed_at_ms = ?
            WHERE id = ? AND state = 'approved' AND expires_at_ms > ?
              AND params_sha256 = ? AND policy_version = ?
-             AND (? IS NULL OR manifest_fingerprint IS NULL OR manifest_fingerprint = ?)
+             AND (manifest_fingerprint IS NULL OR manifest_fingerprint = ?)
              AND ${LIVE_TASK_FENCE_SQL}
              AND ${ESTOP_CLEAR_SQL};`,
         )
-        .run(nowMs, input.id, nowMs, input.paramsSha256, input.policyVersion, fp, fp)
+        .run(nowMs, input.id, nowMs, input.paramsSha256, input.policyVersion, fp)
       if (Number(res.changes ?? 0) !== 1) return null
       return decodeApprovalRow(db.prepare('SELECT * FROM approvals WHERE id = ?;').get(input.id) as Record<string, unknown>)
     })

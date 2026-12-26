@@ -5828,13 +5828,87 @@ function inspectWebp(buf) {
   assertDimensionsWithinCap(width, height, MAX_IMAGE_DIMENSION, "WebP");
   return { width, height };
 }
+function skipGifSubBlocks(buf, startPos) {
+  let pos = startPos;
+  while (pos < buf.length) {
+    const subLen = buf[pos++];
+    if (subLen === 0) return pos;
+    if (pos + subLen > buf.length) {
+      rejectMime("Truncated GIF data sub-block");
+    }
+    pos += subLen;
+  }
+  rejectMime("Unterminated GIF data sub-block sequence");
+}
 function inspectGif(buf) {
   if (buf.length < 14) rejectMime("Truncated GIF image");
   const width = buf.readUInt16LE(6);
   const height = buf.readUInt16LE(8);
   assertDimensionsWithinCap(width, height, MAX_GIF_DIMENSION, "GIF");
-  if (buf[buf.length - 1] !== 59) {
-    rejectMime("GIF image missing trailer byte or contains trailing polyglot bytes", {
+  const packed = buf[10];
+  let pos = 13;
+  if ((packed & 128) !== 0) {
+    const gctBytes = 3 * (1 << (packed & 7) + 1);
+    pos += gctBytes;
+    if (pos >= buf.length) {
+      rejectMime("Truncated GIF global color table");
+    }
+  }
+  let sawTrailer = false;
+  while (pos < buf.length) {
+    const introducer = buf[pos++];
+    if (introducer === 59) {
+      if (pos < buf.length) {
+        rejectMime("Trailing bytes detected after GIF trailer (polyglot payload rejected)", {
+          reason: "TRAILING_BYTES_POLYGLOT",
+          format: "GIF",
+          trailingBytes: buf.length - pos
+        });
+      }
+      sawTrailer = true;
+      break;
+    }
+    if (introducer === 44) {
+      if (pos + 9 > buf.length) {
+        rejectMime("Truncated GIF image descriptor");
+      }
+      const frameW = buf.readUInt16LE(pos + 4);
+      const frameH = buf.readUInt16LE(pos + 6);
+      if (frameW > MAX_GIF_DIMENSION || frameH > MAX_GIF_DIMENSION || frameW * frameH > MAX_IMAGE_PIXELS) {
+        rejectMime(`GIF frame dimensions ${frameW}x${frameH} exceed limit`, {
+          reason: "PIXEL_BOMB",
+          format: "GIF",
+          width: frameW,
+          height: frameH
+        });
+      }
+      const imgPacked = buf[pos + 8];
+      pos += 9;
+      if ((imgPacked & 128) !== 0) {
+        const lctBytes = 3 * (1 << (imgPacked & 7) + 1);
+        pos += lctBytes;
+      }
+      if (pos >= buf.length) {
+        rejectMime("Truncated GIF image LZW data");
+      }
+      pos += 1;
+      pos = skipGifSubBlocks(buf, pos);
+      continue;
+    }
+    if (introducer === 33) {
+      if (pos >= buf.length) {
+        rejectMime("Truncated GIF extension block");
+      }
+      pos += 1;
+      pos = skipGifSubBlocks(buf, pos);
+      continue;
+    }
+    rejectMime(`Malformed GIF block introducer 0x${introducer.toString(16)}`, {
+      format: "GIF"
+    });
+  }
+  if (!sawTrailer) {
+    rejectMime("GIF image missing trailer byte", {
       reason: "TRAILING_BYTES_POLYGLOT",
       format: "GIF"
     });
@@ -6319,6 +6393,43 @@ function parseByteRange(rangeHeader, totalSize) {
   }
   return { start, end };
 }
+function resolveThumbContentTypeFromRelPath(relPath, fallbackMime) {
+  const lower = relPath.toLowerCase();
+  if (lower.endsWith(".webp")) return "image/webp";
+  if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
+  if (lower.endsWith(".png")) return "image/png";
+  if (lower.endsWith(".gif")) return "image/gif";
+  return fallbackMime;
+}
+async function pipeFileToResponse(diskPath, res, range) {
+  await new Promise((resolveStream, rejectStream) => {
+    const rs = range ? createReadStream2(diskPath, { start: range.start, end: range.end }) : createReadStream2(diskPath);
+    let settled = false;
+    const onClose = () => {
+      if (!rs.destroyed) rs.destroy();
+      if (!settled) {
+        settled = true;
+        resolveStream();
+      }
+    };
+    const onFinish = () => {
+      if (!settled) {
+        settled = true;
+        resolveStream();
+      }
+    };
+    const onError = (err) => {
+      if (!settled) {
+        settled = true;
+        rejectStream(err);
+      }
+    };
+    rs.once("error", onError);
+    res.once("close", onClose);
+    res.once("finish", onFinish);
+    rs.pipe(res);
+  });
+}
 function assertCleanPathSegment(raw, label) {
   if (raw.includes("..") || raw.includes("/") || raw.includes("\\") || raw.includes("\0")) {
     throw new BoardDomainError("WORKTREE_BOUNDARY_VIOLATION", `Invalid ${label} path segment`, 403);
@@ -6479,7 +6590,11 @@ async function handleAttachmentRoute(deps, method, subPath, url, req, res) {
         return true;
       }
       const st = statSync3(diskPath);
-      const contentType = att.mimeType === "text/plain" ? "text/plain; charset=utf-8" : att.mimeType;
+      const isTranscodedThumb = Boolean(
+        att.thumbRelPath && chosenRel === att.thumbRelPath && att.thumbRelPath !== att.storedRelPath
+      );
+      const baseMime = isTranscodedThumb ? resolveThumbContentTypeFromRelPath(chosenRel, att.mimeType) : att.mimeType;
+      const contentType = baseMime === "text/plain" ? "text/plain; charset=utf-8" : baseMime;
       const commonHeaders = {
         "Content-Type": contentType,
         "X-Content-Type-Options": "nosniff",
@@ -6526,13 +6641,7 @@ async function handleAttachmentRoute(deps, method, subPath, url, req, res) {
             res.end();
             return true;
           }
-          await new Promise((resolveStream, rejectStream) => {
-            const rs = createReadStream2(diskPath, { start: parsed.start, end: parsed.end });
-            rs.on("error", rejectStream);
-            res.on("close", resolveStream);
-            res.on("finish", resolveStream);
-            rs.pipe(res);
-          });
+          await pipeFileToResponse(diskPath, res, parsed);
           return true;
         }
       }
@@ -6541,13 +6650,7 @@ async function handleAttachmentRoute(deps, method, subPath, url, req, res) {
         res.end();
         return true;
       }
-      await new Promise((resolveStream, rejectStream) => {
-        const rs = createReadStream2(diskPath);
-        rs.on("error", rejectStream);
-        res.on("close", resolveStream);
-        res.on("finish", resolveStream);
-        rs.pipe(res);
-      });
+      await pipeFileToResponse(diskPath, res);
       return true;
     }
   }
@@ -7286,7 +7389,7 @@ function listDeliverySignoffs(store, taskId, specVersion) {
 
 // src/preflight-merge.ts
 import { randomUUID as randomUUID7 } from "node:crypto";
-import { existsSync as existsSync15, readFileSync as readFileSync7 } from "node:fs";
+import { existsSync as existsSync16, readFileSync as readFileSync7 } from "node:fs";
 import { resolve as resolve10 } from "node:path";
 
 // src/finalize-cleanup.ts
@@ -7321,7 +7424,9 @@ async function finalizeTaskAndCleanup(deps, input) {
     cleanupStepsExecuted.push("merge_or_pr");
   } else {
     assertPrPushAllowed({ force: input.forcePush });
-    const lock = acquireRepoMergeLock(store, project.rootPath, task.id);
+    const callerProvidedLock = input.heldMergeLockHolderId !== void 0;
+    const verifiedCallerLock = callerProvidedLock ? verifyHeldRepoMergeLock(store, project.rootPath, input.heldMergeLockHolderId) : null;
+    const ownedLock = callerProvidedLock ? null : acquireRepoMergeLock(store, project.rootPath, task.id);
     try {
       const preflight = runPreflightChecks(store, {
         taskId: task.id,
@@ -7332,7 +7437,8 @@ async function finalizeTaskAndCleanup(deps, input) {
         remoteName: input.remoteName,
         chosenBaseline: input.chosenBaseline,
         expectedArtifactHash: input.expectedArtifactHash,
-        artifactPaths: input.artifactPaths
+        artifactPaths: input.artifactPaths,
+        heldMergeLockHolderId: verifiedCallerLock?.holderId
       });
       if (input.mode === "local_merge") {
         assertLegalStageTransition(task, "done");
@@ -7346,6 +7452,20 @@ async function finalizeTaskAndCleanup(deps, input) {
         }
         if (input.branchName) {
           const safeBranch = assertValidGitRef(input.branchName, "branchName");
+          const expectedBaseBranch = input.baseBranch?.trim() ? assertValidGitRef(input.baseBranch, "baseBranch") : project.defaultBranch?.trim() ? assertValidGitRef(project.defaultBranch, "baseBranch") : null;
+          const headBranchRes = runGit(project.rootPath, ["rev-parse", "--abbrev-ref", "HEAD"]);
+          const currentBranch = headBranchRes.ok ? headBranchRes.stdout.trim() : "";
+          if (!headBranchRes.ok || !currentBranch || currentBranch === "HEAD" || expectedBaseBranch && currentBranch !== expectedBaseBranch) {
+            throw new BoardDomainError(
+              "PREFLIGHT_BLOCKED",
+              expectedBaseBranch ? `Repository root is checked out on "${currentBranch || "unknown"}" instead of expected base branch "${expectedBaseBranch}"` : `Repository root is in detached HEAD or unknown branch state ("${currentBranch || "unknown"}")`,
+              409,
+              {
+                expectedBaseBranch,
+                currentBranch: currentBranch || null
+              }
+            );
+          }
           const mergeRes = runGit(project.rootPath, [
             "merge",
             "--no-ff",
@@ -7388,7 +7508,9 @@ async function finalizeTaskAndCleanup(deps, input) {
       }
       cleanupStepsExecuted.push("merge_or_pr");
     } finally {
-      releaseRepoMergeLock(store, project.rootPath, lock.holderId);
+      if (ownedLock) {
+        releaseRepoMergeLock(store, project.rootPath, ownedLock.holderId);
+      }
     }
   }
   const stopRes = await previewManager.stopTaskPreviews(task.id, `finalize_${input.mode}`);
@@ -7585,6 +7707,7 @@ function reclaimPendingCleanups(store, options = {}) {
 }
 
 // src/testing-verdict.ts
+import { existsSync as existsSync13 } from "node:fs";
 function formatTestingFeedbackMessage(input) {
   const lines = [];
   const meta = [`verdict=${input.verdict}`];
@@ -7620,13 +7743,58 @@ function submitTestingVerdict(store, input) {
   }
   const issueItems = input.items.filter((i) => i.status === "issue");
   const passedItems = input.items.filter((i) => i.status === "passed");
-  if ((input.verdict === "approve_local_merge" || input.verdict === "approve_pr") && issueItems.length > 0) {
+  const isApproval = input.verdict === "approve_local_merge" || input.verdict === "approve_pr";
+  if (isApproval && issueItems.length > 0) {
     throw new BoardDomainError(
       "TESTING_ISSUES_OPEN",
       `Cannot approve task "${task.id}" while ${issueItems.length} item(s) are marked as issue`,
       409,
       { issueItemIds: issueItems.map((i) => i.id) }
     );
+  }
+  const submittedBundleSha = input.bundleRootSha256?.trim() ?? "";
+  const expectedBundleDir = resolveTaskEvidenceDir(
+    task.projectId,
+    task.id,
+    task.specVersion,
+    input.dshHome
+  );
+  const diskBundle = readEvidenceBundle(task.projectId, task.id, task.specVersion, input.dshHome);
+  let verifiedSignoffBundleSha = null;
+  if (submittedBundleSha || isApproval && (diskBundle || existsSync13(expectedBundleDir))) {
+    if (!diskBundle) {
+      throw new BoardDomainError(
+        "EVIDENCE_INTEGRITY_FAILED",
+        `Evidence bundle missing or unreadable for task "${task.id}" spec v${task.specVersion}`,
+        409
+      );
+    }
+    const check = verifyEvidenceBundle(diskBundle.bundleDir);
+    if (!check.valid) {
+      throw new BoardDomainError(
+        "EVIDENCE_INTEGRITY_FAILED",
+        `Evidence bundle failed integrity check: ${check.mismatches.join(", ")}`,
+        409,
+        { mismatches: check.mismatches }
+      );
+    }
+    if (submittedBundleSha && submittedBundleSha !== diskBundle.manifest.rootSha256) {
+      throw new BoardDomainError(
+        "EVIDENCE_INTEGRITY_FAILED",
+        "bundleRootSha256 does not match the current evidence bundle manifest",
+        409,
+        {
+          expectedRootSha256: diskBundle.manifest.rootSha256,
+          submittedRootSha256: submittedBundleSha
+        }
+      );
+    }
+    verifiedSignoffBundleSha = diskBundle.manifest.rootSha256;
+  } else if (diskBundle) {
+    const check = verifyEvidenceBundle(diskBundle.bundleDir);
+    if (check.valid) {
+      verifiedSignoffBundleSha = diskBundle.manifest.rootSha256;
+    }
   }
   let nextPreserveIds = [...task.mustPreserveItemIds];
   let nextItems = input.items.map((i) => ({ ...i }));
@@ -7673,20 +7841,19 @@ function submitTestingVerdict(store, input) {
     });
   });
   let signoffId = null;
-  const diskBundle = readEvidenceBundle(task.projectId, task.id, task.specVersion, input.dshHome);
-  const signoffBundleSha = input.bundleRootSha256?.trim() || diskBundle?.manifest.rootSha256 || input.artifactHash?.trim() || "unbundled";
-  const signoffVerdict = input.verdict === "approve_local_merge" || input.verdict === "approve_pr" ? "approved" : "rejected";
-  const signoff = recordDeliverySignoff(store, {
-    taskId: task.id,
-    specVersion: task.specVersion,
-    bundleRootSha256: signoffBundleSha,
-    verdict: signoffVerdict,
-    actor: input.actor?.trim() || "owner",
-    device: input.device ?? null,
-    viewport: input.viewport ?? null,
-    notes: input.note?.trim() || null
-  });
-  signoffId = signoff.id;
+  if (verifiedSignoffBundleSha) {
+    const signoff = recordDeliverySignoff(store, {
+      taskId: task.id,
+      specVersion: task.specVersion,
+      bundleRootSha256: verifiedSignoffBundleSha,
+      verdict: isApproval ? "approved" : "rejected",
+      actor: input.actor?.trim() || "owner",
+      device: input.device ?? null,
+      viewport: input.viewport ?? null,
+      notes: input.note?.trim() || null
+    });
+    signoffId = signoff.id;
+  }
   if (input.verdict === "partial_pass" || input.verdict === "reject_impl") {
     const moved = store.transitionStage({
       taskId: task.id,
@@ -7718,12 +7885,12 @@ function submitTestingVerdict(store, input) {
 // src/shadow-merge.ts
 import { spawn } from "node:child_process";
 import { randomUUID as randomUUID6 } from "node:crypto";
-import { existsSync as existsSync14, mkdirSync as mkdirSync9, rmSync as rmSync2 } from "node:fs";
+import { existsSync as existsSync15, mkdirSync as mkdirSync9, rmSync as rmSync2 } from "node:fs";
 import { resolve as resolve9 } from "node:path";
 
 // src/process-manager.ts
 import { execFile as execFile2 } from "node:child_process";
-import { existsSync as existsSync13 } from "node:fs";
+import { existsSync as existsSync14 } from "node:fs";
 import { createConnection } from "node:net";
 import { join as join11 } from "node:path";
 var MINIMAL_OS_ENV_KEYS = [
@@ -7766,11 +7933,11 @@ function looksLikeElectron(exePath) {
 function resolveManagedNodeExecutable(options = {}) {
   const sourceEnv = options.sourceEnv ?? process.env;
   const override = options.overridePath?.trim();
-  if (override && existsSync13(override)) {
+  if (override && existsSync14(override)) {
     return { executable: override, source: "override", isElectron: looksLikeElectron(override) };
   }
   const fromEnv = sourceEnv.DSH_MANAGED_NODE?.trim();
-  if (fromEnv && existsSync13(fromEnv)) {
+  if (fromEnv && existsSync14(fromEnv)) {
     return { executable: fromEnv, source: "env", isElectron: looksLikeElectron(fromEnv) };
   }
   const candidates = [...options.extraCandidatePaths ?? []];
@@ -7794,7 +7961,7 @@ function resolveManagedNodeExecutable(options = {}) {
     }
   }
   for (const candidate of candidates) {
-    if (candidate && existsSync13(candidate)) {
+    if (candidate && existsSync14(candidate)) {
       return { executable: candidate, source: "managed_dsh", isElectron: looksLikeElectron(candidate) };
     }
   }
@@ -8145,14 +8312,14 @@ async function rehearseShadowMerge(input) {
   let mergedCleanly = false;
   let conflictOutput = null;
   const commandResults = [];
-  let shadowCleanedUp = false;
+  let result = null;
   try {
     const mergeRes = runGit(shadowDir, ["merge", "--no-ff", "--no-commit", branchName]);
     if (!mergeRes.ok) {
       conflictOutput = `${mergeRes.stdout}
 ${mergeRes.stderr}`.trim();
       runGit(shadowDir, ["merge", "--abort"]);
-      return {
+      result = {
         ok: false,
         mergedCleanly: false,
         baseHeadSha,
@@ -8162,29 +8329,31 @@ ${mergeRes.stderr}`.trim();
         durationMs: Date.now() - startedAt,
         shadowCleanedUp: false
       };
-    }
-    mergedCleanly = true;
-    const cmdEnv = input.env ?? buildMinimalEnvWhitelist({ targetKind: "generic" });
-    const defaultTimeoutMs = input.timeoutMs ?? 6e4;
-    for (const cmd of input.commands ?? []) {
-      const res = await runVerificationCommand(shadowDir, cmd, defaultTimeoutMs, cmdEnv);
-      commandResults.push(res);
-      if (res.timedOut || res.exitCode !== 0) {
-        break;
+    } else {
+      mergedCleanly = true;
+      const cmdEnv = input.env ?? buildMinimalEnvWhitelist({ targetKind: "generic" });
+      const defaultTimeoutMs = input.timeoutMs ?? 6e4;
+      for (const cmd of input.commands ?? []) {
+        const res = await runVerificationCommand(shadowDir, cmd, defaultTimeoutMs, cmdEnv);
+        commandResults.push(res);
+        if (res.timedOut || res.exitCode !== 0) {
+          break;
+        }
       }
+      const allCommandsPassed = commandResults.every((r) => !r.timedOut && r.exitCode === 0);
+      result = {
+        ok: mergedCleanly && allCommandsPassed,
+        mergedCleanly,
+        baseHeadSha: readGitHeadSha(shadowDir) ?? baseHeadSha,
+        branchHeadSha,
+        conflictOutput: null,
+        commandResults,
+        durationMs: Date.now() - startedAt,
+        shadowCleanedUp: false
+      };
     }
-    const allCommandsPassed = commandResults.every((r) => !r.timedOut && r.exitCode === 0);
-    return {
-      ok: mergedCleanly && allCommandsPassed,
-      mergedCleanly,
-      baseHeadSha: readGitHeadSha(shadowDir) ?? baseHeadSha,
-      branchHeadSha,
-      conflictOutput: null,
-      commandResults,
-      durationMs: Date.now() - startedAt,
-      shadowCleanedUp: true
-    };
   } finally {
+    let cleaned = false;
     try {
       runGit(shadowDir, ["merge", "--abort"]);
     } catch {
@@ -8192,15 +8361,22 @@ ${mergeRes.stderr}`.trim();
     try {
       detachNtfsJunctions(shadowDir, worktreesRoot);
       const rmRes = runGit(repoRoot, ["worktree", "remove", "--force", shadowDir]);
-      if (!rmRes.ok && existsSync14(shadowDir)) {
+      if (!rmRes.ok && existsSync15(shadowDir)) {
         rmSync2(shadowDir, { recursive: true, force: true });
       }
       runGit(repoRoot, ["worktree", "prune"]);
-      shadowCleanedUp = !existsSync14(shadowDir);
+      cleaned = !existsSync15(shadowDir);
     } catch {
-      shadowCleanedUp = !existsSync14(shadowDir);
+      cleaned = !existsSync15(shadowDir);
+    }
+    if (result) {
+      result.shadowCleanedUp = cleaned;
     }
   }
+  if (!result) {
+    throw new BoardDomainError("CONFLICT", "Shadow merge rehearsal failed unexpectedly", 500);
+  }
+  return result;
 }
 
 // src/preflight-merge.ts
@@ -8246,6 +8422,37 @@ function acquireRepoMergeLock(store, repoRoot, taskId, options = {}) {
     ).run(repoLockKey, taskId, holderId, ts, holderPid, leaseExpiresAt);
   });
   return { repoLockKey, holderId, leaseExpiresAt };
+}
+function verifyHeldRepoMergeLock(store, repoRoot, holderId) {
+  const cleanHolder = holderId.trim();
+  const repoLockKey = normalizeRepoLockKey(repoRoot);
+  const { row, nowMs } = store.readControl((db, now) => ({
+    row: db.prepare(
+      "SELECT repo_key, task_id, holder_id, lease_expires_at FROM repo_merge_locks WHERE repo_key = ?;"
+    ).get(repoLockKey),
+    nowMs: now()
+  }));
+  const leaseExpiresAt = row ? Number(row.lease_expires_at ?? 0) : 0;
+  const expired = Boolean(row && leaseExpiresAt > 0 && leaseExpiresAt <= nowMs);
+  if (!cleanHolder || !row || expired || String(row.holder_id) !== cleanHolder) {
+    throw new BoardDomainError(
+      "MERGE_LOCK_HELD",
+      "Provided heldMergeLockHolderId does not hold an active merge lock for this repository",
+      409,
+      {
+        repoLockKey,
+        providedHolderId: cleanHolder || null,
+        heldByTaskId: row && !expired ? String(row.task_id) : null,
+        heldByHolderId: row && !expired ? String(row.holder_id) : null
+      }
+    );
+  }
+  return {
+    repoLockKey,
+    holderId: String(row.holder_id),
+    taskId: String(row.task_id),
+    leaseExpiresAt
+  };
 }
 function releaseRepoMergeLock(store, repoRoot, holderId) {
   const repoLockKey = normalizeRepoLockKey(repoRoot);
@@ -8380,7 +8587,7 @@ function runPreflightChecks(store, input) {
   let hashMatched = null;
   let pathPolicyStatus = null;
   let hardBlockedPaths = [];
-  if (input.worktreePath && existsSync15(input.worktreePath)) {
+  if (input.worktreePath && existsSync16(input.worktreePath)) {
     artifactChecked = true;
     currentArtifactHash = computeWorktreeArtifactHash(input.worktreePath, input.artifactPaths, {
       targetBaseRef: input.bindTargetBaseRef && targetBaseRef ? targetBaseRef : void 0
@@ -8406,7 +8613,7 @@ function runPreflightChecks(store, input) {
         const refForBase = targetBaseRef ?? "HEAD";
         const beforeRes = runGit(input.worktreePath, ["show", `${refForBase}:${rel}`]);
         const full = resolve10(input.worktreePath, rel);
-        const after = existsSync15(full) ? readFileSync7(full, "utf8") : null;
+        const after = existsSync16(full) ? readFileSync7(full, "utf8") : null;
         pkgComparisons[rel] = {
           before: beforeRes.ok ? beforeRes.stdout : null,
           after
@@ -8456,12 +8663,18 @@ function runPreflightChecks(store, input) {
   const activeLockRow = lockExpired ? void 0 : lockRow;
   const heldByTaskId = activeLockRow ? String(activeLockRow.task_id) : null;
   const heldByHolderId = activeLockRow ? String(activeLockRow.holder_id) : null;
-  const mutexOk = !activeLockRow || heldByTaskId === task.id;
+  const providedHolderId = input.heldMergeLockHolderId !== void 0 ? input.heldMergeLockHolderId.trim() : void 0;
+  const mutexOk = providedHolderId !== void 0 ? Boolean(providedHolderId && activeLockRow && heldByHolderId === providedHolderId) : !activeLockRow || heldByTaskId === task.id;
   if (!mutexOk) {
     blockers.push({
       code: "MERGE_LOCK_HELD",
-      message: `Repository merge lock held by task "${heldByTaskId}"`,
-      details: { repoLockKey, heldByTaskId, heldByHolderId }
+      message: providedHolderId !== void 0 ? "Provided heldMergeLockHolderId does not hold an active merge lock for this repository" : `Repository merge lock held by task "${heldByTaskId}"`,
+      details: {
+        repoLockKey,
+        heldByTaskId,
+        heldByHolderId,
+        ...providedHolderId !== void 0 ? { providedHolderId: providedHolderId || null } : {}
+      }
     });
   }
   const localBlockers = [...blockers];
@@ -8726,7 +8939,7 @@ async function drainMergeQueue(store, options) {
       if (!next) break;
       processed += 1;
       try {
-        const res = await options.executor(next);
+        const res = await options.executor(next, { heldMergeLockHolderId: lock.holderId });
         if (res.ok) {
           completeMergeQueueItem(store, next.id);
           mergedTaskIds.push(next.taskId);
@@ -8813,27 +9026,32 @@ async function handlePipelineRoute(deps, method, subPath, url, req, res) {
       throw new BoardDomainError("INVALID_INPUT", "bundleRootSha256 is required", 400);
     }
     const existing = readEvidenceBundle(task.projectId, task.id, task.specVersion, deps.dshHome);
-    if (existing) {
-      const check = verifyEvidenceBundle(existing.bundleDir);
-      if (!check.valid) {
-        throw new BoardDomainError(
-          "EVIDENCE_INTEGRITY_FAILED",
-          `Evidence bundle failed integrity check: ${check.mismatches.join(", ")}`,
-          409,
-          { mismatches: check.mismatches }
-        );
-      }
-      if (existing.manifest.rootSha256 !== bundleRootSha256) {
-        throw new BoardDomainError(
-          "EVIDENCE_INTEGRITY_FAILED",
-          "bundleRootSha256 does not match the current evidence bundle manifest",
-          409,
-          {
-            expectedRootSha256: existing.manifest.rootSha256,
-            submittedRootSha256: bundleRootSha256
-          }
-        );
-      }
+    if (!existing) {
+      throw new BoardDomainError(
+        "EVIDENCE_INTEGRITY_FAILED",
+        `Evidence bundle missing for task "${task.id}" spec v${task.specVersion}`,
+        409
+      );
+    }
+    const check = verifyEvidenceBundle(existing.bundleDir);
+    if (!check.valid) {
+      throw new BoardDomainError(
+        "EVIDENCE_INTEGRITY_FAILED",
+        `Evidence bundle failed integrity check: ${check.mismatches.join(", ")}`,
+        409,
+        { mismatches: check.mismatches }
+      );
+    }
+    if (existing.manifest.rootSha256 !== bundleRootSha256) {
+      throw new BoardDomainError(
+        "EVIDENCE_INTEGRITY_FAILED",
+        "bundleRootSha256 does not match the current evidence bundle manifest",
+        409,
+        {
+          expectedRootSha256: existing.manifest.rootSha256,
+          submittedRootSha256: bundleRootSha256
+        }
+      );
     }
     const signoff = recordDeliverySignoff(store, {
       taskId: task.id,
@@ -8897,7 +9115,7 @@ async function handlePipelineRoute(deps, method, subPath, url, req, res) {
     }
     const result = await drainMergeQueue(store, {
       repoRoot: project.rootPath,
-      executor: async (item) => {
+      executor: async (item, { heldMergeLockHolderId }) => {
         const rehearsal = await rehearseShadowMerge({
           projectRoot: project.rootPath,
           baseBranch: item.baseBranch,
@@ -8911,7 +9129,7 @@ async function handlePipelineRoute(deps, method, subPath, url, req, res) {
           };
         }
         const savedWt = getTaskWorktree(store, item.taskId);
-        await finalizeTaskAndCleanup(
+        const finalized = await finalizeTaskAndCleanup(
           { store, previewManager, outboxWorker, dshHome: deps.dshHome },
           {
             taskId: item.taskId,
@@ -8919,9 +9137,13 @@ async function handlePipelineRoute(deps, method, subPath, url, req, res) {
             worktreePath: savedWt?.worktreePath,
             branchName: item.branchName,
             baseBranch: item.baseBranch,
-            expectedArtifactHash: savedWt?.lastArtifactHash ?? void 0
+            expectedArtifactHash: savedWt?.lastArtifactHash ?? void 0,
+            heldMergeLockHolderId
           }
         );
+        if (finalized.worktreeCleanupStatus === "removed" || finalized.worktreeCleanupStatus === "already_absent") {
+          deleteTaskWorktreeRecord(store, item.taskId);
+        }
         return { ok: true };
       }
     });
@@ -8933,7 +9155,7 @@ async function handlePipelineRoute(deps, method, subPath, url, req, res) {
 
 // src/preview-deliverables.ts
 import { spawn as spawn2 } from "node:child_process";
-import { existsSync as existsSync16, mkdirSync as mkdirSync10, realpathSync as realpathSync2, statSync as statSync4 } from "node:fs";
+import { existsSync as existsSync17, lstatSync as lstatSync6, mkdirSync as mkdirSync10, realpathSync as realpathSync2, statSync as statSync4 } from "node:fs";
 import { homedir as homedir8 } from "node:os";
 import { extname, isAbsolute as isAbsolute4, join as join12, relative as relative4, resolve as resolve11 } from "node:path";
 var MIME_TYPES = {
@@ -9262,6 +9484,11 @@ var FORBIDDEN_CLI_FLAG_NAMES = /* @__PURE__ */ new Set([
   "-encodedcommand",
   "-enc"
 ]);
+var ALLOWED_NODE_PRE_SCRIPT_FLAGS = /* @__PURE__ */ new Set([
+  "--no-warnings",
+  "--enable-source-maps",
+  "--no-deprecation"
+]);
 function isPathInsideAnyRoot(candidatePath, roots) {
   for (const root of roots) {
     if (!root) continue;
@@ -9315,7 +9542,7 @@ function validateCliPreviewCommand(input) {
   }
   const safeCwd = resolveCanonicalPath(rawCwd);
   const isNode = isManagedNodeExecutable(exe);
-  const exeInsideRoot = isAbsolute4(exe) && existsSync16(exe) && isPathInsideAnyRoot(exe, roots);
+  const exeInsideRoot = isAbsolute4(exe) && existsSync17(exe) && isPathInsideAnyRoot(exe, roots);
   if (!isNode && !exeInsideRoot) {
     throw new BoardDomainError(
       "PREVIEW_COMMAND_FORBIDDEN",
@@ -9334,16 +9561,32 @@ function validateCliPreviewCommand(input) {
         403
       );
     }
-    const lower = arg.toLowerCase();
-    const flagPart = lower.includes("=") ? lower.slice(0, lower.indexOf("=")) : lower;
-    if (!sawScriptArg && FORBIDDEN_CLI_FLAG_NAMES.has(flagPart)) {
-      throw new BoardDomainError(
-        "PREVIEW_COMMAND_FORBIDDEN",
-        `Flag "${flagPart}" is forbidden in cli_or_api preview baseArgs`,
-        403
-      );
-    }
-    if (isNode && !sawScriptArg && !arg.startsWith("-") && arg !== "--") {
+    if (isNode && !sawScriptArg) {
+      if (arg === "--" || arg === "-") {
+        throw new BoardDomainError(
+          "PREVIEW_COMMAND_FORBIDDEN",
+          `Argument "${arg}" is forbidden before Node preview script argument`,
+          403
+        );
+      }
+      if (arg.startsWith("-")) {
+        if (!ALLOWED_NODE_PRE_SCRIPT_FLAGS.has(arg)) {
+          throw new BoardDomainError(
+            "PREVIEW_COMMAND_FORBIDDEN",
+            `Node flag "${arg}" is forbidden before preview script argument`,
+            403
+          );
+        }
+        cleanArgs.push(arg);
+        continue;
+      }
+      if (!arg.trim()) {
+        throw new BoardDomainError(
+          "PREVIEW_COMMAND_FORBIDDEN",
+          "Node preview script argument must be a non-empty file path",
+          403
+        );
+      }
       const candidateScript = isAbsolute4(arg) ? arg : resolve11(safeCwd, arg);
       if (!isPathInsideAnyRoot(candidateScript, roots)) {
         throw new BoardDomainError(
@@ -9352,7 +9595,52 @@ function validateCliPreviewCommand(input) {
           403
         );
       }
+      let lstat;
+      try {
+        lstat = lstatSync6(candidateScript);
+      } catch {
+        throw new BoardDomainError(
+          "PREVIEW_COMMAND_FORBIDDEN",
+          "Node preview script must exist on disk inside registered project or worktree root",
+          403
+        );
+      }
+      if (lstat.isSymbolicLink() || !lstat.isFile()) {
+        throw new BoardDomainError(
+          "PREVIEW_COMMAND_FORBIDDEN",
+          "Node preview script must be a regular non-symlink file",
+          403
+        );
+      }
+      let realScript;
+      try {
+        realScript = realpathSync2(candidateScript);
+      } catch {
+        throw new BoardDomainError(
+          "PREVIEW_COMMAND_FORBIDDEN",
+          "Node preview script realpath could not be verified",
+          403
+        );
+      }
+      if (!isPathInsideAnyRoot(realScript, roots)) {
+        throw new BoardDomainError(
+          "PREVIEW_COMMAND_FORBIDDEN",
+          "Node preview script realpath escapes registered project or worktree root",
+          403
+        );
+      }
       sawScriptArg = true;
+      cleanArgs.push(realScript);
+      continue;
+    }
+    const lower = arg.toLowerCase();
+    const flagPart = lower.includes("=") ? lower.slice(0, lower.indexOf("=")) : lower;
+    if (!isNode && FORBIDDEN_CLI_FLAG_NAMES.has(flagPart)) {
+      throw new BoardDomainError(
+        "PREVIEW_COMMAND_FORBIDDEN",
+        `Flag "${flagPart}" is forbidden in cli_or_api preview baseArgs`,
+        403
+      );
     }
     cleanArgs.push(arg);
   }
@@ -9364,13 +9652,13 @@ function validateCliPreviewCommand(input) {
     );
   }
   return {
-    executable: isNode ? resolveCanonicalPath(exe) : resolveCanonicalPath(exe),
+    executable: resolveCanonicalPath(exe),
     baseArgs: cleanArgs,
     cwd: safeCwd
   };
 }
 function resolveSafeStaticFile(rootDir, sanitizedSubpath) {
-  if (!existsSync16(rootDir)) {
+  if (!existsSync17(rootDir)) {
     throw new BoardDomainError("PREVIEW_UNAVAILABLE", "Preview static root is unavailable", 404);
   }
   const realRoot = realpathSync2(rootDir);
@@ -9388,13 +9676,13 @@ function resolveSafeStaticFile(rootDir, sanitizedSubpath) {
     return absCandidate;
   };
   checkWithinRealRoot(target);
-  if (!existsSync16(target)) return null;
+  if (!existsSync17(target)) return null;
   let realTarget = realpathSync2(target);
   checkWithinRealRoot(realTarget);
   const st = statSync4(realTarget);
   if (st.isDirectory()) {
     target = join12(realTarget, "index.html");
-    if (!existsSync16(target)) return null;
+    if (!existsSync17(target)) return null;
     realTarget = realpathSync2(target);
     checkWithinRealRoot(realTarget);
   }
@@ -9665,7 +9953,7 @@ async function handleSlice3Route(deps, method, subPath, url, req, res) {
 
 // src/preview-manager.ts
 import { createHash as createHash7, randomBytes as randomBytes2, randomUUID as randomUUID8, timingSafeEqual as timingSafeEqual2 } from "node:crypto";
-import { existsSync as existsSync17, rmSync as rmSync3 } from "node:fs";
+import { existsSync as existsSync18, rmSync as rmSync3 } from "node:fs";
 import { homedir as homedir9 } from "node:os";
 import { join as join13, resolve as resolve12 } from "node:path";
 var DEFAULT_MAX_ACTIVE_PREVIEWS = 3;
@@ -10091,7 +10379,7 @@ var PreviewManager = class {
     } catch {
       return;
     }
-    if (!existsSync17(safeDir)) return;
+    if (!existsSync18(safeDir)) return;
     try {
       detachNtfsJunctions(safeDir, homesRoot);
       rmSync3(resolveCanonicalPath(safeDir), { recursive: true, force: true });
@@ -11864,10 +12152,10 @@ var SqliteApprovalLedger = class {
            SET state = 'executing', executed_at_ms = ?
            WHERE id = ? AND state = 'approved' AND expires_at_ms > ?
              AND params_sha256 = ? AND policy_version = ?
-             AND (? IS NULL OR manifest_fingerprint IS NULL OR manifest_fingerprint = ?)
+             AND (manifest_fingerprint IS NULL OR manifest_fingerprint = ?)
              AND ${LIVE_TASK_FENCE_SQL}
              AND ${ESTOP_CLEAR_SQL};`
-      ).run(nowMs, input.id, nowMs, input.paramsSha256, input.policyVersion, fp, fp);
+      ).run(nowMs, input.id, nowMs, input.paramsSha256, input.policyVersion, fp);
       if (Number(res.changes ?? 0) !== 1) return null;
       return decodeApprovalRow(db.prepare("SELECT * FROM approvals WHERE id = ?;").get(input.id));
     });
@@ -13666,6 +13954,7 @@ export {
   verifyAgentTokenHeader,
   verifyCapTokenHash,
   verifyEvidenceBundle,
+  verifyHeldRepoMergeLock,
   waitForPortReleased,
   writeRuntimeInfo
 };

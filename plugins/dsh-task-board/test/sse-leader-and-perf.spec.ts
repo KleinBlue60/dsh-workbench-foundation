@@ -518,4 +518,77 @@ describe('Frontend Dual-Mode Zero-Crash Single-Leader SSE (src/client/sse-leader
     for (const h of docListeners.get('visibilitychange') ?? []) h({} as Event)
     expect(openedSources.length).toBe(4)
   })
+
+  it('Mode 2 (broadcast_lease) recovers leadership on visibilitychange/pageshow after pagehide/freeze (P1-5)', () => {
+    vi.useFakeTimers()
+    const { createBroadcastChannel, createEventSource, openedSources } = createMockBusAndSources()
+    const eventTypes: BoardEventType[] = ['task.created']
+    const winListeners = new Map<string, Set<EventListener>>()
+    const docListeners = new Map<string, Set<EventListener>>()
+    let hidden = false
+
+    const soloTab = createSseLeaderController({
+      apiPrefix: '/api/task-board',
+      eventTypes,
+      getCursor: () => 0,
+      onEvent: () => {},
+      onResyncRequired: () => {},
+      onStateChange: () => {},
+      heartbeatIntervalMs: 3_000,
+      leaseTimeoutMs: 7_000,
+      env: {
+        hasWebLocks: false,
+        createBroadcastChannel,
+        createEventSource,
+        isOnline: () => true,
+        isDocumentHidden: () => hidden,
+        addWindowListener: (t, h) => {
+          if (!winListeners.has(t)) winListeners.set(t, new Set())
+          winListeners.get(t)!.add(h)
+        },
+        removeWindowListener: (t, h) => winListeners.get(t)?.delete(h),
+        addDocumentListener: (t, h) => {
+          if (!docListeners.has(t)) docListeners.set(t, new Set())
+          docListeners.get(t)!.add(h)
+        },
+        removeDocumentListener: (t, h) => docListeners.get(t)?.delete(h),
+        now: () => Date.now(),
+        random: () => 0.1,
+        tabId: 'mobile-tab-1',
+      },
+    })
+    cleanupFns.push(() => soloTab.stop())
+
+    expect(soloTab.mode).toBe('broadcast_lease')
+    soloTab.start()
+    vi.advanceTimersByTime(600)
+    expect(soloTab.isLeader()).toBe(true)
+    expect(openedSources.length).toBe(1)
+
+    // Simulate mobile pagehide -> leadership resigned & SSE closed
+    hidden = true
+    for (const h of winListeners.get('pagehide') ?? []) h({} as Event)
+    expect(soloTab.isLeader()).toBe(false)
+    expect(openedSources[0]!.closed).toBe(true)
+
+    // Resume via visibilitychange -> re-elects leader and reopens SSE!
+    hidden = false
+    for (const h of docListeners.get('visibilitychange') ?? []) h({} as Event)
+    vi.advanceTimersByTime(600)
+    expect(soloTab.isLeader()).toBe(true)
+    expect(openedSources.length).toBe(2)
+
+    // Simulate browser freeze -> leadership resigned & SSE closed
+    hidden = true
+    for (const h of docListeners.get('freeze') ?? []) h({} as Event)
+    expect(soloTab.isLeader()).toBe(false)
+    expect(openedSources[1]!.closed).toBe(true)
+
+    // Resume via pageshow -> re-elects leader and reopens SSE!
+    hidden = false
+    for (const h of winListeners.get('pageshow') ?? []) h({} as Event)
+    vi.advanceTimersByTime(600)
+    expect(soloTab.isLeader()).toBe(true)
+    expect(openedSources.length).toBe(3)
+  })
 })

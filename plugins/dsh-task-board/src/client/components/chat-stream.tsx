@@ -193,22 +193,42 @@ export function ChatStream({
     window.speechSynthesis.speak(utter)
   }
 
+  const copyTextFallback = (text: string): boolean => {
+    const ta = document.createElement('textarea')
+    ta.value = text
+    ta.setAttribute('readonly', '')
+    ta.style.position = 'fixed'
+    ta.style.opacity = '0'
+    document.body.appendChild(ta)
+    try {
+      ta.select()
+      return document.execCommand('copy')
+    } finally {
+      document.body.removeChild(ta)
+    }
+  }
+
   const copyText = async (text: string) => {
     try {
       if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
         await navigator.clipboard.writeText(text)
-      } else {
-        const ta = document.createElement('textarea')
-        ta.value = text
-        ta.style.position = 'fixed'
-        ta.style.opacity = '0'
-        document.body.appendChild(ta)
-        ta.select()
-        document.execCommand('copy')
-        document.body.removeChild(ta)
+        onToast('已复制内容', 'ok')
+        return
       }
-      onToast('已复制内容', 'ok')
+      if (copyTextFallback(text)) {
+        onToast('已复制内容', 'ok')
+        return
+      }
+      onToast('复制失败，请手动选中', 'warn')
     } catch {
+      try {
+        if (copyTextFallback(text)) {
+          onToast('已复制内容', 'ok')
+          return
+        }
+      } catch {
+        // Fall through to manual copy toast
+      }
       onToast('复制失败，请手动选中', 'warn')
     }
   }

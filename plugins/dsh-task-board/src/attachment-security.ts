@@ -320,13 +320,94 @@ function inspectWebp(buf: Buffer): { width: number; height: number } {
   return { width, height }
 }
 
+function skipGifSubBlocks(buf: Buffer, startPos: number): number {
+  let pos = startPos
+  while (pos < buf.length) {
+    const subLen = buf[pos++]!
+    if (subLen === 0) return pos
+    if (pos + subLen > buf.length) {
+      rejectMime('Truncated GIF data sub-block')
+    }
+    pos += subLen
+  }
+  rejectMime('Unterminated GIF data sub-block sequence')
+}
+
 function inspectGif(buf: Buffer): { width: number; height: number } {
   if (buf.length < 14) rejectMime('Truncated GIF image')
   const width = buf.readUInt16LE(6)
   const height = buf.readUInt16LE(8)
   assertDimensionsWithinCap(width, height, MAX_GIF_DIMENSION, 'GIF')
-  if (buf[buf.length - 1] !== 0x3b) {
-    rejectMime('GIF image missing trailer byte or contains trailing polyglot bytes', {
+
+  const packed = buf[10]!
+  let pos = 13
+  if ((packed & 0x80) !== 0) {
+    const gctBytes = 3 * (1 << ((packed & 0x07) + 1))
+    pos += gctBytes
+    if (pos >= buf.length) {
+      rejectMime('Truncated GIF global color table')
+    }
+  }
+
+  let sawTrailer = false
+  while (pos < buf.length) {
+    const introducer = buf[pos++]!
+    if (introducer === 0x3b) {
+      if (pos < buf.length) {
+        rejectMime('Trailing bytes detected after GIF trailer (polyglot payload rejected)', {
+          reason: 'TRAILING_BYTES_POLYGLOT',
+          format: 'GIF',
+          trailingBytes: buf.length - pos,
+        })
+      }
+      sawTrailer = true
+      break
+    }
+
+    if (introducer === 0x2c) {
+      if (pos + 9 > buf.length) {
+        rejectMime('Truncated GIF image descriptor')
+      }
+      const frameW = buf.readUInt16LE(pos + 4)
+      const frameH = buf.readUInt16LE(pos + 6)
+      if (frameW > MAX_GIF_DIMENSION || frameH > MAX_GIF_DIMENSION || frameW * frameH > MAX_IMAGE_PIXELS) {
+        rejectMime(`GIF frame dimensions ${frameW}x${frameH} exceed limit`, {
+          reason: 'PIXEL_BOMB',
+          format: 'GIF',
+          width: frameW,
+          height: frameH,
+        })
+      }
+      const imgPacked = buf[pos + 8]!
+      pos += 9
+      if ((imgPacked & 0x80) !== 0) {
+        const lctBytes = 3 * (1 << ((imgPacked & 0x07) + 1))
+        pos += lctBytes
+      }
+      if (pos >= buf.length) {
+        rejectMime('Truncated GIF image LZW data')
+      }
+      pos += 1 // LZW minimum code size
+      pos = skipGifSubBlocks(buf, pos)
+      continue
+    }
+
+    if (introducer === 0x21) {
+      if (pos >= buf.length) {
+        rejectMime('Truncated GIF extension block')
+      }
+      pos += 1 // Extension label
+      pos = skipGifSubBlocks(buf, pos)
+      continue
+    }
+
+    rejectMime(`Malformed GIF block introducer 0x${introducer.toString(16)}`, {
+      format: 'GIF',
+    })
+  }
+
+  if (!sawTrailer) {
+    rejectMime('GIF image missing trailer byte', {
       reason: 'TRAILING_BYTES_POLYGLOT',
       format: 'GIF',
     })

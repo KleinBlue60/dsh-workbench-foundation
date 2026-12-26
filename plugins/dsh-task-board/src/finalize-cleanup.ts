@@ -8,6 +8,7 @@ import {
   assertPrPushAllowed,
   releaseRepoMergeLock,
   runPreflightChecks,
+  verifyHeldRepoMergeLock,
 } from './preflight-merge.js'
 import type { PreviewManager } from './preview-manager.js'
 import { assertValidGitRef, readGitHeadSha, resolveCanonicalPath, runGit } from './project-binder.js'
@@ -51,6 +52,7 @@ export interface FinalizeTaskInput {
   forcePush?: boolean
   screenshots?: HostProbeScreenshot[]
   prUrl?: string
+  heldMergeLockHolderId?: string
   removeWorktreeFn?: (args: {
     projectRoot: string
     worktreePath: string
@@ -106,7 +108,13 @@ export async function finalizeTaskAndCleanup(
     cleanupStepsExecuted.push('merge_or_pr')
   } else {
     assertPrPushAllowed({ force: input.forcePush })
-    const lock = acquireRepoMergeLock(store, project.rootPath, task.id)
+    const callerProvidedLock = input.heldMergeLockHolderId !== undefined
+    const verifiedCallerLock = callerProvidedLock
+      ? verifyHeldRepoMergeLock(store, project.rootPath, input.heldMergeLockHolderId!)
+      : null
+    const ownedLock = callerProvidedLock
+      ? null
+      : acquireRepoMergeLock(store, project.rootPath, task.id)
     try {
       const preflight = runPreflightChecks(store, {
         taskId: task.id,
@@ -118,6 +126,7 @@ export async function finalizeTaskAndCleanup(
         chosenBaseline: input.chosenBaseline,
         expectedArtifactHash: input.expectedArtifactHash,
         artifactPaths: input.artifactPaths,
+        heldMergeLockHolderId: verifiedCallerLock?.holderId,
       })
 
       if (input.mode === 'local_merge') {
@@ -132,6 +141,31 @@ export async function finalizeTaskAndCleanup(
         }
         if (input.branchName) {
           const safeBranch = assertValidGitRef(input.branchName, 'branchName')
+          const expectedBaseBranch = input.baseBranch?.trim()
+            ? assertValidGitRef(input.baseBranch, 'baseBranch')
+            : project.defaultBranch?.trim()
+              ? assertValidGitRef(project.defaultBranch, 'baseBranch')
+              : null
+          const headBranchRes = runGit(project.rootPath, ['rev-parse', '--abbrev-ref', 'HEAD'])
+          const currentBranch = headBranchRes.ok ? headBranchRes.stdout.trim() : ''
+          if (
+            !headBranchRes.ok ||
+            !currentBranch ||
+            currentBranch === 'HEAD' ||
+            (expectedBaseBranch && currentBranch !== expectedBaseBranch)
+          ) {
+            throw new BoardDomainError(
+              'PREFLIGHT_BLOCKED',
+              expectedBaseBranch
+                ? `Repository root is checked out on "${currentBranch || 'unknown'}" instead of expected base branch "${expectedBaseBranch}"`
+                : `Repository root is in detached HEAD or unknown branch state ("${currentBranch || 'unknown'}")`,
+              409,
+              {
+                expectedBaseBranch,
+                currentBranch: currentBranch || null,
+              },
+            )
+          }
           const mergeRes = runGit(project.rootPath, [
             'merge',
             '--no-ff',
@@ -174,7 +208,9 @@ export async function finalizeTaskAndCleanup(
       }
       cleanupStepsExecuted.push('merge_or_pr')
     } finally {
-      releaseRepoMergeLock(store, project.rootPath, lock.holderId)
+      if (ownedLock) {
+        releaseRepoMergeLock(store, project.rootPath, ownedLock.holderId)
+      }
     }
   }
 

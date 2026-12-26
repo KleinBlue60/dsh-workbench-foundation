@@ -239,6 +239,27 @@ describe('R1 Pre-DSH Attachment Security Sniffing', () => {
 
     const jpegPolyglot = makeValidJpeg(32, 32, Buffer.from('PK\x03\x04zip-polyglot'))
     expect(() => sniffAndValidateAttachment(jpegPolyglot)).toThrow(/EOI.*polyglot/i)
+
+    // GIF structural validation: real frame + extension + trailer passes, while <0x3b><payload>; polyglot rejected
+    const structuredGif = Buffer.concat([
+      Buffer.from('GIF89a', 'latin1'),
+      Buffer.from([0x01, 0x00, 0x01, 0x00, 0x80, 0x00, 0x00]), // 1x1 + 2-color GCT (6 bytes)
+      Buffer.from([0x00, 0x00, 0x00, 0xff, 0xff, 0xff]), // GCT
+      Buffer.from([0x21, 0xf9, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00]), // GCE
+      Buffer.from([0x2c, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00]), // Image descriptor
+      Buffer.from([0x02, 0x02, 0x4c, 0x01, 0x00]), // LZW min code size + 2-byte sub-block + terminator
+      Buffer.from([0x3b]), // Trailer
+    ])
+    expect(sniffAndValidateAttachment(structuredGif, { declaredMime: 'image/gif' })).toMatchObject({
+      mimeType: 'image/gif',
+      width: 1,
+      height: 1,
+    })
+    const gifPolyglotEndingSemicolon = Buffer.concat([
+      structuredGif,
+      Buffer.from('<script>alert(1)</script>;', 'utf8'),
+    ])
+    expect(() => sniffAndValidateAttachment(gifPolyglotEndingSemicolon)).toThrow(/GIF trailer.*polyglot/i)
   })
 })
 
@@ -248,10 +269,10 @@ describe('R1 Streaming Upload, 10.1 MiB Abort, 20-Way Quota Race, Auth Download 
     const store = new TaskBoardStore({ dbPath: ':memory:', dshHome })
     const bus = new TaskBoardEventBus(store)
     let authMode: 'owner' | 'unauth' | 'viewer' = 'owner'
-    const fakeThumbBytes = makeValidPng(4, 4)
+    const fakeThumbBytes = makeValidWebpVp8l(4, 4)
     const thumbSvc: DshAttachmentsLike = {
       async createThumbnail() {
-        return { buffer: fakeThumbBytes, mimeType: 'image/png' }
+        return { buffer: fakeThumbBytes, mimeType: 'image/webp' }
       },
     }
     const handler = createTaskBoardHttpHandler({
@@ -318,7 +339,7 @@ describe('R1 Streaming Upload, 10.1 MiB Abort, 20-Way Quota Race, Auth Download 
     expect(pngAtt.width).toBe(640)
     expect(pngAtt.height).toBe(480)
     expect(pngAtt.sha256).toBe(sha256Hex(pngBytes))
-    expect(pngAtt.thumbRelPath).toContain('.thumb.png')
+    expect(pngAtt.thumbRelPath).toContain('.thumb.webp')
 
     // 3. Reject disguised SVG (415) and 10.1 MiB upload (413) with zero orphan disk files
     const taskDir = resolveTaskAttachmentsDir(task.id, dshHome)
@@ -411,6 +432,8 @@ describe('R1 Streaming Upload, 10.1 MiB Abort, 20-Way Quota Race, Auth Download 
     const thumbDl = await rawHttp(port, `/api/task-board/tasks/${task.id}/attachments/${pngAtt.id}?variant=thumb`)
     expect(thumbDl.status).toBe(200)
     expect(thumbDl.body.equals(fakeThumbBytes)).toBe(true)
+    expect(thumbDl.headers['content-type']).toBe('image/webp')
+    expect(rawDl.headers['content-type']).toBe('image/png')
     expect(thumbDl.headers['cache-control']).toBe('private, no-cache')
     expect(typeof thumbDl.headers.etag).toBe('string')
 

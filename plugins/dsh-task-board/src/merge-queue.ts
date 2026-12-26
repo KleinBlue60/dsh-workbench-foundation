@@ -249,6 +249,10 @@ export function cancelMergeQueueItem(
   })
 }
 
+export interface DrainMergeQueueExecutorContext {
+  heldMergeLockHolderId: string
+}
+
 export interface DrainMergeQueueResult {
   processed: number
   mergedTaskIds: string[]
@@ -264,7 +268,10 @@ export async function drainMergeQueue(
   options: {
     repoRoot: string
     maxItems?: number
-    executor: (item: MergeQueueItem) => Promise<{ ok: true } | { ok: false; error: string }>
+    executor: (
+      item: MergeQueueItem,
+      context: DrainMergeQueueExecutorContext,
+    ) => Promise<{ ok: true } | { ok: false; error: string }>
   },
 ): Promise<DrainMergeQueueResult> {
   const maxItems = Math.max(1, Math.min(options.maxItems ?? 50, 500))
@@ -279,7 +286,7 @@ export async function drainMergeQueue(
       if (!next) break
       processed += 1
       try {
-        const res = await options.executor(next)
+        const res = await options.executor(next, { heldMergeLockHolderId: lock.holderId })
         if (res.ok) {
           completeMergeQueueItem(store, next.id)
           mergedTaskIds.push(next.taskId)

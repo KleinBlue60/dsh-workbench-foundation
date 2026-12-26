@@ -892,8 +892,13 @@ function createSseLeaderController(options) {
     }, delayMs);
   };
   const resignBroadcastLeader = () => {
+    if (electionTimer !== null) {
+      clearTimeout(electionTimer);
+      electionTimer = null;
+    }
     if (!leader) return;
     leader = false;
+    lastLeaderHbAt = 0;
     if (hbTimer !== null) {
       clearInterval(hbTimer);
       hbTimer = null;
@@ -1009,6 +1014,12 @@ function createSseLeaderController(options) {
       closeSource();
     }
   };
+  const resumeBroadcastLeaseIfNeeded = () => {
+    if (stopped || mode !== "broadcast_lease" || env.isDocumentHidden() || leader) return;
+    const initialJitter = Math.min(500, Math.max(80, Math.floor(heartbeatIntervalMs / 6)));
+    scheduleLeaseElection(initialJitter + Math.floor(env.random() * 200));
+    broadcast({ type: "leader-query", tabId });
+  };
   const onVisibilityChange = () => {
     if (stopped) return;
     if (mode === "direct_fallback") {
@@ -1016,6 +1027,18 @@ function createSseLeaderController(options) {
       else openSseAsLeader();
     } else if (mode === "web_locks" && !env.isDocumentHidden() && !leader && !lockAbort) {
       acquireWebLock();
+    } else if (mode === "broadcast_lease" && !env.isDocumentHidden() && !leader) {
+      resumeBroadcastLeaseIfNeeded();
+    }
+  };
+  const onPageShow = () => {
+    if (stopped) return;
+    if (mode === "direct_fallback") {
+      if (!env.isDocumentHidden() && !source) openSseAsLeader();
+    } else if (mode === "web_locks" && !env.isDocumentHidden() && !leader && !lockAbort) {
+      acquireWebLock();
+    } else if (mode === "broadcast_lease" && !env.isDocumentHidden() && !leader) {
+      resumeBroadcastLeaseIfNeeded();
     }
   };
   const onOnline = () => {
@@ -1041,6 +1064,7 @@ function createSseLeaderController(options) {
         channel.onmessage = handleChannelMessage;
       }
       env.addWindowListener("pagehide", onPageHideOrFreeze);
+      env.addWindowListener("pageshow", onPageShow);
       env.addWindowListener("beforeunload", onPageHideOrFreeze);
       env.addDocumentListener("freeze", onPageHideOrFreeze);
       env.addDocumentListener("visibilitychange", onVisibilityChange);
@@ -1070,6 +1094,7 @@ function createSseLeaderController(options) {
       if (stopped) return;
       stopped = true;
       env.removeWindowListener("pagehide", onPageHideOrFreeze);
+      env.removeWindowListener("pageshow", onPageShow);
       env.removeWindowListener("beforeunload", onPageHideOrFreeze);
       env.removeDocumentListener("freeze", onPageHideOrFreeze);
       env.removeDocumentListener("visibilitychange", onVisibilityChange);
@@ -1962,7 +1987,7 @@ function useTaskBoard(apiPrefix = "/api/task-board", onJumpToDshSession) {
   const refreshAll = (0, import_react3.useCallback)(async () => {
     try {
       const startCursor = latestEventIdRef.current;
-      const [nRes, pRes, tRes, pvRes, evRes] = await Promise.all([
+      const [nRes, pRes, tRes, pvRes, firstEvRes] = await Promise.all([
         api.listNodes(),
         api.listProjects(),
         api.listTasks(),
@@ -1973,24 +1998,44 @@ function useTaskBoard(apiPrefix = "/api/task-board", onJumpToDshSession) {
       setProjects(pRes.projects);
       setTasks(tRes.tasks);
       setPreviews(pvRes.previews);
-      if (evRes) {
+      if (firstEvRes) {
         const nextGates = {};
         let maxProcessedId = startCursor;
-        for (const ev of evRes.events) {
-          if (ev.eventId > maxProcessedId) maxProcessedId = ev.eventId;
-          if (ev.type === "task.gate_evaluated" && ev.taskId) {
-            const p = ev.payload;
-            nextGates[ev.taskId] = {
-              passed: Boolean(p.passed),
-              pathPolicyStatus: p.pathPolicyStatus === "blocked" || p.pathPolicyStatus === "needs_human_ack" ? p.pathPolicyStatus : "passed",
-              violationCount: typeof p.violationCount === "number" ? p.violationCount : 0,
-              artifactHash: typeof p.artifactHash === "string" ? p.artifactHash : null,
-              violations: Array.isArray(p.violations) ? p.violations.map(String) : [],
-              updatedAt: ev.createdAt
-            };
-          } else if (ev.type === "task.stage_changed" && ev.taskId && ev.payload.toStage === "developing") {
-            nextGates[ev.taskId] = void 0;
+        let serverLatestId = firstEvRes.latestEventId;
+        const consumeEvents = (events) => {
+          let advanced = false;
+          for (const ev of events) {
+            if (ev.eventId > maxProcessedId) {
+              maxProcessedId = ev.eventId;
+              advanced = true;
+            }
+            if (ev.type === "task.gate_evaluated" && ev.taskId) {
+              const p = ev.payload;
+              nextGates[ev.taskId] = {
+                passed: Boolean(p.passed),
+                pathPolicyStatus: p.pathPolicyStatus === "blocked" || p.pathPolicyStatus === "needs_human_ack" ? p.pathPolicyStatus : "passed",
+                violationCount: typeof p.violationCount === "number" ? p.violationCount : 0,
+                artifactHash: typeof p.artifactHash === "string" ? p.artifactHash : null,
+                violations: Array.isArray(p.violations) ? p.violations.map(String) : [],
+                updatedAt: ev.createdAt
+              };
+            } else if (ev.type === "task.stage_changed" && ev.taskId && ev.payload.toStage === "developing") {
+              nextGates[ev.taskId] = void 0;
+            }
           }
+          return advanced;
+        };
+        let lastPageLen = firstEvRes.events.length;
+        let progressed = consumeEvents(firstEvRes.events);
+        for (let page = 1; page < 250 && progressed && lastPageLen >= 200 && maxProcessedId < serverLatestId; page += 1) {
+          const nextPage = await api.pollEvents(maxProcessedId).catch(() => null);
+          if (!nextPage) break;
+          if (nextPage.latestEventId > serverLatestId) {
+            serverLatestId = nextPage.latestEventId;
+          }
+          lastPageLen = nextPage.events.length;
+          if (lastPageLen === 0) break;
+          progressed = consumeEvents(nextPage.events);
         }
         setGatesByTask((prev) => ({ ...prev, ...nextGates }));
         if (maxProcessedId > startCursor) {
@@ -2419,22 +2464,40 @@ function ChatStream({
     setSpeakingId(msg.id);
     window.speechSynthesis.speak(utter);
   };
+  const copyTextFallback = (text) => {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    try {
+      ta.select();
+      return document.execCommand("copy");
+    } finally {
+      document.body.removeChild(ta);
+    }
+  };
   const copyText = async (text) => {
     try {
       if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
         await navigator.clipboard.writeText(text);
-      } else {
-        const ta = document.createElement("textarea");
-        ta.value = text;
-        ta.style.position = "fixed";
-        ta.style.opacity = "0";
-        document.body.appendChild(ta);
-        ta.select();
-        document.execCommand("copy");
-        document.body.removeChild(ta);
+        onToast("\u5DF2\u590D\u5236\u5185\u5BB9", "ok");
+        return;
       }
-      onToast("\u5DF2\u590D\u5236\u5185\u5BB9", "ok");
+      if (copyTextFallback(text)) {
+        onToast("\u5DF2\u590D\u5236\u5185\u5BB9", "ok");
+        return;
+      }
+      onToast("\u590D\u5236\u5931\u8D25\uFF0C\u8BF7\u624B\u52A8\u9009\u4E2D", "warn");
     } catch {
+      try {
+        if (copyTextFallback(text)) {
+          onToast("\u5DF2\u590D\u5236\u5185\u5BB9", "ok");
+          return;
+        }
+      } catch {
+      }
       onToast("\u590D\u5236\u5931\u8D25\uFF0C\u8BF7\u624B\u52A8\u9009\u4E2D", "warn");
     }
   };

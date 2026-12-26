@@ -284,6 +284,31 @@ describe('R0-C Shadow Merge Rehearsal, Lease TTL Recovery, Evidence Bundle, Sign
     expect(readGitHeadSha(repoDir)).toBe(mainHeadBefore)
     expect(existsSync(join(repoDir, 'src', 'feature.ts'))).toBe(false)
 
+    // Conflicting shadow merge rehearsal cleans up shadow dir AND reports shadowCleanedUp: true (P1-12)
+    const conflictTask = store.createTask({ projectId: project.id, title: 'Conflict feature' })
+    const conflictWt = createTaskWorktree({
+      projectRoot: repoDir,
+      projectId: project.id,
+      taskId: conflictTask.id,
+      dshHome,
+    })
+    writeFileSync(join(conflictWt.worktreePath, 'src', 'lib.ts'), 'export const v = 999\n', 'utf8')
+    expect(runGit(conflictWt.worktreePath, ['add', 'src/lib.ts']).ok).toBe(true)
+    expect(runGit(conflictWt.worktreePath, ['commit', '-m', 'conflict on branch']).ok).toBe(true)
+    writeFileSync(join(repoDir, 'src', 'lib.ts'), 'export const v = 123\n', 'utf8')
+    expect(runGit(repoDir, ['add', 'src/lib.ts']).ok).toBe(true)
+    expect(runGit(repoDir, ['commit', '-m', 'conflict on main']).ok).toBe(true)
+
+    const conflictRehearsal = await rehearseShadowMerge({
+      projectRoot: repoDir,
+      baseBranch: 'main',
+      branchName: conflictWt.branchName,
+      dshHome,
+    })
+    expect(conflictRehearsal.ok).toBe(false)
+    expect(conflictRehearsal.mergedCleanly).toBe(false)
+    expect(conflictRehearsal.shadowCleanedUp).toBe(true)
+
     // Expired repo_merge_locks lease TTL auto-recovers
     const l1 = acquireRepoMergeLock(store, repoDir, 'stale_task', { leaseTtlMs: 2_000 })
     expect(() => acquireRepoMergeLock(store, repoDir, 'new_task')).toThrow(/held by task/i)
@@ -396,6 +421,64 @@ describe('R0-C Shadow Merge Rehearsal, Lease TTL Recovery, Evidence Bundle, Sign
     expect(tampered.valid).toBe(false)
     expect(tampered.mismatches.some((m) => m.includes('changes.diff'))).toBe(true)
 
+    // P1-7 fail-closed: tampered bundle blocks BOTH POST /signoff AND submitTestingVerdict approval!
+    const tamperedHttpSignoff = await httpJson(port, `/api/task-board/tasks/${t1.id}/signoff`, {
+      method: 'POST',
+      body: { verdict: 'approved', bundleRootSha256: manifest.rootSha256, actor: 'owner' },
+    })
+    expect(tamperedHttpSignoff.status).toBe(409)
+    expect(tamperedHttpSignoff.json.code).toBe('EVIDENCE_INTEGRITY_FAILED')
+
+    expect(() =>
+      submitTestingVerdict(store, {
+        taskId: t1.id,
+        verdict: 'approve_local_merge',
+        items: [{ id: 'a1', label: 'works', status: 'passed' }],
+        dshHome,
+      }),
+    ).toThrow(/integrity check/i)
+
+    // P1-7 fail-closed: missing evidence bundle on disk rejects POST /signoff and explicit bundleRootSha256 verdict!
+    store.claimTask({ taskId: t2.id, nodeId: 'n1', expectedSpecVersion: 1 })
+    store.transitionStage({ taskId: t2.id, toStage: 'verifying' })
+    store.transitionStage({ taskId: t2.id, toStage: 'testing' })
+    const missingHttpSignoff = await httpJson(port, `/api/task-board/tasks/${t2.id}/signoff`, {
+      method: 'POST',
+      body: { verdict: 'approved', bundleRootSha256: 'a'.repeat(64), actor: 'owner' },
+    })
+    expect(missingHttpSignoff.status).toBe(409)
+    expect(missingHttpSignoff.json.code).toBe('EVIDENCE_INTEGRITY_FAILED')
+
+    expect(() =>
+      submitTestingVerdict(store, {
+        taskId: t2.id,
+        verdict: 'approve_local_merge',
+        items: [{ id: 'a1', label: 'works', status: 'passed' }],
+        bundleRootSha256: 'a'.repeat(64),
+        dshHome,
+      }),
+    ).toThrow(/Evidence bundle missing/i)
+
+    // Mismatched bundleRootSha256 on valid bundle also rejected in submitTestingVerdict
+    const { manifest: m2 } = generateEvidenceBundle(store, { taskId: t2.id, dshHome })
+    expect(() =>
+      submitTestingVerdict(store, {
+        taskId: t2.id,
+        verdict: 'approve_pr',
+        items: [{ id: 'a1', label: 'works', status: 'passed' }],
+        bundleRootSha256: 'b'.repeat(64),
+        dshHome,
+      }),
+    ).toThrow(/does not match/i)
+    const okTv2 = submitTestingVerdict(store, {
+      taskId: t2.id,
+      verdict: 'approve_pr',
+      items: [{ id: 'a1', label: 'works', status: 'passed' }],
+      bundleRootSha256: m2.rootSha256,
+      dshHome,
+    })
+    expect(okTv2.signoffId).toBeGreaterThan(0)
+
     // Screenshot outside allowed root is rejected on finalizeTaskAndCleanup
     const evilShotDir = makeTempDir('tb-evil-shot-')
     const evilShot = join(evilShotDir, 'stolen.png')
@@ -425,6 +508,126 @@ describe('R0-C Shadow Merge Rehearsal, Lease TTL Recovery, Evidence Bundle, Sign
     })
     expect(drained.mergedTaskIds).toEqual([t1.id])
     expect(listMergeQueue(store, { repoRoot: repoDir, state: 'merged' }).map((i) => i.id)).toEqual([q1.id])
+  })
+
+  it('executes real HTTP POST /merge-queue/drain local_merge end-to-end without repo_merge_locks self-deadlock (P0-3)', async () => {
+    const repoDir = initPipelineRepo()
+    const dshHome = makeTempDir('tb-drain-e2e-home-')
+    const store = new TaskBoardStore({ dbPath: ':memory:', dshHome })
+    const bus = new TaskBoardEventBus(store)
+    const outbox = new MemoryOutboxWorker(store, { transport: { async send() { return { ok: true } } } })
+    const pm = new PreviewManager(store, { dshHome })
+    const handler = createTaskBoardHttpHandler({
+      store,
+      bus,
+      outboxWorker: outbox,
+      previewManager: pm,
+      dshHome,
+      connection: { admit: () => ({ peer: { principal: { kind: 'owner' } } }) },
+      apiPrefix: '/api/task-board',
+    })
+    const { server, port } = await startServer((req, res) => {
+      void handler(req, res)
+    })
+    cleanupFns.push(async () => {
+      outbox.stop()
+      await pm.stop()
+      bus.disposeAll()
+      await new Promise<void>((r) => server.close(() => r()))
+      store.close()
+    })
+
+    const { project } = bindProjectDirectory(store, { name: 'DrainE2E', rootPath: repoDir })
+    const t1 = store.createTask({ projectId: project.id, title: 'Drain Feature 1' })
+    const t2 = store.createTask({ projectId: project.id, title: 'Drain Feature 2' })
+    for (const t of [t1, t2]) {
+      store.lockSpec({ taskId: t.id, specText: `spec ${t.id}`, autoQueue: true })
+      store.claimTask({ taskId: t.id, nodeId: 'n1', expectedSpecVersion: 1 })
+      store.transitionStage({ taskId: t.id, toStage: 'verifying' })
+      store.transitionStage({ taskId: t.id, toStage: 'testing' })
+    }
+
+    const wt1 = createTaskWorktree({ projectRoot: repoDir, projectId: project.id, taskId: t1.id, dshHome })
+    writeFileSync(join(wt1.worktreePath, 'src', 'drain1.ts'), 'export const d1 = 1\n', 'utf8')
+    expect(runGit(wt1.worktreePath, ['add', 'src/drain1.ts']).ok).toBe(true)
+    expect(runGit(wt1.worktreePath, ['commit', '-m', 'add drain1']).ok).toBe(true)
+    upsertTaskWorktree(store, {
+      taskId: t1.id,
+      projectId: project.id,
+      worktreePath: wt1.worktreePath,
+      branchName: wt1.branchName,
+      baseHeadSha: wt1.baseHeadSha,
+      lastArtifactHash: computeWorktreeArtifactHash(wt1.worktreePath),
+    })
+
+    const wt2 = createTaskWorktree({ projectRoot: repoDir, projectId: project.id, taskId: t2.id, dshHome })
+    writeFileSync(join(wt2.worktreePath, 'src', 'drain2.ts'), 'export const d2 = 2\n', 'utf8')
+    expect(runGit(wt2.worktreePath, ['add', 'src/drain2.ts']).ok).toBe(true)
+    expect(runGit(wt2.worktreePath, ['commit', '-m', 'add drain2']).ok).toBe(true)
+    upsertTaskWorktree(store, {
+      taskId: t2.id,
+      projectId: project.id,
+      worktreePath: wt2.worktreePath,
+      branchName: wt2.branchName,
+      baseHeadSha: wt2.baseHeadSha,
+      lastArtifactHash: computeWorktreeArtifactHash(wt2.worktreePath),
+    })
+
+    // Fail-closed: bogus heldMergeLockHolderId rejected by BOTH runPreflightChecks and finalizeTaskAndCleanup
+    const badPf = runPreflightChecks(store, {
+      taskId: t1.id,
+      mode: 'local_merge',
+      worktreePath: wt1.worktreePath,
+      branchName: wt1.branchName,
+      heldMergeLockHolderId: 'lock_forged',
+    })
+    expect(badPf.mergeMutex.ok).toBe(false)
+    expect(badPf.blockers.some((b) => b.code === 'MERGE_LOCK_HELD')).toBe(true)
+    await expect(
+      finalizeTaskAndCleanup(
+        { store, previewManager: pm, outboxWorker: outbox, dshHome },
+        {
+          taskId: t1.id,
+          mode: 'local_merge',
+          worktreePath: wt1.worktreePath,
+          branchName: wt1.branchName,
+          heldMergeLockHolderId: 'lock_forged',
+        },
+      ),
+    ).rejects.toMatchObject({ httpStatus: 409, code: 'MERGE_LOCK_HELD' })
+
+    // Enqueue both tasks via HTTP and drain via real HTTP POST /merge-queue/drain
+    expect(
+      (await httpJson(port, '/api/task-board/merge-queue', {
+        method: 'POST',
+        body: { taskId: t1.id, priority: 1 },
+      })).status,
+    ).toBe(201)
+    expect(
+      (await httpJson(port, '/api/task-board/merge-queue', {
+        method: 'POST',
+        body: { taskId: t2.id, priority: 5 },
+      })).status,
+    ).toBe(201)
+
+    const drainRes = await httpJson(port, '/api/task-board/merge-queue/drain', {
+      method: 'POST',
+      body: { projectId: project.id },
+    })
+    expect(drainRes.status).toBe(200)
+    expect(drainRes.json.processed).toBe(2)
+    expect(drainRes.json.failedItems).toEqual([])
+    expect(drainRes.json.mergedTaskIds).toEqual([t2.id, t1.id])
+
+    // Both branches truly merged into main, tasks transitioned to done, worktrees removed, lock released!
+    expect(existsSync(join(repoDir, 'src', 'drain1.ts'))).toBe(true)
+    expect(existsSync(join(repoDir, 'src', 'drain2.ts'))).toBe(true)
+    expect(store.getTask(t1.id)?.stage).toBe('done')
+    expect(store.getTask(t2.id)?.stage).toBe('done')
+    expect(existsSync(wt1.worktreePath)).toBe(false)
+    expect(existsSync(wt2.worktreePath)).toBe(false)
+    const afterLock = acquireRepoMergeLock(store, repoDir, 'post_drain_check')
+    releaseRepoMergeLock(store, repoDir, afterLock.holderId)
   })
 })
 

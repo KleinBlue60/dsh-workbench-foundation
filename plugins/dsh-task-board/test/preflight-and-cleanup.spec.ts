@@ -274,6 +274,25 @@ describe('Testing verdicts, 5 Pre-flight checks & strict 6-step cleanup', () => 
     expect(prFin.finalStage).toBe('pr_open')
     expect(prFin.worktreeCleanupStatus).toBe('retained_for_pr')
 
+    // P1-13: local_merge rejects when project.rootPath is checked out on a different branch than baseBranch
+    expect(runGit(repoDir, ['checkout', '-b', 'unrelated-branch']).ok).toBe(true)
+    const wrongBranchHeadBefore = readGitHeadSha(repoDir)
+    await expect(
+      finalizeTaskAndCleanup(
+        { store, previewManager: pm, outboxWorker: outbox, dshHome },
+        {
+          taskId: task.id,
+          mode: 'local_merge',
+          worktreePath: wt.worktreePath,
+          branchName: wt.branchName,
+          baseBranch: 'main',
+          expectedArtifactHash: hash,
+        },
+      ),
+    ).rejects.toMatchObject({ httpStatus: 409, code: 'PREFLIGHT_BLOCKED' })
+    expect(readGitHeadSha(repoDir)).toBe(wrongBranchHeadBefore)
+    expect(runGit(repoDir, ['checkout', 'main']).ok).toBe(true)
+
     // Local merge with simulated Windows lock records pending_cleanups, then recovers
     const lockedRes = await finalizeTaskAndCleanup(
       { store, previewManager: pm, outboxWorker: outbox, dshHome },

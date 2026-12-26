@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process'
-import { existsSync, mkdirSync, realpathSync, statSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, realpathSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { extname, isAbsolute, join, relative, resolve } from 'node:path'
 import { redactSensitiveText } from './memory-outbox-worker.js'
@@ -447,6 +447,12 @@ const FORBIDDEN_CLI_FLAG_NAMES = new Set([
   '-enc',
 ])
 
+const ALLOWED_NODE_PRE_SCRIPT_FLAGS = new Set([
+  '--no-warnings',
+  '--enable-source-maps',
+  '--no-deprecation',
+])
+
 function isPathInsideAnyRoot(candidatePath: string, roots: readonly string[]): boolean {
   for (const root of roots) {
     if (!root) continue
@@ -537,16 +543,32 @@ export function validateCliPreviewCommand(input: {
         403,
       )
     }
-    const lower = arg.toLowerCase()
-    const flagPart = lower.includes('=') ? lower.slice(0, lower.indexOf('=')) : lower
-    if (!sawScriptArg && FORBIDDEN_CLI_FLAG_NAMES.has(flagPart)) {
-      throw new BoardDomainError(
-        'PREVIEW_COMMAND_FORBIDDEN',
-        `Flag "${flagPart}" is forbidden in cli_or_api preview baseArgs`,
-        403,
-      )
-    }
-    if (isNode && !sawScriptArg && !arg.startsWith('-') && arg !== '--') {
+    if (isNode && !sawScriptArg) {
+      if (arg === '--' || arg === '-') {
+        throw new BoardDomainError(
+          'PREVIEW_COMMAND_FORBIDDEN',
+          `Argument "${arg}" is forbidden before Node preview script argument`,
+          403,
+        )
+      }
+      if (arg.startsWith('-')) {
+        if (!ALLOWED_NODE_PRE_SCRIPT_FLAGS.has(arg)) {
+          throw new BoardDomainError(
+            'PREVIEW_COMMAND_FORBIDDEN',
+            `Node flag "${arg}" is forbidden before preview script argument`,
+            403,
+          )
+        }
+        cleanArgs.push(arg)
+        continue
+      }
+      if (!arg.trim()) {
+        throw new BoardDomainError(
+          'PREVIEW_COMMAND_FORBIDDEN',
+          'Node preview script argument must be a non-empty file path',
+          403,
+        )
+      }
       const candidateScript = isAbsolute(arg) ? arg : resolve(safeCwd, arg)
       if (!isPathInsideAnyRoot(candidateScript, roots)) {
         throw new BoardDomainError(
@@ -555,7 +577,53 @@ export function validateCliPreviewCommand(input: {
           403,
         )
       }
+      let lstat: ReturnType<typeof lstatSync>
+      try {
+        lstat = lstatSync(candidateScript)
+      } catch {
+        throw new BoardDomainError(
+          'PREVIEW_COMMAND_FORBIDDEN',
+          'Node preview script must exist on disk inside registered project or worktree root',
+          403,
+        )
+      }
+      if (lstat.isSymbolicLink() || !lstat.isFile()) {
+        throw new BoardDomainError(
+          'PREVIEW_COMMAND_FORBIDDEN',
+          'Node preview script must be a regular non-symlink file',
+          403,
+        )
+      }
+      let realScript: string
+      try {
+        realScript = realpathSync(candidateScript)
+      } catch {
+        throw new BoardDomainError(
+          'PREVIEW_COMMAND_FORBIDDEN',
+          'Node preview script realpath could not be verified',
+          403,
+        )
+      }
+      if (!isPathInsideAnyRoot(realScript, roots)) {
+        throw new BoardDomainError(
+          'PREVIEW_COMMAND_FORBIDDEN',
+          'Node preview script realpath escapes registered project or worktree root',
+          403,
+        )
+      }
       sawScriptArg = true
+      cleanArgs.push(realScript)
+      continue
+    }
+
+    const lower = arg.toLowerCase()
+    const flagPart = lower.includes('=') ? lower.slice(0, lower.indexOf('=')) : lower
+    if (!isNode && FORBIDDEN_CLI_FLAG_NAMES.has(flagPart)) {
+      throw new BoardDomainError(
+        'PREVIEW_COMMAND_FORBIDDEN',
+        `Flag "${flagPart}" is forbidden in cli_or_api preview baseArgs`,
+        403,
+      )
     }
     cleanArgs.push(arg)
   }
@@ -568,7 +636,7 @@ export function validateCliPreviewCommand(input: {
   }
 
   return {
-    executable: isNode ? resolveCanonicalPath(exe) : resolveCanonicalPath(exe),
+    executable: resolveCanonicalPath(exe),
     baseArgs: cleanArgs,
     cwd: safeCwd,
   }

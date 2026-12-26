@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import http from 'node:http'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -477,6 +477,60 @@ describe('SEC-02 & SEC-03: Preview Sandbox, Project Workspace Sandbox, Git Refs 
         metadata: { executable: process.execPath, baseArgs: ['index.mjs'], cwd: outsideDir },
       }),
     ).rejects.toMatchObject({ httpStatus: 403, code: 'PREVIEW_COMMAND_FORBIDDEN' })
+
+    // P0-4 regression: unlisted Node flags taking a value (--title x -e / --title x /outside/evil.js),
+    // `--` before script, nonexistent script, and symlinked script MUST all be rejected!
+    const outsideEvilScript = join(outsideDir, 'evil.js')
+    writeFileSync(outsideEvilScript, 'process.exit(0)\n', 'utf8')
+    const validScript = join(projDir, 'valid-runner.mjs')
+    writeFileSync(validScript, 'console.log("ok")\n', 'utf8')
+
+    for (const badArgs of [
+      ['--title', 'x', '-e', 'process.exit(0)'],
+      ['--title', 'x', outsideEvilScript],
+      ['--title', 'x', '/outside/evil.js'],
+      ['--', validScript],
+      ['missing-script.mjs'],
+    ]) {
+      await expect(
+        pm.registerPreview({
+          taskId: task.id,
+          kind: 'cli_or_api',
+          metadata: { executable: process.execPath, baseArgs: badArgs, cwd: projDir },
+        }),
+      ).rejects.toMatchObject({ httpStatus: 403, code: 'PREVIEW_COMMAND_FORBIDDEN' })
+    }
+
+    const symScript = join(projDir, 'sym-evil.mjs')
+    let createdFileSym = false
+    try {
+      symlinkSync(outsideEvilScript, symScript, 'file')
+      createdFileSym = true
+    } catch {
+      createdFileSym = false
+    }
+    if (createdFileSym) {
+      await expect(
+        pm.registerPreview({
+          taskId: task.id,
+          kind: 'cli_or_api',
+          metadata: { executable: process.execPath, baseArgs: [symScript], cwd: projDir },
+        }),
+      ).rejects.toMatchObject({ httpStatus: 403, code: 'PREVIEW_COMMAND_FORBIDDEN' })
+    }
+
+    // Allowlisted zero-arg Node flag + existing regular script inside project root succeeds
+    const validReg = await pm.registerPreview({
+      taskId: task.id,
+      kind: 'cli_or_api',
+      metadata: {
+        executable: process.execPath,
+        baseArgs: ['--no-warnings', 'valid-runner.mjs'],
+        cwd: projDir,
+      },
+    })
+    expect(validReg.preview.status).toBe('active')
+    await pm.stopPreview(validReg.preview.id)
 
     // sleepPreview / stopPreview verify isSameProcess before killing PID
     const recRecycled = await pm.registerPreview({

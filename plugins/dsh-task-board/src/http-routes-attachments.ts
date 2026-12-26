@@ -471,6 +471,51 @@ function parseByteRange(
   return { start, end }
 }
 
+function resolveThumbContentTypeFromRelPath(relPath: string, fallbackMime: string): string {
+  const lower = relPath.toLowerCase()
+  if (lower.endsWith('.webp')) return 'image/webp'
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg'
+  if (lower.endsWith('.png')) return 'image/png'
+  if (lower.endsWith('.gif')) return 'image/gif'
+  return fallbackMime
+}
+
+async function pipeFileToResponse(
+  diskPath: string,
+  res: ServerResponse,
+  range?: { start: number; end: number },
+): Promise<void> {
+  await new Promise<void>((resolveStream, rejectStream) => {
+    const rs = range
+      ? createReadStream(diskPath, { start: range.start, end: range.end })
+      : createReadStream(diskPath)
+    let settled = false
+    const onClose = () => {
+      if (!rs.destroyed) rs.destroy()
+      if (!settled) {
+        settled = true
+        resolveStream()
+      }
+    }
+    const onFinish = () => {
+      if (!settled) {
+        settled = true
+        resolveStream()
+      }
+    }
+    const onError = (err: Error) => {
+      if (!settled) {
+        settled = true
+        rejectStream(err)
+      }
+    }
+    rs.once('error', onError)
+    res.once('close', onClose)
+    res.once('finish', onFinish)
+    rs.pipe(res)
+  })
+}
+
 function assertCleanPathSegment(raw: string, label: string): string {
   if (raw.includes('..') || raw.includes('/') || raw.includes('\\') || raw.includes('\x00')) {
     throw new BoardDomainError('WORKTREE_BOUNDARY_VIOLATION', `Invalid ${label} path segment`, 403)
@@ -674,8 +719,16 @@ export async function handleAttachmentRoute(
       }
 
       const st = statSync(diskPath)
+      const isTranscodedThumb = Boolean(
+        att.thumbRelPath &&
+          chosenRel === att.thumbRelPath &&
+          att.thumbRelPath !== att.storedRelPath,
+      )
+      const baseMime = isTranscodedThumb
+        ? resolveThumbContentTypeFromRelPath(chosenRel, att.mimeType)
+        : att.mimeType
       const contentType =
-        att.mimeType === 'text/plain' ? 'text/plain; charset=utf-8' : att.mimeType
+        baseMime === 'text/plain' ? 'text/plain; charset=utf-8' : baseMime
       const commonHeaders: Record<string, string> = {
         'Content-Type': contentType,
         'X-Content-Type-Options': 'nosniff',
@@ -724,13 +777,7 @@ export async function handleAttachmentRoute(
             res.end()
             return true
           }
-          await new Promise<void>((resolveStream, rejectStream) => {
-            const rs = createReadStream(diskPath, { start: parsed.start, end: parsed.end })
-            rs.on('error', rejectStream)
-            res.on('close', resolveStream)
-            res.on('finish', resolveStream)
-            rs.pipe(res)
-          })
+          await pipeFileToResponse(diskPath, res, parsed)
           return true
         }
       }
@@ -740,13 +787,7 @@ export async function handleAttachmentRoute(
         res.end()
         return true
       }
-      await new Promise<void>((resolveStream, rejectStream) => {
-        const rs = createReadStream(diskPath)
-        rs.on('error', rejectStream)
-        res.on('close', resolveStream)
-        res.on('finish', resolveStream)
-        rs.pipe(res)
-      })
+      await pipeFileToResponse(diskPath, res)
       return true
     }
   }

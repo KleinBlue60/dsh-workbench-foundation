@@ -524,7 +524,7 @@ export function useTaskBoard(
   const refreshAll = useCallback(async () => {
     try {
       const startCursor = latestEventIdRef.current
-      const [nRes, pRes, tRes, pvRes, evRes] = await Promise.all([
+      const [nRes, pRes, tRes, pvRes, firstEvRes] = await Promise.all([
         api.listNodes(),
         api.listProjects(),
         api.listTasks(),
@@ -535,34 +535,58 @@ export function useTaskBoard(
       setProjects(pRes.projects)
       setTasks(tRes.tasks)
       setPreviews(pvRes.previews)
-      if (evRes) {
+      if (firstEvRes) {
         const nextGates: Record<string, GateStatusSnapshot | undefined> = {}
         let maxProcessedId = startCursor
-        for (const ev of evRes.events) {
-          if (ev.eventId > maxProcessedId) maxProcessedId = ev.eventId
-          if (ev.type === 'task.gate_evaluated' && ev.taskId) {
-            const p = ev.payload
-            nextGates[ev.taskId] = {
-              passed: Boolean(p.passed),
-              pathPolicyStatus:
-                p.pathPolicyStatus === 'blocked' || p.pathPolicyStatus === 'needs_human_ack'
-                  ? p.pathPolicyStatus
-                  : 'passed',
-              violationCount: typeof p.violationCount === 'number' ? p.violationCount : 0,
-              artifactHash: typeof p.artifactHash === 'string' ? p.artifactHash : null,
-              violations: Array.isArray(p.violations) ? p.violations.map(String) : [],
-              updatedAt: ev.createdAt,
+        let serverLatestId = firstEvRes.latestEventId
+        const consumeEvents = (events: BoardEventRecord[]): boolean => {
+          let advanced = false
+          for (const ev of events) {
+            if (ev.eventId > maxProcessedId) {
+              maxProcessedId = ev.eventId
+              advanced = true
             }
-          } else if (
-            ev.type === 'task.stage_changed' &&
-            ev.taskId &&
-            ev.payload.toStage === 'developing'
-          ) {
-            nextGates[ev.taskId] = undefined
+            if (ev.type === 'task.gate_evaluated' && ev.taskId) {
+              const p = ev.payload
+              nextGates[ev.taskId] = {
+                passed: Boolean(p.passed),
+                pathPolicyStatus:
+                  p.pathPolicyStatus === 'blocked' || p.pathPolicyStatus === 'needs_human_ack'
+                    ? p.pathPolicyStatus
+                    : 'passed',
+                violationCount: typeof p.violationCount === 'number' ? p.violationCount : 0,
+                artifactHash: typeof p.artifactHash === 'string' ? p.artifactHash : null,
+                violations: Array.isArray(p.violations) ? p.violations.map(String) : [],
+                updatedAt: ev.createdAt,
+              }
+            } else if (
+              ev.type === 'task.stage_changed' &&
+              ev.taskId &&
+              ev.payload.toStage === 'developing'
+            ) {
+              nextGates[ev.taskId] = undefined
+            }
           }
+          return advanced
+        }
+
+        let lastPageLen = firstEvRes.events.length
+        let progressed = consumeEvents(firstEvRes.events)
+        for (
+          let page = 1;
+          page < 250 && progressed && lastPageLen >= 200 && maxProcessedId < serverLatestId;
+          page += 1
+        ) {
+          const nextPage = await api.pollEvents(maxProcessedId).catch(() => null)
+          if (!nextPage) break
+          if (nextPage.latestEventId > serverLatestId) {
+            serverLatestId = nextPage.latestEventId
+          }
+          lastPageLen = nextPage.events.length
+          if (lastPageLen === 0) break
+          progressed = consumeEvents(nextPage.events)
         }
         setGatesByTask((prev) => ({ ...prev, ...nextGates }))
-        // Strictly advance cursor ONLY from actually processed events (never jump via /health latestEventId!)
         if (maxProcessedId > startCursor) {
           advanceCursor(maxProcessedId)
         }

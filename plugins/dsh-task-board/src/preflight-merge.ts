@@ -82,6 +82,44 @@ export function acquireRepoMergeLock(
   return { repoLockKey, holderId, leaseExpiresAt }
 }
 
+export function verifyHeldRepoMergeLock(
+  store: TaskBoardStore,
+  repoRoot: string,
+  holderId: string,
+): { repoLockKey: string; holderId: string; taskId: string; leaseExpiresAt: number } {
+  const cleanHolder = holderId.trim()
+  const repoLockKey = normalizeRepoLockKey(repoRoot)
+  const { row, nowMs } = store.readControl((db, now) => ({
+    row: db
+      .prepare(
+        'SELECT repo_key, task_id, holder_id, lease_expires_at FROM repo_merge_locks WHERE repo_key = ?;',
+      )
+      .get(repoLockKey) as Record<string, unknown> | undefined,
+    nowMs: now(),
+  }))
+  const leaseExpiresAt = row ? Number(row.lease_expires_at ?? 0) : 0
+  const expired = Boolean(row && leaseExpiresAt > 0 && leaseExpiresAt <= nowMs)
+  if (!cleanHolder || !row || expired || String(row.holder_id) !== cleanHolder) {
+    throw new BoardDomainError(
+      'MERGE_LOCK_HELD',
+      'Provided heldMergeLockHolderId does not hold an active merge lock for this repository',
+      409,
+      {
+        repoLockKey,
+        providedHolderId: cleanHolder || null,
+        heldByTaskId: row && !expired ? String(row.task_id) : null,
+        heldByHolderId: row && !expired ? String(row.holder_id) : null,
+      },
+    )
+  }
+  return {
+    repoLockKey,
+    holderId: String(row.holder_id),
+    taskId: String(row.task_id),
+    leaseExpiresAt,
+  }
+}
+
 export function releaseRepoMergeLock(
   store: TaskBoardStore,
   repoRoot: string,
@@ -137,6 +175,7 @@ export interface RunPreflightInput {
   artifactPaths?: string[]
   allowedPaths?: string[]
   bindTargetBaseRef?: boolean
+  heldMergeLockHolderId?: string
 }
 
 /**
@@ -352,12 +391,25 @@ export function runPreflightChecks(
   const activeLockRow = lockExpired ? undefined : lockRow
   const heldByTaskId = activeLockRow ? String(activeLockRow.task_id) : null
   const heldByHolderId = activeLockRow ? String(activeLockRow.holder_id) : null
-  const mutexOk = !activeLockRow || heldByTaskId === task.id
+  const providedHolderId =
+    input.heldMergeLockHolderId !== undefined ? input.heldMergeLockHolderId.trim() : undefined
+  const mutexOk =
+    providedHolderId !== undefined
+      ? Boolean(providedHolderId && activeLockRow && heldByHolderId === providedHolderId)
+      : !activeLockRow || heldByTaskId === task.id
   if (!mutexOk) {
     blockers.push({
       code: 'MERGE_LOCK_HELD',
-      message: `Repository merge lock held by task "${heldByTaskId}"`,
-      details: { repoLockKey, heldByTaskId, heldByHolderId },
+      message:
+        providedHolderId !== undefined
+          ? 'Provided heldMergeLockHolderId does not hold an active merge lock for this repository'
+          : `Repository merge lock held by task "${heldByTaskId}"`,
+      details: {
+        repoLockKey,
+        heldByTaskId,
+        heldByHolderId,
+        ...(providedHolderId !== undefined ? { providedHolderId: providedHolderId || null } : {}),
+      },
     })
   }
 
