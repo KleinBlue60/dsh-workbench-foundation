@@ -1,0 +1,14 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "workbench-node-sdk"
+version = "0.2.0"
+description = "Zero-dependency Python 3.10+ asyncio device node SDK for Workbench Protocol v2"
+requires-python = ">=3.10"
+dependencies = []
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["workbench_node_sdk*"]

@@ -4,13 +4,25 @@ import {
   isAgentToolAllowed, normalizeTenantId, runMonotonicGuards, validateNodeManifest,
   type AccessAction, type AccessPolicy, type AccessPrincipal, type CapabilityDescriptor,
   type CompiledAccessPolicy, type GuardPhase, type MonotonicGuard, type NodeManifest,
-  type StreamDataFrame, type SyncEventEnvelope, type TransportChannel, type WireFrame,
+  type PhysicalSafetyController, type StreamDataFrame, type SyncEventEnvelope,
+  type TransportChannel, type WireFrame,
 } from '@workbench/protocol'
 import { attachTransportWithHandshake, type AttachTransportOptions, type AttachedNodeRecord } from './bus-handshake.js'
 import {
   BusStateEventStore, cloneReadonlyCapability, cloneReadonlyManifest, indexManifestCapabilities,
   type BusStateEventStoreOptions, type ChannelFrameRouterDeps, type StateRecord, type TenantListenerFilter,
 } from './bus-state-events.js'
+import {
+  BusStreamRouter,
+  type BusStreamRouterOptions,
+  type StreamRouterMetrics,
+} from './bus-stream-router.js'
+import {
+  BusLivenessMonitor,
+  type BusLivenessMonitorOptions,
+  type LivenessEvictEvent,
+  type WatchdogTripEvent,
+} from './bus-watchdog.js'
 import { makeScopedNodeKey } from './tenant-scope.js'
 
 export type { AttachTransportOptions } from './bus-handshake.js'
@@ -51,6 +63,9 @@ interface ConnectedNodeEntry extends AttachedNodeRecord {
 
 export interface DeviceCapabilityBusOptions extends BusStateEventStoreOptions {
   policy?: AccessPolicy
+  physicalSafety?: PhysicalSafetyController
+  streamBackpressure?: BusStreamRouterOptions
+  liveness?: BusLivenessMonitorOptions
 }
 
 const OWNER_PRINCIPAL: AccessPrincipal = Object.freeze({
@@ -71,6 +86,10 @@ export class DeviceCapabilityBus {
   private readonly preLookupGuards: MonotonicGuard[] = [this.tenantGuard]
   private readonly postLookupGuards: MonotonicGuard[] = [this.tenantGuard]
   private readonly store: BusStateEventStore
+  private readonly streamRouter: BusStreamRouter
+  private readonly liveness: BusLivenessMonitor
+  private physicalSafety?: PhysicalSafetyController
+  private unsubPhysicalSafety?: () => void
   private readonly pendingRpcs = new Map<string, PendingBusRpc>()
   private readonly nodeListeners = new Set<() => void>()
   private readonly routerDeps: ChannelFrameRouterDeps
@@ -79,17 +98,19 @@ export class DeviceCapabilityBus {
     this.policy = options.policy ?? { rules: [] }
     this.compiledPolicy = compileAccessPolicy(this.policy)
     this.store = new BusStateEventStore(options)
+    this.streamRouter = new BusStreamRouter(options.streamBackpressure)
+    this.liveness = new BusLivenessMonitor(
+      { onWatchdogTrip: (ev) => this.handleWatchdogTrip(ev), onEvict: (ev) => this.handleLivenessEvict(ev) },
+      options.liveness,
+    )
+    if (options.physicalSafety) this.setPhysicalSafety(options.physicalSafety)
+    if (options.liveness && options.liveness.enabled !== false) this.liveness.start()
     this.routerDeps = {
       nodes: this.nodes,
       checkPreAuth: (p, a, t, params, tenant) => this.checkPreLookupAuth(p, a, t, params, tenant),
       checkPreGuardsOnly: async (p, a, t, tenant, params) =>
-        (
-          await runMonotonicGuards(this.preLookupGuards, {
-            phase: 'pre-lookup', principal: p, action: a, targetNodeId: t, targetTenantId: tenant, params,
-          })
-        ).kind === 'allow',
-      checkPostGuards: (p, a, t, tenant, cap, params) =>
-        this.checkPostLookupGuards(p, a, t, tenant, cap, params),
+        (await runMonotonicGuards(this.preLookupGuards, { phase: 'pre-lookup', principal: p, action: a, targetNodeId: t, targetTenantId: tenant, params })).kind === 'allow',
+      checkPostGuards: (p, a, t, tenant, cap, params) => this.checkPostLookupGuards(p, a, t, tenant, cap, params),
     }
   }
 
@@ -122,9 +143,22 @@ export class DeviceCapabilityBus {
   }
 
   addPostLookupGuard(guard: MonotonicGuard): () => void { return this.addGuard(guard, { phase: 'post-lookup' }) }
+  getPhysicalSafety(): PhysicalSafetyController | undefined { return this.physicalSafety }
+  setPhysicalSafety(controller: PhysicalSafetyController | undefined): void {
+    this.unsubPhysicalSafety?.()
+    this.unsubPhysicalSafety = undefined
+    this.physicalSafety = controller
+    if (controller) {
+      this.unsubPhysicalSafety = this.addPostLookupGuard(controller.guard)
+    }
+  }
+  getStreamMetrics(): StreamRouterMetrics { return this.streamRouter.getMetrics() }
+  getLivenessMonitor(): BusLivenessMonitor { return this.liveness }
+  startLivenessMonitor(): void { this.liveness.start() }
+  stopLivenessMonitor(): void { this.liveness.stop() }
   onState(listener: (record: StateRecord) => void, filter?: TenantListenerFilter): () => void { return this.store.onState(listener, filter) }
   onEvent(listener: (env: SyncEventEnvelope) => void, filter?: TenantListenerFilter): () => void { return this.store.onEvent(listener, filter) }
-  onStream(listener: (frame: StreamDataFrame, sourceNodeId: string) => void, filter?: TenantListenerFilter): () => void { return this.store.onStream(listener, filter) }
+  onStream(listener: (frame: StreamDataFrame, sourceNodeId: string) => void, filter?: TenantListenerFilter): () => void { return this.streamRouter.onStream(listener, filter) }
   onNodeChange(listener: () => void): () => void {
     this.nodeListeners.add(listener)
     return () => this.nodeListeners.delete(listener)
@@ -223,11 +257,27 @@ export class DeviceCapabilityBus {
       hasNode: (nodeKey) => this.nodes.has(nodeKey),
       registerAttachedNode: (nodeKey, entry) => {
         this.nodes.set(nodeKey, entry)
+        if (entry.transport) {
+          const isPhysical = entry.manifest.provides.some((c) => c.sideEffects === 'physical')
+          const metaTimeout =
+            typeof entry.manifest.metadata?.watchdogTimeoutMs === 'number'
+              ? entry.manifest.metadata.watchdogTimeoutMs
+              : undefined
+          this.liveness.trackNode({
+            tenantId: entry.tenantId,
+            nodeId: entry.manifest.nodeId,
+            transport: entry.transport,
+            isPhysical,
+            watchdogTimeoutMs: metaTimeout,
+          })
+        }
         this.bumpAndEmitNodeChange()
       },
       removeAttachedNode: (nodeKey, entry, reason) => {
         if (this.nodes.get(nodeKey) === entry) {
           this.nodes.delete(nodeKey)
+          this.liveness.untrackNode(entry.tenantId, entry.manifest.nodeId)
+          this.streamRouter.removeNode(entry.tenantId, entry.manifest.nodeId)
           this.rejectNodePendingRpcs(entry.tenantId, entry.manifest.nodeId, reason)
           this.bumpAndEmitNodeChange()
         }
@@ -245,6 +295,8 @@ export class DeviceCapabilityBus {
         this.nodes.delete(key)
         entry.unsubFrame?.()
         entry.unsubClose?.()
+        this.liveness.untrackNode(entry.tenantId, entry.manifest.nodeId)
+        this.streamRouter.removeNode(entry.tenantId, entry.manifest.nodeId)
         this.rejectNodePendingRpcs(entry.tenantId, entry.manifest.nodeId, 'PEER_REVOKED')
         evicted.push(entry)
       }
@@ -295,11 +347,23 @@ export class DeviceCapabilityBus {
   private async handleNodeFrame(entry: ConnectedNodeEntry, frame: WireFrame): Promise<void> {
     const transport = entry.transport
     if (!transport) return
+    this.liveness.recordActivity(entry.tenantId, entry.manifest.nodeId)
     const sendErr = (id: string, code: string, message: string) =>
       transport.send({ type: 'rpc:res', id, ok: false, error: { code, message } }, { priority: 'control' })
 
     if (frame.type === 'ping') {
       await transport.send({ type: 'pong', ts: frame.ts }, { priority: 'control' }).catch(() => {})
+      return
+    }
+    if (frame.type === 'pong') {
+      return
+    }
+    if (frame.type === 'stream:data') {
+      await this.streamRouter.handleStreamData(entry, frame, this.routerDeps)
+      return
+    }
+    if (frame.type === 'stream:ctrl') {
+      await this.streamRouter.handleStreamControl(entry, frame, this.routerDeps)
       return
     }
     if (frame.type === 'rpc:res') {
@@ -464,7 +528,48 @@ export class DeviceCapabilityBus {
     }
   }
 
+  private handleWatchdogTrip(event: WatchdogTripEvent): void {
+    this.physicalSafety?.triggerEstop(event.reason, { tenantId: event.tenantId, nodeId: event.nodeId }, 'bus-watchdog')
+    const published = this.store.publishEvent(event.tenantId, {
+      channelId: 'safety.alerts',
+      seq: 0,
+      idempotencyKey: `watchdog-${event.tenantId}-${event.nodeId}-${randomUUID()}`,
+      topic: 'safety.watchdog_trip',
+      sourceNodeId: 'host-gateway',
+      ts: Date.now(),
+      payload: { code: 'WATCHDOG_TIMEOUT', ...event },
+    })
+    this.evictTrackedNode(event.tenantId, event.nodeId, 'WATCHDOG_TIMEOUT')
+    if (published.stored) {
+      for (const peer of this.nodes.values()) {
+        if (peer.tenantId === event.tenantId && peer.transport) {
+          void peer.transport.send({ type: 'event:pub', envelope: published.stored }, { priority: 'control' }).catch(() => {})
+        }
+      }
+    }
+  }
+
+  private handleLivenessEvict(event: LivenessEvictEvent): void {
+    this.evictTrackedNode(event.tenantId, event.nodeId, 'LIVENESS_TIMEOUT')
+  }
+
+  private evictTrackedNode(tenantId: string, nodeId: string, reason: string): void {
+    const key = makeScopedNodeKey(tenantId, nodeId)
+    const entry = this.nodes.get(key)
+    if (!entry) return
+    this.nodes.delete(key)
+    entry.unsubFrame?.()
+    entry.unsubClose?.()
+    this.liveness.untrackNode(tenantId, nodeId)
+    this.streamRouter.removeNode(tenantId, nodeId)
+    this.rejectNodePendingRpcs(tenantId, nodeId, reason)
+    this.bumpAndEmitNodeChange()
+    void entry.transport?.close().catch(() => {})
+  }
+
   async dispose(): Promise<void> {
+    this.liveness.dispose()
+    this.streamRouter.dispose()
     for (const pending of Array.from(this.pendingRpcs.values())) {
       pending.reject(new Error('DeviceCapabilityBus disposed'))
     }

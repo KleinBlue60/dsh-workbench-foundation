@@ -1,0 +1,27 @@
+{
+  "name": "@workbench/node-wifi-robot-arm",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "description": "WiFi 6-DOF robot arm device node with software kinematics simulator, 50Hz telemetry stream, and <=500ms dead-man torque-cutoff watchdog speaking @workbench/protocol.",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@workbench/node-sdk": "workspace:*",
+    "@workbench/protocol": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.5",
+    "typescript": "^5.7.3"
+  }
+}

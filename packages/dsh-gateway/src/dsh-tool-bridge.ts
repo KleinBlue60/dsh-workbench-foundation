@@ -32,8 +32,24 @@ export interface DshToolDefinition {
   execute: (args: unknown, exec?: DshToolRunContext) => Promise<unknown>
 }
 
+export interface DshToolGuardExecution {
+  id?: string
+  callId?: string
+  name: string
+  args?: unknown
+  input?: unknown
+}
+
+export type DshToolGuardResult =
+  | void
+  | boolean
+  | { allow: boolean; reason?: string }
+  | { kind: 'allow' }
+  | { kind: 'deny'; reason: string }
+
 export interface DshToolRegistryLike {
   register: (def: DshToolDefinition) => () => void
+  guard?: (fn: (execution: DshToolGuardExecution) => DshToolGuardResult) => (() => void) | void
 }
 
 export type AgentToolExposureMode = 'lazy' | 'eager'
@@ -248,6 +264,7 @@ export class DshToolBridge {
   private unsubBus?: () => void
   private cachedVersion = -1
   private cachedTools: AllowedAgentToolItem[] = []
+  private eagerToolByName = new Map<string, AllowedAgentToolItem>()
   private lastSyncedEagerVersion = -1
   private lazyRegistered = false
 
@@ -285,6 +302,23 @@ export class DshToolBridge {
     return () => this.dispose()
   }
 
+  getAgentPrincipal(): AccessPrincipal {
+    return this.agentPrincipal
+  }
+
+  resolveEagerTool(
+    toolName: string,
+  ): { nodeId: string; method: string; capability: Readonly<CapabilityDescriptor> } | undefined {
+    this.listAllowedAgentTools()
+    const item = this.eagerToolByName.get(toolName)
+    if (!item) return undefined
+    return {
+      nodeId: item.nodeId,
+      method: item.capability.id,
+      capability: item.capability,
+    }
+  }
+
   listAllowedAgentTools(): AllowedAgentToolItem[] {
     const version = this.bus.registryVersion
     if (this.cachedVersion === version) {
@@ -294,6 +328,7 @@ export class DshToolBridge {
     const compiledPolicy = this.bus.getCompiledPolicy()
     const agentTenantId = normalizeTenantId(this.agentPrincipal.tenantId)
     const items: AllowedAgentToolItem[] = []
+    const byName = new Map<string, AllowedAgentToolItem>()
 
     for (const node of this.bus.listNodes(agentTenantId)) {
       for (const cap of node.manifest.provides) {
@@ -304,16 +339,19 @@ export class DshToolBridge {
         ) {
           continue
         }
-        items.push({
+        const entry: AllowedAgentToolItem = {
           toolName: `device__${sanitizeToolSegment(node.manifest.nodeId)}__${sanitizeToolSegment(cap.id)}`,
           nodeId: node.manifest.nodeId,
           capability: cap,
-        })
+        }
+        items.push(entry)
+        byName.set(entry.toolName, entry)
       }
     }
 
     this.cachedVersion = version
     this.cachedTools = items
+    this.eagerToolByName = byName
     return items.map((item) => ({ ...item }))
   }
 
@@ -468,6 +506,7 @@ export class DshToolBridge {
     this.unsubBus = undefined
     this.cachedVersion = -1
     this.cachedTools = []
+    this.eagerToolByName.clear()
     this.lastSyncedEagerVersion = -1
     this.clearRegistrations()
   }

@@ -2298,7 +2298,7 @@ var require_websocket = __commonJS({
     var net = __require("net");
     var querystring = __require("querystring");
     var tls = __require("tls");
-    var { randomBytes: randomBytes2, createHash } = __require("crypto");
+    var { randomBytes: randomBytes2, createHash: createHash2 } = __require("crypto");
     var { Duplex, Readable } = __require("stream");
     var { URL: URL2 } = __require("url");
     var PerMessageDeflate2 = require_permessage_deflate();
@@ -2995,7 +2995,7 @@ var require_websocket = __commonJS({
           abortHandshake(websocket, socket, "Invalid Upgrade header");
           return;
         }
-        const digest = createHash("sha1").update(key + GUID).digest("base64");
+        const digest = createHash2("sha1").update(key + GUID).digest("base64");
         if (res.headers["sec-websocket-accept"] !== digest) {
           abortHandshake(websocket, socket, "Invalid Sec-WebSocket-Accept header");
           return;
@@ -3380,7 +3380,7 @@ var require_websocket_server = __commonJS({
     var EventEmitter = __require("events");
     var http = __require("http");
     var { Duplex } = __require("stream");
-    var { createHash } = __require("crypto");
+    var { createHash: createHash2 } = __require("crypto");
     var extension2 = require_extension();
     var PerMessageDeflate2 = require_permessage_deflate();
     var subprotocol2 = require_subprotocol();
@@ -3690,7 +3690,7 @@ var require_websocket_server = __commonJS({
           );
         }
         if (this._state > RUNNING) return abortHandshake(socket, 503);
-        const digest = createHash("sha1").update(key + GUID).digest("base64");
+        const digest = createHash2("sha1").update(key + GUID).digest("base64");
         const headers = [
           "HTTP/1.1 101 Switching Protocols",
           "Upgrade: websocket",
@@ -3776,9 +3776,6 @@ var require_websocket_server = __commonJS({
     }
   }
 });
-
-// src/bus.ts
-import { randomUUID } from "node:crypto";
 
 // ../protocol/dist/capability.js
 var PROTOCOL_VERSION = "2.0.0";
@@ -4236,6 +4233,469 @@ function validateWireFrame(raw) {
       return { ok: false, error: `unknown frame type: ${raw.type}` };
   }
 }
+
+// ../protocol/dist/approval-ledger.js
+var MAX_JCS_DEPTH = 64;
+function compareUtf16CodeUnits(a, b) {
+  if (a === b)
+    return 0;
+  return a < b ? -1 : 1;
+}
+function serializeJcsNode(value, depth, seen) {
+  if (depth > MAX_JCS_DEPTH) {
+    throw new Error(`JCS_MAX_DEPTH_EXCEEDED: nesting exceeds ${MAX_JCS_DEPTH}`);
+  }
+  if (value === null)
+    return "null";
+  const kind = typeof value;
+  if (kind === "boolean")
+    return value ? "true" : "false";
+  if (kind === "string")
+    return JSON.stringify(value);
+  if (kind === "number") {
+    if (!Number.isFinite(value)) {
+      throw new Error("JCS_INVALID_NUMBER: non-finite numbers are forbidden by RFC 8785");
+    }
+    if (Object.is(value, -0))
+      return "0";
+    return JSON.stringify(value);
+  }
+  if (kind === "undefined" || kind === "bigint" || kind === "symbol" || kind === "function") {
+    throw new Error(`JCS_UNSUPPORTED_VALUE: cannot canonicalize value of type "${kind}"`);
+  }
+  const obj = value;
+  if (seen.has(obj)) {
+    throw new Error("JCS_CIRCULAR_REFERENCE: circular structures cannot be canonicalized");
+  }
+  if (typeof obj.toJSON === "function") {
+    const converted = obj.toJSON();
+    if (converted !== obj) {
+      return serializeJcsNode(converted, depth + 1, seen);
+    }
+  }
+  seen.add(obj);
+  try {
+    if (Array.isArray(obj)) {
+      const parts = [];
+      for (let i = 0; i < obj.length; i += 1) {
+        const elem = obj[i];
+        if (elem === void 0 || typeof elem === "function" || typeof elem === "symbol") {
+          parts.push("null");
+        } else {
+          parts.push(serializeJcsNode(elem, depth + 1, seen));
+        }
+      }
+      return `[${parts.join(",")}]`;
+    }
+    const keys = Object.keys(obj).sort(compareUtf16CodeUnits);
+    const pairs = [];
+    for (const key of keys) {
+      const propVal = obj[key];
+      if (propVal === void 0 || typeof propVal === "function" || typeof propVal === "symbol") {
+        continue;
+      }
+      pairs.push(`${JSON.stringify(key)}:${serializeJcsNode(propVal, depth + 1, seen)}`);
+    }
+    return `{${pairs.join(",")}}`;
+  } finally {
+    seen.delete(obj);
+  }
+}
+function canonicalizeJsonJcs(value) {
+  return serializeJcsNode(value, 0, /* @__PURE__ */ new Set());
+}
+function serializeCapabilityForFingerprint(nodeId, cap) {
+  return canonicalizeJsonJcs({
+    nodeId,
+    method: cap.id,
+    kind: cap.kind,
+    description: cap.description,
+    exposeToAgent: cap.exposeToAgent === true,
+    sideEffects: cap.sideEffects ?? "unknown",
+    inputSchema: cap.inputSchema ?? null,
+    outputSchema: cap.outputSchema ?? null
+  });
+}
+
+// ../protocol/dist/physical-safety.js
+var ESTOP_EXEMPT_METHODS = /* @__PURE__ */ new Set([
+  "arm.estop",
+  "arm.status",
+  "phone.status",
+  "phone.screenshot"
+]);
+var FORBIDDEN_KEYS = /* @__PURE__ */ new Set(["__proto__", "constructor", "prototype"]);
+var MAX_INSPECT_DEPTH = 32;
+var MAX_FUTURE_SKEW_MS = 3e4;
+var isPlainObject = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
+var isFiniteNum = (v) => typeof v === "number" && Number.isFinite(v);
+var isPromiseLike = (v) => (typeof v === "object" || typeof v === "function") && v !== null && typeof v.then === "function";
+var deny = (reason) => ({ kind: "deny", reason });
+function formatEstopScopeKey(scope) {
+  if (!scope || scope.tenantId === void 0 && scope.nodeId === void 0)
+    return "global";
+  const tenant = normalizeTenantId(scope.tenantId);
+  return scope.nodeId !== void 0 ? `node:${tenant}:${scope.nodeId}` : `tenant:${tenant}`;
+}
+var makeRuleKey = (tenantId, nodeId, method) => `${normalizeTenantId(tenantId)}\0${nodeId}\0${method}`;
+var makeStateKey = (tenantId, nodeId, field) => `${tenantId}\0${nodeId}\0${field}`;
+function inspectParamsDeep(value, path, depth, seen) {
+  if (depth > MAX_INSPECT_DEPTH)
+    return `PHYSICAL_BOUNDS_EXCEEDED: nesting exceeds ${MAX_INSPECT_DEPTH} at ${path}`;
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? void 0 : `PHYSICAL_BOUNDS_EXCEEDED: non-finite number at ${path}`;
+  }
+  if (value === null || typeof value !== "object")
+    return void 0;
+  if (seen.has(value))
+    return `PHYSICAL_BOUNDS_EXCEEDED: circular reference at ${path}`;
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      for (let i = 0; i < value.length; i += 1) {
+        const err = inspectParamsDeep(value[i], `${path}[${i}]`, depth + 1, seen);
+        if (err)
+          return err;
+      }
+      return void 0;
+    }
+    for (const key of Object.getOwnPropertyNames(value)) {
+      if (FORBIDDEN_KEYS.has(key))
+        return `PHYSICAL_BOUNDS_EXCEEDED: forbidden key "${key}" at ${path}`;
+      const err = inspectParamsDeep(value[key], `${path}.${key}`, depth + 1, seen);
+      if (err)
+        return err;
+    }
+    return void 0;
+  } finally {
+    seen.delete(value);
+  }
+}
+function computeDisplacement(prev, next) {
+  if (typeof prev === "number" && typeof next === "number")
+    return Math.abs(next - prev);
+  if (Array.isArray(prev) && Array.isArray(next) && prev.length === next.length) {
+    let maxDiff = 0;
+    for (let i = 0; i < prev.length; i += 1) {
+      const d = Math.abs(next[i] - prev[i]);
+      if (d > maxDiff)
+        maxDiff = d;
+    }
+    return maxDiff;
+  }
+  return void 0;
+}
+function scopeFromRecord(rec) {
+  if (rec.scopeKey === "global")
+    return void 0;
+  return rec.nodeId ? { tenantId: rec.tenantId, nodeId: rec.nodeId } : { tenantId: rec.tenantId };
+}
+function createPhysicalSafetyGuard(config = {}) {
+  const now = config.now ?? (() => Date.now());
+  let policyVersion = config.initialPolicyVersion ?? 1;
+  const ruleMap = /* @__PURE__ */ new Map();
+  const latches = /* @__PURE__ */ new Map();
+  const rateWindows = /* @__PURE__ */ new Map();
+  const stateHistory = /* @__PURE__ */ new Map();
+  const lastVelocities = /* @__PURE__ */ new Map();
+  const loadRules = (rules) => {
+    ruleMap.clear();
+    for (const rule of rules)
+      ruleMap.set(makeRuleKey(rule.tenantId, rule.nodeId, rule.method), rule);
+  };
+  loadRules(config.rules ?? []);
+  const getLatchedEntry = (scope) => {
+    const globalEntry = latches.get("global");
+    if (globalEntry)
+      return globalEntry;
+    if (!scope || scope.tenantId === void 0 && scope.nodeId === void 0)
+      return void 0;
+    const tenant = normalizeTenantId(scope.tenantId);
+    return latches.get(`tenant:${tenant}`) ?? (scope.nodeId !== void 0 ? latches.get(`node:${tenant}:${scope.nodeId}`) : void 0);
+  };
+  const isEstopLatched = (scope) => getLatchedEntry(scope) !== void 0;
+  const triggerEstop = (reason, scope, latchedBy = "system") => {
+    const atMs = now();
+    latches.set(formatEstopScopeKey(scope), { reason, latchedBy, latchedAtMs: atMs });
+    if (config.estopStore) {
+      const res = config.estopStore.latch({ scope, reason, latchedBy, nowMs: atMs });
+      if (isPromiseLike(res))
+        void res.catch(() => {
+        });
+    }
+    config.onEstopTriggered?.({ reason, scope, latchedBy, atMs });
+  };
+  const resetEstop = (principal, reason, scope) => {
+    if (principal.trustTier !== "owner-inproc") {
+      throw new Error(`ESTOP_RESET_FORBIDDEN: only owner-inproc principal may reset E-Stop (got "${principal.trustTier}")`);
+    }
+    if (principal.tenantId !== void 0) {
+      const ownerTenant = normalizeTenantId(principal.tenantId);
+      if (!scope || scope.tenantId === void 0 && scope.nodeId === void 0) {
+        throw new Error("ESTOP_RESET_FORBIDDEN: tenant-scoped owner cannot reset global E-Stop");
+      }
+      if (normalizeTenantId(scope.tenantId) !== ownerTenant) {
+        throw new Error("ESTOP_RESET_FORBIDDEN: cross-tenant E-Stop reset is forbidden");
+      }
+    }
+    const atMs = now();
+    latches.delete(formatEstopScopeKey(scope));
+    if (config.estopStore) {
+      const res = config.estopStore.reset({ scope, resetBy: principal.nodeId, reason, nowMs: atMs });
+      if (isPromiseLike(res))
+        void res.catch(() => {
+        });
+    }
+    config.onEstopReset?.({ reason, scope, resetBy: principal.nodeId, atMs });
+  };
+  const syncFromStore = async (tenantId) => {
+    if (!config.estopStore)
+      return;
+    for (const rec of await config.estopStore.listActiveLatches(tenantId)) {
+      if (!rec.latched)
+        continue;
+      latches.set(formatEstopScopeKey(scopeFromRecord(rec)), {
+        reason: rec.reason,
+        latchedBy: rec.latchedBy,
+        latchedAtMs: rec.latchedAtMs
+      });
+    }
+  };
+  const recordConfirmedState = (nodeId, state, tenantId = DEFAULT_TENANT_ID, atMs) => {
+    const normTenant = normalizeTenantId(tenantId);
+    const ts = atMs ?? now();
+    for (const [field, value] of Object.entries(state)) {
+      if (typeof value === "number" && Number.isFinite(value)) {
+        stateHistory.set(makeStateKey(normTenant, nodeId, field), { value, atMs: ts });
+      } else if (Array.isArray(value) && value.every(isFiniteNum)) {
+        stateHistory.set(makeStateKey(normTenant, nodeId, field), { value: [...value], atMs: ts });
+      }
+    }
+  };
+  const getPreviousState = (tenantId, nodeId, field) => {
+    const ext = config.getLastState?.(nodeId, field, tenantId);
+    const cached = stateHistory.get(makeStateKey(tenantId, nodeId, field));
+    return ext !== void 0 ? { value: ext, atMs: cached?.atMs ?? 0 } : cached;
+  };
+  const evaluateBounds = (rule, tenantId, nodeId, params, recordRateLimit) => {
+    const deepErr = inspectParamsDeep(params, "params", 0, /* @__PURE__ */ new Set());
+    if (deepErr)
+      return deny(deepErr);
+    if (params !== void 0 && !isPlainObject(params))
+      return deny("PHYSICAL_BOUNDS_EXCEEDED: params must be an object");
+    const obj = isPlainObject(params) ? params : {};
+    const nowMs = now();
+    if (rule.commandTtlMs !== void 0 && Object.prototype.hasOwnProperty.call(obj, "issuedAtMs") && obj.issuedAtMs !== void 0) {
+      if (!isFiniteNum(obj.issuedAtMs))
+        return deny("PHYSICAL_BOUNDS_EXCEEDED: issuedAtMs must be a finite number");
+      const ageMs = nowMs - obj.issuedAtMs;
+      if (ageMs > rule.commandTtlMs) {
+        return deny(`PHYSICAL_COMMAND_EXPIRED: command age ${Math.round(ageMs)}ms exceeds TTL ${rule.commandTtlMs}ms`);
+      }
+      if (obj.issuedAtMs - nowMs > Math.max(rule.commandTtlMs, MAX_FUTURE_SKEW_MS)) {
+        return deny("PHYSICAL_COMMAND_EXPIRED: issuedAtMs is too far in the future");
+      }
+    }
+    for (const field of rule.requiredFields ?? []) {
+      if (!Object.prototype.hasOwnProperty.call(obj, field) || obj[field] === void 0 || obj[field] === null) {
+        return deny(`PHYSICAL_BOUNDS_EXCEEDED: missing required field "${field}"`);
+      }
+    }
+    for (const [field, [min, max]] of Object.entries(rule.numericRanges ?? {})) {
+      if (!Object.prototype.hasOwnProperty.call(obj, field) || obj[field] === void 0)
+        continue;
+      const val = obj[field];
+      if (!isFiniteNum(val))
+        return deny(`PHYSICAL_BOUNDS_EXCEEDED: "${field}" must be a finite number`);
+      if (val < min || val > max)
+        return deny(`PHYSICAL_BOUNDS_EXCEEDED: "${field}"=${val} outside [${min}, ${max}]`);
+    }
+    for (const [field, ranges] of Object.entries(rule.arrayElementRanges ?? {})) {
+      if (!Object.prototype.hasOwnProperty.call(obj, field) || obj[field] === void 0)
+        continue;
+      const val = obj[field];
+      if (!Array.isArray(val) || val.length !== ranges.length) {
+        return deny(`PHYSICAL_BOUNDS_EXCEEDED: "${field}" must be a numeric array of length ${ranges.length}`);
+      }
+      for (let i = 0; i < ranges.length; i += 1) {
+        const elem = val[i];
+        const [min, max] = ranges[i];
+        if (!isFiniteNum(elem))
+          return deny(`PHYSICAL_BOUNDS_EXCEEDED: "${field}[${i}]" must be a finite number`);
+        if (elem < min || elem > max)
+          return deny(`PHYSICAL_BOUNDS_EXCEEDED: "${field}[${i}]"=${elem} outside [${min}, ${max}]`);
+      }
+    }
+    let maxDisp = 0;
+    if (rule.workspaceEnvelope) {
+      const coordSrc = isPlainObject(obj.pose) ? obj.pose : isPlainObject(obj.position) ? obj.position : obj;
+      const coords = { x: 0, y: 0, z: 0 };
+      for (const axis of ["x", "y", "z"]) {
+        const val = coordSrc[axis];
+        if (!isFiniteNum(val))
+          return deny(`PHYSICAL_BOUNDS_EXCEEDED: workspace "${axis}" must be a finite number`);
+        const [min, max] = rule.workspaceEnvelope[axis];
+        if (val < min || val > max)
+          return deny(`PHYSICAL_BOUNDS_EXCEEDED: workspace "${axis}"=${val} outside [${min}, ${max}]`);
+        coords[axis] = val;
+      }
+      const [px, py, pz] = ["x", "y", "z"].map((a) => getPreviousState(tenantId, nodeId, a));
+      if (px && typeof px.value === "number" && py && typeof py.value === "number" && pz && typeof pz.value === "number") {
+        maxDisp = Math.hypot(coords.x - px.value, coords.y - py.value, coords.z - pz.value);
+      }
+    }
+    let latestPrevAtMs = 0;
+    for (const [field, maxDelta] of Object.entries(rule.maxDeltaPerCall ?? {})) {
+      if (!Object.prototype.hasOwnProperty.call(obj, field) || obj[field] === void 0)
+        continue;
+      const prev = getPreviousState(tenantId, nodeId, field);
+      if (!prev)
+        continue;
+      const nextVal = obj[field];
+      if (typeof nextVal !== "number" && !Array.isArray(nextVal)) {
+        return deny(`PHYSICAL_BOUNDS_EXCEEDED: invalid delta target "${field}"`);
+      }
+      const delta = computeDisplacement(prev.value, nextVal);
+      if (delta === void 0)
+        return deny(`PHYSICAL_BOUNDS_EXCEEDED: incompatible shape for "${field}"`);
+      if (delta > maxDelta)
+        return deny(`PHYSICAL_BOUNDS_EXCEEDED: delta for "${field}" (${delta.toFixed(3)}) exceeds ${maxDelta}`);
+      if (delta > maxDisp)
+        maxDisp = delta;
+      if (prev.atMs > latestPrevAtMs)
+        latestPrevAtMs = prev.atMs;
+    }
+    if (rule.maxVelocityPerSec !== void 0) {
+      for (const k of ["velocityPerSec", "velocity", "maxVelocityPerSec"]) {
+        if (Object.prototype.hasOwnProperty.call(obj, k) && obj[k] !== void 0) {
+          const v = obj[k];
+          if (!isFiniteNum(v) || v < 0 || v > rule.maxVelocityPerSec) {
+            return deny(`PHYSICAL_BOUNDS_EXCEEDED: ${k}=${String(v)} exceeds maxVelocityPerSec (${rule.maxVelocityPerSec})`);
+          }
+        }
+      }
+    }
+    if (rule.maxAccelPerSec2 !== void 0) {
+      for (const k of ["accelPerSec2", "acceleration", "accel"]) {
+        if (Object.prototype.hasOwnProperty.call(obj, k) && obj[k] !== void 0) {
+          const a = obj[k];
+          if (!isFiniteNum(a) || a < 0 || a > rule.maxAccelPerSec2) {
+            return deny(`PHYSICAL_BOUNDS_EXCEEDED: ${k}=${String(a)} exceeds maxAccelPerSec2 (${rule.maxAccelPerSec2})`);
+          }
+        }
+      }
+    }
+    if (rule.maxVelocityPerSec !== void 0 || rule.maxAccelPerSec2 !== void 0) {
+      let dtSec;
+      if (Object.prototype.hasOwnProperty.call(obj, "durationMs") && obj.durationMs !== void 0) {
+        if (!isFiniteNum(obj.durationMs) || obj.durationMs <= 0) {
+          return deny("PHYSICAL_BOUNDS_EXCEEDED: durationMs must be a positive finite number");
+        }
+        dtSec = obj.durationMs / 1e3;
+      } else if (latestPrevAtMs > 0 && nowMs > latestPrevAtMs) {
+        dtSec = (nowMs - latestPrevAtMs) / 1e3;
+      }
+      if (maxDisp > 0 && dtSec !== void 0 && dtSec > 0) {
+        const impliedVel = maxDisp / dtSec;
+        if (rule.maxVelocityPerSec !== void 0 && impliedVel > rule.maxVelocityPerSec) {
+          return deny(`PHYSICAL_BOUNDS_EXCEEDED: implied velocity ${impliedVel.toFixed(2)}/s exceeds maxVelocityPerSec (${rule.maxVelocityPerSec})`);
+        }
+        const velKey = makeRuleKey(tenantId, nodeId, rule.method);
+        const impliedAccel = Math.abs(impliedVel - (lastVelocities.get(velKey) ?? 0)) / dtSec;
+        if (rule.maxAccelPerSec2 !== void 0 && impliedAccel > rule.maxAccelPerSec2) {
+          return deny(`PHYSICAL_BOUNDS_EXCEEDED: implied acceleration ${impliedAccel.toFixed(2)}/s^2 exceeds maxAccelPerSec2 (${rule.maxAccelPerSec2})`);
+        }
+        if (recordRateLimit)
+          lastVelocities.set(velKey, impliedVel);
+      }
+    }
+    if (rule.rateLimit) {
+      const { maxCalls, windowMs } = rule.rateLimit;
+      const rKey = makeRuleKey(tenantId, nodeId, rule.method);
+      const windowArr = rateWindows.get(rKey) ?? [];
+      const cutoff = nowMs - windowMs;
+      while (windowArr.length > 0 && windowArr[0] <= cutoff)
+        windowArr.shift();
+      if (windowArr.length >= maxCalls) {
+        rateWindows.set(rKey, windowArr);
+        return deny(`PHYSICAL_RATE_LIMITED: exceeded ${maxCalls} calls per ${windowMs}ms for ${nodeId}.${rule.method}`);
+      }
+      if (recordRateLimit) {
+        windowArr.push(nowMs);
+        rateWindows.set(rKey, windowArr);
+      }
+    }
+    return { kind: "abstain" };
+  };
+  const resolveContext = (req) => {
+    const method = req.capability?.id ?? (req.action.startsWith("rpc:") ? req.action.slice(4) : req.action);
+    const sideEffects = req.sideEffects ?? req.capability?.sideEffects ?? "unknown";
+    const tenantId = normalizeTenantId(req.targetTenantId ?? req.principal.tenantId);
+    const nodeId = req.targetNodeId ?? "";
+    const rule = nodeId ? ruleMap.get(makeRuleKey(tenantId, nodeId, method)) : void 0;
+    return { method, sideEffects, tenantId, nodeId, rule };
+  };
+  const evaluateSync = (req, opts) => {
+    if (req.phase !== "post-lookup")
+      return { kind: "abstain" };
+    const { method, sideEffects, tenantId, nodeId, rule } = resolveContext(req);
+    if (ESTOP_EXEMPT_METHODS.has(method))
+      return { kind: "abstain" };
+    if (!req.action.startsWith("rpc:") && sideEffects !== "physical")
+      return { kind: "abstain" };
+    if ((sideEffects === "none" || sideEffects === "read" || sideEffects === "write") && !rule)
+      return { kind: "abstain" };
+    const latched = getLatchedEntry({ tenantId, nodeId: nodeId || void 0 });
+    if (latched)
+      return deny(`ESTOP_LATCHED: ${latched.reason}`);
+    if (!rule) {
+      return sideEffects === "physical" || sideEffects === "unknown" ? deny(`PHYSICAL_RULE_UNCONFIGURED: no physical safety rule configured for ${nodeId || "unknown"}.${method}`) : { kind: "abstain" };
+    }
+    return evaluateBounds(rule, tenantId, nodeId, req.params, opts?.recordRateLimit !== false);
+  };
+  const guard = async (req) => {
+    if (req.phase !== "post-lookup")
+      return { kind: "abstain" };
+    const { method, sideEffects, tenantId, nodeId, rule } = resolveContext(req);
+    if (ESTOP_EXEMPT_METHODS.has(method))
+      return { kind: "abstain" };
+    if (!req.action.startsWith("rpc:") && sideEffects !== "physical")
+      return { kind: "abstain" };
+    if ((sideEffects === "none" || sideEffects === "read" || sideEffects === "write") && !rule)
+      return { kind: "abstain" };
+    if (config.estopStore) {
+      try {
+        for (const sc of [void 0, { tenantId }, ...nodeId ? [{ tenantId, nodeId }] : []]) {
+          if (await config.estopStore.isLatched(sc))
+            return deny("ESTOP_LATCHED: persisted E-Stop is active");
+        }
+      } catch {
+        return deny("ESTOP_LATCHED: durable E-Stop store unavailable (fail-closed)");
+      }
+    }
+    return evaluateSync(req, { recordRateLimit: true });
+  };
+  guard.phase = "post-lookup";
+  return {
+    guard,
+    get policyVersion() {
+      return policyVersion;
+    },
+    triggerEstop,
+    resetEstop,
+    isEstopLatched,
+    syncFromStore,
+    recordConfirmedState,
+    setRules(rules) {
+      loadRules(rules);
+      policyVersion += 1;
+    },
+    evaluateSync
+  };
+}
+
+// src/bus.ts
+import { randomUUID } from "node:crypto";
 
 // src/tenant-scope.ts
 var KEY_SEP2 = "\0";
@@ -4715,6 +5175,447 @@ function attachTransportWithHandshake(transport, options, host) {
   });
 }
 
+// src/bus-stream-router.ts
+var DEFAULT_STREAM_BACKPRESSURE_POLICY = Object.freeze({
+  maxBufferedFrames: 8,
+  dropStrategy: "drop-oldest",
+  wsHighWaterBytes: 65536
+});
+var KEY_SEP3 = "\0";
+function makeStreamSourceKey(tenantId, sourceNodeId, streamId) {
+  return `${tenantId}${KEY_SEP3}${sourceNodeId}${KEY_SEP3}${streamId}`;
+}
+function makeSeqKey(tenantId, sourceNodeId, channelId, streamId) {
+  return `${tenantId}${KEY_SEP3}${sourceNodeId}${KEY_SEP3}${channelId}${KEY_SEP3}${streamId}`;
+}
+function readTransportBufferedBytes(transport) {
+  const candidate = transport;
+  if (typeof candidate.getBufferedBytes === "function") {
+    const n = candidate.getBufferedBytes();
+    return typeof n === "number" && Number.isFinite(n) ? n : 0;
+  }
+  if (typeof candidate.bufferedAmount === "number" && Number.isFinite(candidate.bufferedAmount)) {
+    return candidate.bufferedAmount;
+  }
+  return 0;
+}
+var BusStreamRouter = class {
+  policy;
+  now;
+  highWaterRetryMs;
+  streamListeners = /* @__PURE__ */ new Set();
+  lastSeqByStream = /* @__PURE__ */ new Map();
+  subsBySource = /* @__PURE__ */ new Map();
+  forwardedFrames = 0;
+  droppedFrames = 0;
+  staleDroppedFrames = 0;
+  downsampledFrames = 0;
+  highWaterDrops = 0;
+  constructor(options = {}) {
+    this.policy = {
+      maxBufferedFrames: Math.max(1, options.maxBufferedFrames ?? DEFAULT_STREAM_BACKPRESSURE_POLICY.maxBufferedFrames),
+      dropStrategy: "drop-oldest",
+      maxFramesPerSec: options.maxFramesPerSec,
+      wsHighWaterBytes: Math.max(1024, options.wsHighWaterBytes ?? DEFAULT_STREAM_BACKPRESSURE_POLICY.wsHighWaterBytes)
+    };
+    this.now = options.now ?? (() => Date.now());
+    this.highWaterRetryMs = Math.max(1, options.highWaterRetryMs ?? 10);
+  }
+  onStream(listener, filter) {
+    const entry = {
+      fn: listener,
+      tenantId: filter?.tenantId !== void 0 ? normalizeTenantId(filter.tenantId) : void 0
+    };
+    this.streamListeners.add(entry);
+    return () => this.streamListeners.delete(entry);
+  }
+  getMetrics() {
+    let activeSubscriptions = 0;
+    for (const subs of this.subsBySource.values()) {
+      activeSubscriptions += subs.size;
+    }
+    return {
+      forwardedFrames: this.forwardedFrames,
+      droppedFrames: this.droppedFrames,
+      staleDroppedFrames: this.staleDroppedFrames,
+      downsampledFrames: this.downsampledFrames,
+      highWaterDrops: this.highWaterDrops,
+      activeSubscriptions
+    };
+  }
+  async handleStreamControl(entry, frame, deps) {
+    if (!frame.targetNodeId) {
+      return false;
+    }
+    const preAuth = await deps.checkPreAuth(
+      entry.principal,
+      `stream:${frame.streamId}`,
+      frame.targetNodeId,
+      void 0,
+      entry.tenantId
+    );
+    if (!preAuth.ok) return false;
+    const target = deps.nodes.get(makeScopedNodeKey(entry.tenantId, frame.targetNodeId));
+    if (!target) return false;
+    const cap = target.streamCaps.get(frame.streamId);
+    if (!cap) return false;
+    const postAuth = await deps.checkPostGuards(
+      entry.principal,
+      `stream:${frame.streamId}`,
+      frame.targetNodeId,
+      entry.tenantId,
+      cap
+    );
+    if (!postAuth.ok) return false;
+    const sourceKey = makeStreamSourceKey(entry.tenantId, frame.targetNodeId, frame.streamId);
+    const subscriberId = entry.manifest.nodeId;
+    if (frame.action === "open" && entry.transport) {
+      let subs = this.subsBySource.get(sourceKey);
+      if (!subs) {
+        subs = /* @__PURE__ */ new Map();
+        this.subsBySource.set(sourceKey, subs);
+      }
+      const effectiveHz = this.resolveEffectiveMaxHz(frame.maxHz);
+      const minIntervalMs = effectiveHz !== void 0 ? 1e3 / effectiveHz : 0;
+      const existing = subs.get(subscriberId);
+      if (existing) {
+        existing.paused = false;
+        existing.minIntervalMs = minIntervalMs;
+        existing.transport = entry.transport;
+      } else {
+        subs.set(subscriberId, {
+          key: `${sourceKey}${KEY_SEP3}${subscriberId}`,
+          tenantId: entry.tenantId,
+          sourceNodeId: frame.targetNodeId,
+          streamId: frame.streamId,
+          subscriberNodeId: subscriberId,
+          transport: entry.transport,
+          paused: false,
+          minIntervalMs,
+          lastAcceptedMs: -Infinity,
+          queue: [],
+          draining: false,
+          closed: false
+        });
+      }
+    } else if (frame.action === "pause") {
+      const sub = this.subsBySource.get(sourceKey)?.get(subscriberId);
+      if (sub) {
+        sub.paused = true;
+        sub.queue.length = 0;
+        this.clearRetryTimer(sub);
+      }
+    } else if (frame.action === "resume") {
+      const sub = this.subsBySource.get(sourceKey)?.get(subscriberId);
+      if (sub) {
+        sub.paused = false;
+      }
+    } else if (frame.action === "close") {
+      const subs = this.subsBySource.get(sourceKey);
+      const sub = subs?.get(subscriberId);
+      if (sub) {
+        this.closeSession(sub);
+        subs?.delete(subscriberId);
+        if (subs && subs.size === 0) this.subsBySource.delete(sourceKey);
+      }
+    }
+    if (target.transport) {
+      await target.transport.send(frame, { priority: "control" }).catch(() => {
+      });
+    }
+    return true;
+  }
+  async handleStreamData(entry, frame, deps) {
+    const cap = entry.streamCaps.get(frame.streamId);
+    if (!cap) return false;
+    const preOk = await deps.checkPreGuardsOnly(
+      entry.principal,
+      `stream:${frame.streamId}`,
+      entry.manifest.nodeId,
+      entry.tenantId
+    );
+    if (!preOk) return false;
+    const post = await deps.checkPostGuards(
+      entry.principal,
+      `stream:${frame.streamId}`,
+      entry.manifest.nodeId,
+      entry.tenantId,
+      cap
+    );
+    if (!post.ok) return false;
+    const seqKey = makeSeqKey(entry.tenantId, entry.manifest.nodeId, frame.channelId, frame.streamId);
+    const lastSeq = this.lastSeqByStream.get(seqKey);
+    if (lastSeq !== void 0 && frame.seq <= lastSeq) {
+      this.staleDroppedFrames += 1;
+      return false;
+    }
+    this.lastSeqByStream.set(seqKey, frame.seq);
+    for (const listener of this.streamListeners) {
+      if (listener.tenantId !== void 0 && listener.tenantId !== entry.tenantId) continue;
+      try {
+        listener.fn(frame, entry.manifest.nodeId);
+      } catch {
+      }
+    }
+    const sourceKey = makeStreamSourceKey(entry.tenantId, entry.manifest.nodeId, frame.streamId);
+    const subs = this.subsBySource.get(sourceKey);
+    if (!subs || subs.size === 0) return true;
+    const nowMs = this.now();
+    for (const sub of subs.values()) {
+      if (sub.closed || sub.paused) continue;
+      if (sub.minIntervalMs > 0 && nowMs - sub.lastAcceptedMs < sub.minIntervalMs) {
+        this.downsampledFrames += 1;
+        continue;
+      }
+      sub.lastAcceptedMs = nowMs;
+      if (sub.queue.length >= this.policy.maxBufferedFrames) {
+        sub.queue.shift();
+        this.droppedFrames += 1;
+      }
+      sub.queue.push(frame);
+      this.drainSubscriber(sub);
+    }
+    return true;
+  }
+  removeNode(tenantId, nodeId) {
+    const normTenant = normalizeTenantId(tenantId);
+    const seqPrefix = `${normTenant}${KEY_SEP3}${nodeId}${KEY_SEP3}`;
+    for (const key of Array.from(this.lastSeqByStream.keys())) {
+      if (key.startsWith(seqPrefix)) this.lastSeqByStream.delete(key);
+    }
+    const sourcePrefix = `${normTenant}${KEY_SEP3}${nodeId}${KEY_SEP3}`;
+    for (const [sourceKey, subs] of Array.from(this.subsBySource.entries())) {
+      if (sourceKey.startsWith(sourcePrefix)) {
+        for (const sub of subs.values()) this.closeSession(sub);
+        this.subsBySource.delete(sourceKey);
+        continue;
+      }
+      const asSub = subs.get(nodeId);
+      if (asSub && asSub.tenantId === normTenant) {
+        this.closeSession(asSub);
+        subs.delete(nodeId);
+        if (subs.size === 0) this.subsBySource.delete(sourceKey);
+      }
+    }
+  }
+  dispose() {
+    for (const subs of this.subsBySource.values()) {
+      for (const sub of subs.values()) this.closeSession(sub);
+    }
+    this.subsBySource.clear();
+    this.lastSeqByStream.clear();
+    this.streamListeners.clear();
+  }
+  resolveEffectiveMaxHz(requestedHz) {
+    const capHz = this.policy.maxFramesPerSec;
+    if (requestedHz !== void 0 && capHz !== void 0) {
+      return Math.min(requestedHz, capHz);
+    }
+    return requestedHz ?? capHz;
+  }
+  clearRetryTimer(sub) {
+    if (sub.retryTimer !== void 0) {
+      clearTimeout(sub.retryTimer);
+      sub.retryTimer = void 0;
+    }
+  }
+  closeSession(sub) {
+    sub.closed = true;
+    sub.queue.length = 0;
+    this.clearRetryTimer(sub);
+  }
+  drainSubscriber(sub) {
+    if (sub.draining || sub.closed || sub.paused || sub.queue.length === 0) return;
+    const bufferedBytes = readTransportBufferedBytes(sub.transport);
+    if (bufferedBytes > this.policy.wsHighWaterBytes) {
+      this.highWaterDrops += 1;
+      if (sub.retryTimer === void 0) {
+        sub.retryTimer = setTimeout(() => {
+          sub.retryTimer = void 0;
+          this.drainSubscriber(sub);
+        }, this.highWaterRetryMs);
+        sub.retryTimer.unref?.();
+      }
+      return;
+    }
+    const nextFrame = sub.queue.shift();
+    if (!nextFrame) return;
+    sub.draining = true;
+    void sub.transport.send(nextFrame, { priority: "telemetry" }).then(() => {
+      this.forwardedFrames += 1;
+    }).catch(() => {
+    }).finally(() => {
+      sub.draining = false;
+      if (!sub.closed && !sub.paused && sub.queue.length > 0) {
+        this.drainSubscriber(sub);
+      }
+    });
+  }
+};
+
+// src/bus-watchdog.ts
+var DEFAULT_NORMAL_PING_INTERVAL_MS = 1e4;
+var DEFAULT_NORMAL_EVICT_TIMEOUT_MS = 25e3;
+var DEFAULT_PHYSICAL_WATCHDOG_TIMEOUT_MS = 450;
+var MAX_PHYSICAL_WATCHDOG_TIMEOUT_MS = 500;
+var BusLivenessMonitor = class {
+  normalPingIntervalMs;
+  normalEvictTimeoutMs;
+  physicalWatchdogTimeoutMs;
+  now;
+  callbacks;
+  tracked = /* @__PURE__ */ new Map();
+  timer;
+  timerCadenceMs = 0;
+  running = false;
+  constructor(callbacks, options = {}) {
+    this.normalPingIntervalMs = Math.max(100, options.normalPingIntervalMs ?? DEFAULT_NORMAL_PING_INTERVAL_MS);
+    this.normalEvictTimeoutMs = Math.max(
+      this.normalPingIntervalMs + 100,
+      options.normalEvictTimeoutMs ?? DEFAULT_NORMAL_EVICT_TIMEOUT_MS
+    );
+    this.physicalWatchdogTimeoutMs = Math.min(
+      MAX_PHYSICAL_WATCHDOG_TIMEOUT_MS,
+      Math.max(30, options.physicalWatchdogTimeoutMs ?? DEFAULT_PHYSICAL_WATCHDOG_TIMEOUT_MS)
+    );
+    this.now = options.now ?? (() => Date.now());
+    this.callbacks = {
+      onWatchdogTrip: (ev) => {
+        callbacks.onWatchdogTrip(ev);
+        options.onWatchdogTrip?.(ev);
+      },
+      onEvict: (ev) => {
+        callbacks.onEvict(ev);
+        options.onEvict?.(ev);
+      }
+    };
+  }
+  get isRunning() {
+    return this.running;
+  }
+  get trackedCount() {
+    return this.tracked.size;
+  }
+  trackNode(input) {
+    const tenantId = normalizeTenantId(input.tenantId);
+    const key = makeScopedNodeKey(tenantId, input.nodeId);
+    const nowMs = this.now();
+    const timeoutMs = input.isPhysical ? Math.min(
+      MAX_PHYSICAL_WATCHDOG_TIMEOUT_MS,
+      Math.max(30, input.watchdogTimeoutMs ?? this.physicalWatchdogTimeoutMs)
+    ) : this.normalEvictTimeoutMs;
+    const probeIntervalMs = input.isPhysical ? Math.max(15, Math.floor(timeoutMs / 3)) : this.normalPingIntervalMs;
+    this.tracked.set(key, {
+      key,
+      tenantId,
+      nodeId: input.nodeId,
+      transport: input.transport,
+      isPhysical: input.isPhysical,
+      probeIntervalMs,
+      timeoutMs,
+      lastActivityAt: nowMs,
+      lastPingSentAt: nowMs
+    });
+    if (this.running) {
+      this.syncTimerCadence();
+    }
+  }
+  untrackNode(tenantId, nodeId) {
+    const key = makeScopedNodeKey(tenantId, nodeId);
+    if (this.tracked.delete(key) && this.running) {
+      this.syncTimerCadence();
+    }
+  }
+  recordActivity(tenantId, nodeId) {
+    const entry = this.tracked.get(makeScopedNodeKey(tenantId, nodeId));
+    if (entry) {
+      entry.lastActivityAt = this.now();
+    }
+  }
+  start() {
+    if (this.running) return;
+    this.running = true;
+    this.syncTimerCadence();
+  }
+  stop() {
+    this.running = false;
+    if (this.timer !== void 0) {
+      clearInterval(this.timer);
+      this.timer = void 0;
+      this.timerCadenceMs = 0;
+    }
+  }
+  tick() {
+    const nowMs = this.now();
+    for (const entry of Array.from(this.tracked.values())) {
+      const idleMs = nowMs - entry.lastActivityAt;
+      if (idleMs >= entry.timeoutMs) {
+        this.tracked.delete(entry.key);
+        if (entry.isPhysical) {
+          this.callbacks.onWatchdogTrip({
+            tenantId: entry.tenantId,
+            nodeId: entry.nodeId,
+            idleMs,
+            timeoutMs: entry.timeoutMs,
+            reason: `WATCHDOG_TIMEOUT: physical node "${entry.nodeId}" silent for ${Math.round(idleMs)}ms (limit ${entry.timeoutMs}ms)`
+          });
+        } else {
+          this.callbacks.onEvict({
+            tenantId: entry.tenantId,
+            nodeId: entry.nodeId,
+            idleMs,
+            timeoutMs: entry.timeoutMs,
+            reason: `LIVENESS_TIMEOUT: node "${entry.nodeId}" silent for ${Math.round(idleMs)}ms`
+          });
+        }
+        continue;
+      }
+      if (idleMs >= entry.probeIntervalMs && nowMs - entry.lastPingSentAt >= entry.probeIntervalMs) {
+        entry.lastPingSentAt = nowMs;
+        void entry.transport.send({ type: "ping", ts: nowMs }, { priority: "control" }).catch(() => {
+        });
+      }
+    }
+    if (this.running) {
+      this.syncTimerCadence();
+    }
+  }
+  dispose() {
+    this.stop();
+    this.tracked.clear();
+  }
+  computeDesiredCadenceMs() {
+    let minProbe = 0;
+    for (const entry of this.tracked.values()) {
+      const candidate = entry.isPhysical ? Math.max(10, Math.floor(entry.probeIntervalMs / 2)) : Math.max(50, Math.floor(entry.probeIntervalMs / 2));
+      if (minProbe === 0 || candidate < minProbe) {
+        minProbe = candidate;
+      }
+    }
+    return minProbe;
+  }
+  syncTimerCadence() {
+    const desired = this.computeDesiredCadenceMs();
+    if (desired === 0) {
+      if (this.timer !== void 0) {
+        clearInterval(this.timer);
+        this.timer = void 0;
+        this.timerCadenceMs = 0;
+      }
+      return;
+    }
+    if (this.timer !== void 0 && this.timerCadenceMs === desired) {
+      return;
+    }
+    if (this.timer !== void 0) {
+      clearInterval(this.timer);
+    }
+    this.timerCadenceMs = desired;
+    this.timer = setInterval(() => this.tick(), desired);
+    this.timer.unref?.();
+  }
+};
+
 // src/bus.ts
 var OWNER_PRINCIPAL = Object.freeze({
   nodeId: "host-owner",
@@ -4729,6 +5630,10 @@ var DeviceCapabilityBus = class {
   preLookupGuards = [this.tenantGuard];
   postLookupGuards = [this.tenantGuard];
   store;
+  streamRouter;
+  liveness;
+  physicalSafety;
+  unsubPhysicalSafety;
   pendingRpcs = /* @__PURE__ */ new Map();
   nodeListeners = /* @__PURE__ */ new Set();
   routerDeps;
@@ -4736,17 +5641,17 @@ var DeviceCapabilityBus = class {
     this.policy = options.policy ?? { rules: [] };
     this.compiledPolicy = compileAccessPolicy(this.policy);
     this.store = new BusStateEventStore(options);
+    this.streamRouter = new BusStreamRouter(options.streamBackpressure);
+    this.liveness = new BusLivenessMonitor(
+      { onWatchdogTrip: (ev) => this.handleWatchdogTrip(ev), onEvict: (ev) => this.handleLivenessEvict(ev) },
+      options.liveness
+    );
+    if (options.physicalSafety) this.setPhysicalSafety(options.physicalSafety);
+    if (options.liveness && options.liveness.enabled !== false) this.liveness.start();
     this.routerDeps = {
       nodes: this.nodes,
       checkPreAuth: (p, a, t, params, tenant) => this.checkPreLookupAuth(p, a, t, params, tenant),
-      checkPreGuardsOnly: async (p, a, t, tenant, params) => (await runMonotonicGuards(this.preLookupGuards, {
-        phase: "pre-lookup",
-        principal: p,
-        action: a,
-        targetNodeId: t,
-        targetTenantId: tenant,
-        params
-      })).kind === "allow",
+      checkPreGuardsOnly: async (p, a, t, tenant, params) => (await runMonotonicGuards(this.preLookupGuards, { phase: "pre-lookup", principal: p, action: a, targetNodeId: t, targetTenantId: tenant, params })).kind === "allow",
       checkPostGuards: (p, a, t, tenant, cap, params) => this.checkPostLookupGuards(p, a, t, tenant, cap, params)
     };
   }
@@ -4784,6 +5689,29 @@ var DeviceCapabilityBus = class {
   addPostLookupGuard(guard) {
     return this.addGuard(guard, { phase: "post-lookup" });
   }
+  getPhysicalSafety() {
+    return this.physicalSafety;
+  }
+  setPhysicalSafety(controller) {
+    this.unsubPhysicalSafety?.();
+    this.unsubPhysicalSafety = void 0;
+    this.physicalSafety = controller;
+    if (controller) {
+      this.unsubPhysicalSafety = this.addPostLookupGuard(controller.guard);
+    }
+  }
+  getStreamMetrics() {
+    return this.streamRouter.getMetrics();
+  }
+  getLivenessMonitor() {
+    return this.liveness;
+  }
+  startLivenessMonitor() {
+    this.liveness.start();
+  }
+  stopLivenessMonitor() {
+    this.liveness.stop();
+  }
   onState(listener, filter) {
     return this.store.onState(listener, filter);
   }
@@ -4791,7 +5719,7 @@ var DeviceCapabilityBus = class {
     return this.store.onEvent(listener, filter);
   }
   onStream(listener, filter) {
-    return this.store.onStream(listener, filter);
+    return this.streamRouter.onStream(listener, filter);
   }
   onNodeChange(listener) {
     this.nodeListeners.add(listener);
@@ -4867,11 +5795,24 @@ var DeviceCapabilityBus = class {
       hasNode: (nodeKey) => this.nodes.has(nodeKey),
       registerAttachedNode: (nodeKey, entry) => {
         this.nodes.set(nodeKey, entry);
+        if (entry.transport) {
+          const isPhysical = entry.manifest.provides.some((c) => c.sideEffects === "physical");
+          const metaTimeout = typeof entry.manifest.metadata?.watchdogTimeoutMs === "number" ? entry.manifest.metadata.watchdogTimeoutMs : void 0;
+          this.liveness.trackNode({
+            tenantId: entry.tenantId,
+            nodeId: entry.manifest.nodeId,
+            transport: entry.transport,
+            isPhysical,
+            watchdogTimeoutMs: metaTimeout
+          });
+        }
         this.bumpAndEmitNodeChange();
       },
       removeAttachedNode: (nodeKey, entry, reason) => {
         if (this.nodes.get(nodeKey) === entry) {
           this.nodes.delete(nodeKey);
+          this.liveness.untrackNode(entry.tenantId, entry.manifest.nodeId);
+          this.streamRouter.removeNode(entry.tenantId, entry.manifest.nodeId);
           this.rejectNodePendingRpcs(entry.tenantId, entry.manifest.nodeId, reason);
           this.bumpAndEmitNodeChange();
         }
@@ -4888,6 +5829,8 @@ var DeviceCapabilityBus = class {
         this.nodes.delete(key);
         entry.unsubFrame?.();
         entry.unsubClose?.();
+        this.liveness.untrackNode(entry.tenantId, entry.manifest.nodeId);
+        this.streamRouter.removeNode(entry.tenantId, entry.manifest.nodeId);
         this.rejectNodePendingRpcs(entry.tenantId, entry.manifest.nodeId, "PEER_REVOKED");
         evicted.push(entry);
       }
@@ -4928,10 +5871,22 @@ var DeviceCapabilityBus = class {
   async handleNodeFrame(entry, frame) {
     const transport = entry.transport;
     if (!transport) return;
+    this.liveness.recordActivity(entry.tenantId, entry.manifest.nodeId);
     const sendErr = (id, code, message) => transport.send({ type: "rpc:res", id, ok: false, error: { code, message } }, { priority: "control" });
     if (frame.type === "ping") {
       await transport.send({ type: "pong", ts: frame.ts }, { priority: "control" }).catch(() => {
       });
+      return;
+    }
+    if (frame.type === "pong") {
+      return;
+    }
+    if (frame.type === "stream:data") {
+      await this.streamRouter.handleStreamData(entry, frame, this.routerDeps);
+      return;
+    }
+    if (frame.type === "stream:ctrl") {
+      await this.streamRouter.handleStreamControl(entry, frame, this.routerDeps);
       return;
     }
     if (frame.type === "rpc:res") {
@@ -5066,7 +6021,47 @@ var DeviceCapabilityBus = class {
       }
     }
   }
+  handleWatchdogTrip(event) {
+    this.physicalSafety?.triggerEstop(event.reason, { tenantId: event.tenantId, nodeId: event.nodeId }, "bus-watchdog");
+    const published = this.store.publishEvent(event.tenantId, {
+      channelId: "safety.alerts",
+      seq: 0,
+      idempotencyKey: `watchdog-${event.tenantId}-${event.nodeId}-${randomUUID()}`,
+      topic: "safety.watchdog_trip",
+      sourceNodeId: "host-gateway",
+      ts: Date.now(),
+      payload: { code: "WATCHDOG_TIMEOUT", ...event }
+    });
+    this.evictTrackedNode(event.tenantId, event.nodeId, "WATCHDOG_TIMEOUT");
+    if (published.stored) {
+      for (const peer of this.nodes.values()) {
+        if (peer.tenantId === event.tenantId && peer.transport) {
+          void peer.transport.send({ type: "event:pub", envelope: published.stored }, { priority: "control" }).catch(() => {
+          });
+        }
+      }
+    }
+  }
+  handleLivenessEvict(event) {
+    this.evictTrackedNode(event.tenantId, event.nodeId, "LIVENESS_TIMEOUT");
+  }
+  evictTrackedNode(tenantId, nodeId, reason) {
+    const key = makeScopedNodeKey(tenantId, nodeId);
+    const entry = this.nodes.get(key);
+    if (!entry) return;
+    this.nodes.delete(key);
+    entry.unsubFrame?.();
+    entry.unsubClose?.();
+    this.liveness.untrackNode(tenantId, nodeId);
+    this.streamRouter.removeNode(tenantId, nodeId);
+    this.rejectNodePendingRpcs(tenantId, nodeId, reason);
+    this.bumpAndEmitNodeChange();
+    void entry.transport?.close().catch(() => {
+    });
+  }
   async dispose() {
+    this.liveness.dispose();
+    this.streamRouter.dispose();
     for (const pending of Array.from(this.pendingRpcs.values())) {
       pending.reject(new Error("DeviceCapabilityBus disposed"));
     }
@@ -5082,6 +6077,9 @@ var DeviceCapabilityBus = class {
     this.bumpAndEmitNodeChange();
   }
 };
+
+// src/dsh-pre-execute.ts
+import { createHash, randomUUID as randomUUID2 } from "node:crypto";
 
 // src/dsh-tool-bridge.ts
 var DEFAULT_AGENT_PRINCIPAL = Object.freeze({
@@ -5243,6 +6241,7 @@ var DshToolBridge = class {
   unsubBus;
   cachedVersion = -1;
   cachedTools = [];
+  eagerToolByName = /* @__PURE__ */ new Map();
   lastSyncedEagerVersion = -1;
   lazyRegistered = false;
   constructor(bus, registry, mode = "lazy", agentPrincipal = DEFAULT_AGENT_PRINCIPAL) {
@@ -5271,6 +6270,19 @@ var DshToolBridge = class {
     }
     return () => this.dispose();
   }
+  getAgentPrincipal() {
+    return this.agentPrincipal;
+  }
+  resolveEagerTool(toolName) {
+    this.listAllowedAgentTools();
+    const item = this.eagerToolByName.get(toolName);
+    if (!item) return void 0;
+    return {
+      nodeId: item.nodeId,
+      method: item.capability.id,
+      capability: item.capability
+    };
+  }
   listAllowedAgentTools() {
     const version = this.bus.registryVersion;
     if (this.cachedVersion === version) {
@@ -5279,21 +6291,25 @@ var DshToolBridge = class {
     const compiledPolicy = this.bus.getCompiledPolicy();
     const agentTenantId = normalizeTenantId(this.agentPrincipal.tenantId);
     const items = [];
+    const byName = /* @__PURE__ */ new Map();
     for (const node of this.bus.listNodes(agentTenantId)) {
       for (const cap of node.manifest.provides) {
         if (!isAgentToolAllowed(compiledPolicy, node.manifest.nodeId, cap, agentTenantId)) continue;
         if (evaluateAccess(compiledPolicy, this.agentPrincipal, `rpc:${cap.id}`, node.manifest.nodeId).kind !== "allow") {
           continue;
         }
-        items.push({
+        const entry = {
           toolName: `device__${sanitizeToolSegment(node.manifest.nodeId)}__${sanitizeToolSegment(cap.id)}`,
           nodeId: node.manifest.nodeId,
           capability: cap
-        });
+        };
+        items.push(entry);
+        byName.set(entry.toolName, entry);
       }
     }
     this.cachedVersion = version;
     this.cachedTools = items;
+    this.eagerToolByName = byName;
     return items.map((item) => ({ ...item }));
   }
   sync() {
@@ -5428,10 +6444,377 @@ var DshToolBridge = class {
     this.unsubBus = void 0;
     this.cachedVersion = -1;
     this.cachedTools = [];
+    this.eagerToolByName.clear();
     this.lastSyncedEagerVersion = -1;
     this.clearRegistrations();
   }
 };
+
+// src/dsh-pre-execute.ts
+var DEFAULT_APPROVAL_TTL_MS = 12e4;
+var MAX_PENDING_PINS = 256;
+var MAX_SUMMARY_CHARS = 240;
+function isPlainRecord2(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function isPromiseLike2(value) {
+  return (typeof value === "object" || typeof value === "function") && value !== null && typeof value.then === "function";
+}
+function computeCapabilityFingerprint(nodeId, cap) {
+  return createHash("sha256").update(serializeCapabilityForFingerprint(nodeId, cap)).digest("hex");
+}
+function computeParamsSha256(params) {
+  const canonical = canonicalizeJsonJcs(params === void 0 ? {} : params);
+  return createHash("sha256").update(canonical).digest("hex");
+}
+function formatBoundedParamsSummary(params) {
+  try {
+    const raw = canonicalizeJsonJcs(params === void 0 ? {} : params);
+    const sanitized = sanitizeUntrustedDescription(raw);
+    if (sanitized.length <= MAX_SUMMARY_CHARS) return sanitized;
+    return `${sanitized.slice(0, MAX_SUMMARY_CHARS - 3)}...`;
+  } catch {
+    return "[unserializable params]";
+  }
+}
+function resolveInvocationTarget(bridge, toolName, rawArgs) {
+  if (toolName === "device__list_capabilities") {
+    return { kind: "list-capabilities" };
+  }
+  if (toolName === "device__invoke") {
+    if (!isPlainRecord2(rawArgs)) {
+      return { kind: "invalid", reason: "INVALID_ARGS: nodeId and method are required" };
+    }
+    const { nodeId, method, params } = rawArgs;
+    if (typeof nodeId !== "string" || !nodeId || typeof method !== "string" || !method) {
+      return { kind: "invalid", reason: "INVALID_ARGS: nodeId and method are required" };
+    }
+    return { kind: "device", nodeId, method, params };
+  }
+  const eager = bridge.resolveEagerTool(toolName);
+  if (eager) {
+    return { kind: "device", nodeId: eager.nodeId, method: eager.method, params: rawArgs };
+  }
+  return { kind: "non-device" };
+}
+function createDshPreExecuteHooks(options) {
+  const { bus, bridge, physicalSafety } = options;
+  const now = options.now ?? (() => Date.now());
+  const approvalTtlMs = options.approvalTtlMs ?? DEFAULT_APPROVAL_TTL_MS;
+  const pinnedByCallKey = /* @__PURE__ */ new Map();
+  const baselineFingerprints = /* @__PURE__ */ new Map();
+  const resolveExecutionKey = (exec, tenantId, nodeId, method, paramsSha256) => {
+    const id = exec.callId ?? exec.id;
+    return id ? `id:${id}` : `sig:${tenantId}\0${nodeId}\0${method}\0${paramsSha256}`;
+  };
+  const prunePins = (nowMs) => {
+    for (const [k, v] of pinnedByCallKey) {
+      if (nowMs - v.createdAtMs > approvalTtlMs * 2) {
+        pinnedByCallKey.delete(k);
+      }
+    }
+    while (pinnedByCallKey.size >= MAX_PENDING_PINS) {
+      const oldest = pinnedByCallKey.keys().next().value;
+      if (oldest === void 0) break;
+      pinnedByCallKey.delete(oldest);
+    }
+  };
+  const onPreExecute = async (exec, next) => {
+    const rawArgs = exec.args !== void 0 ? exec.args : exec.input;
+    const target = resolveInvocationTarget(bridge, exec.name, rawArgs);
+    if (target.kind === "non-device" || target.kind === "list-capabilities") {
+      return next();
+    }
+    if (target.kind === "invalid") {
+      return { kind: "deny", reason: target.reason };
+    }
+    const agentPrincipal = bridge.getAgentPrincipal();
+    const tenantId = normalizeTenantId(agentPrincipal.tenantId);
+    const compiledPolicy = bus.getCompiledPolicy();
+    const staticDecision = evaluateAccess(
+      compiledPolicy,
+      agentPrincipal,
+      `rpc:${target.method}`,
+      target.nodeId
+    );
+    if (staticDecision.kind === "deny") {
+      return { kind: "deny", reason: `ACCESS_DENIED: ${staticDecision.reason}` };
+    }
+    const manifest = bus.getNodeManifest(target.nodeId, tenantId);
+    const cap = manifest?.provides.find((c) => c.kind === "command" && c.id === target.method);
+    if (!cap || !isAgentToolAllowed(compiledPolicy, target.nodeId, cap, tenantId)) {
+      return { kind: "deny", reason: `AGENT_TOOL_FORBIDDEN: ${target.nodeId}.${target.method}` };
+    }
+    const schemaCheck = validateArgsAgainstSchema(target.params, cap.inputSchema);
+    if (!schemaCheck.ok) {
+      return { kind: "deny", reason: `INVALID_ARGS: ${schemaCheck.error}` };
+    }
+    const sideEffects = cap.sideEffects ?? "unknown";
+    if (sideEffects === "none" || sideEffects === "read" || ESTOP_EXEMPT_METHODS.has(target.method)) {
+      return next();
+    }
+    const ledger = options.getApprovalLedger?.();
+    if (options.requireDurableLedger && !ledger) {
+      return {
+        kind: "deny",
+        reason: "APPROVAL_LEDGER_UNAVAILABLE: durable approval ledger is required but unavailable"
+      };
+    }
+    const estopStore = options.getEstopStore?.();
+    if (estopStore) {
+      try {
+        const scopes = [void 0, { tenantId }, { tenantId, nodeId: target.nodeId }];
+        for (const sc of scopes) {
+          if (await estopStore.isLatched(sc)) {
+            return { kind: "deny", reason: "ESTOP_LATCHED: device emergency stop is latched" };
+          }
+        }
+      } catch {
+        return { kind: "deny", reason: "ESTOP_LATCHED: durable E-Stop store unavailable (fail-closed)" };
+      }
+    }
+    if (physicalSafety) {
+      const preSafety = physicalSafety.evaluateSync(
+        {
+          phase: "post-lookup",
+          principal: agentPrincipal,
+          action: `rpc:${target.method}`,
+          targetNodeId: target.nodeId,
+          targetTenantId: tenantId,
+          sideEffects,
+          capability: cap,
+          params: target.params
+        },
+        { recordRateLimit: false }
+      );
+      if (preSafety.kind === "deny") {
+        return { kind: "deny", reason: preSafety.reason };
+      }
+    }
+    let paramsSha256;
+    try {
+      paramsSha256 = computeParamsSha256(target.params);
+    } catch (err) {
+      return {
+        kind: "deny",
+        reason: `INVALID_ARGS: ${err instanceof Error ? err.message : String(err)}`
+      };
+    }
+    const fingerprint = computeCapabilityFingerprint(target.nodeId, cap);
+    const capKey = `${tenantId}\0${target.nodeId}\0${target.method}`;
+    const knownBaseline = baselineFingerprints.get(capKey);
+    if (knownBaseline !== void 0 && knownBaseline !== fingerprint) {
+      return {
+        kind: "deny",
+        reason: `MANIFEST_FINGERPRINT_MISMATCH: capability "${target.nodeId}.${target.method}" manifest drifted`
+      };
+    }
+    baselineFingerprints.set(capKey, fingerprint);
+    const nowMs = now();
+    const policyVersion = physicalSafety?.policyVersion ?? bus.registryVersion;
+    const paramsSummary = formatBoundedParamsSummary(target.params);
+    let ledgerApprovalId;
+    if (ledger) {
+      try {
+        const rec = await ledger.createRequest({
+          requestKey: `dsh-${exec.callId ?? exec.id ?? randomUUID2()}`,
+          tenantId,
+          policyVersion,
+          nodeId: target.nodeId,
+          method: target.method,
+          sideEffects: sideEffects === "write" ? "write" : "physical",
+          paramsSha256,
+          paramsSummaryJson: paramsSummary,
+          requesterPrincipal: agentPrincipal.nodeId,
+          expiresAtMs: nowMs + approvalTtlMs,
+          manifestFingerprint: fingerprint
+        });
+        ledgerApprovalId = rec.id;
+      } catch (err) {
+        return {
+          kind: "deny",
+          reason: `APPROVAL_LEDGER_UNAVAILABLE: ${err instanceof Error ? err.message : String(err)}`
+        };
+      }
+    }
+    prunePins(nowMs);
+    const callKey = resolveExecutionKey(exec, tenantId, target.nodeId, target.method, paramsSha256);
+    pinnedByCallKey.set(callKey, {
+      nodeId: target.nodeId,
+      method: target.method,
+      tenantId,
+      manifestFingerprint: fingerprint,
+      paramsSha256,
+      policyVersion,
+      ledgerApprovalId,
+      createdAtMs: nowMs
+    });
+    const safeNode = sanitizeUntrustedDescription(target.nodeId);
+    const safeMethod = sanitizeUntrustedDescription(target.method);
+    const reason = `Approve ${sideEffects} device command ${safeNode}.${safeMethod} (${paramsSummary})`;
+    return {
+      kind: "ask",
+      reason,
+      displayReason: {
+        en: `Approve ${sideEffects} command "${safeMethod}" on device "${safeNode}". Params: ${paramsSummary}`,
+        zh: `\u786E\u8BA4\u5728\u8BBE\u5907 "${safeNode}" \u4E0A\u6267\u884C ${sideEffects} \u547D\u4EE4 "${safeMethod}"\u3002\u53C2\u6570\uFF1A${paramsSummary}`
+      }
+    };
+  };
+  const onToolsGuard = (execution) => {
+    const rawArgs = execution.args !== void 0 ? execution.args : execution.input;
+    const target = resolveInvocationTarget(bridge, execution.name, rawArgs);
+    if (target.kind === "non-device" || target.kind === "list-capabilities") {
+      return { kind: "allow" };
+    }
+    if (target.kind === "invalid") {
+      return { kind: "deny", reason: target.reason };
+    }
+    const agentPrincipal = bridge.getAgentPrincipal();
+    const tenantId = normalizeTenantId(agentPrincipal.tenantId);
+    const compiledPolicy = bus.getCompiledPolicy();
+    const staticDecision = evaluateAccess(
+      compiledPolicy,
+      agentPrincipal,
+      `rpc:${target.method}`,
+      target.nodeId
+    );
+    if (staticDecision.kind === "deny") {
+      return { kind: "deny", reason: `ACCESS_DENIED: ${staticDecision.reason}` };
+    }
+    const manifest = bus.getNodeManifest(target.nodeId, tenantId);
+    if (!manifest) {
+      return { kind: "deny", reason: `NODE_DISCONNECTED: ${target.nodeId}` };
+    }
+    const cap = manifest.provides.find((c) => c.kind === "command" && c.id === target.method);
+    if (!cap || !isAgentToolAllowed(compiledPolicy, target.nodeId, cap, tenantId)) {
+      return { kind: "deny", reason: `AGENT_TOOL_FORBIDDEN: ${target.nodeId}.${target.method}` };
+    }
+    const schemaCheck = validateArgsAgainstSchema(target.params, cap.inputSchema);
+    if (!schemaCheck.ok) {
+      return { kind: "deny", reason: `INVALID_ARGS: ${schemaCheck.error}` };
+    }
+    const sideEffects = cap.sideEffects ?? "unknown";
+    if (sideEffects === "none" || sideEffects === "read" || ESTOP_EXEMPT_METHODS.has(target.method)) {
+      return { kind: "allow" };
+    }
+    const ledger = options.getApprovalLedger?.();
+    if (options.requireDurableLedger && !ledger) {
+      return {
+        kind: "deny",
+        reason: "APPROVAL_LEDGER_UNAVAILABLE: durable approval ledger is required but unavailable"
+      };
+    }
+    let paramsSha256;
+    try {
+      paramsSha256 = computeParamsSha256(target.params);
+    } catch (err) {
+      return {
+        kind: "deny",
+        reason: `INVALID_ARGS: ${err instanceof Error ? err.message : String(err)}`
+      };
+    }
+    const currentFingerprint = computeCapabilityFingerprint(target.nodeId, cap);
+    const callKey = resolveExecutionKey(execution, tenantId, target.nodeId, target.method, paramsSha256);
+    const pinned = pinnedByCallKey.get(callKey);
+    if (pinned) {
+      pinnedByCallKey.delete(callKey);
+      if (pinned.manifestFingerprint !== currentFingerprint) {
+        return {
+          kind: "deny",
+          reason: `MANIFEST_FINGERPRINT_MISMATCH: capability "${target.nodeId}.${target.method}" mutated after approval`
+        };
+      }
+      if (pinned.paramsSha256 !== paramsSha256) {
+        return {
+          kind: "deny",
+          reason: "APPROVAL_PARAMS_MISMATCH: arguments changed after approval"
+        };
+      }
+      if (ledger && pinned.ledgerApprovalId !== void 0) {
+        const recOrPromise = ledger.getById(pinned.ledgerApprovalId);
+        if (!isPromiseLike2(recOrPromise) && recOrPromise) {
+          if (recOrPromise.state === "denied" || recOrPromise.state === "superseded" || recOrPromise.state === "expired") {
+            return {
+              kind: "deny",
+              reason: `APPROVAL_${recOrPromise.state.toUpperCase()}: approval record is ${recOrPromise.state}`
+            };
+          }
+        }
+      }
+    } else {
+      const capKey = `${tenantId}\0${target.nodeId}\0${target.method}`;
+      const baseline = baselineFingerprints.get(capKey);
+      if (baseline !== void 0 && baseline !== currentFingerprint) {
+        return {
+          kind: "deny",
+          reason: `MANIFEST_FINGERPRINT_MISMATCH: capability "${target.nodeId}.${target.method}" drifted`
+        };
+      }
+    }
+    const estopStore = options.getEstopStore?.();
+    if (estopStore) {
+      try {
+        for (const sc of [void 0, { tenantId }, { tenantId, nodeId: target.nodeId }]) {
+          const latched = estopStore.isLatched(sc);
+          if (!isPromiseLike2(latched) && latched) {
+            return { kind: "deny", reason: "ESTOP_LATCHED: device emergency stop is latched" };
+          }
+        }
+      } catch {
+        return { kind: "deny", reason: "ESTOP_LATCHED: durable E-Stop store check failed" };
+      }
+    }
+    if (physicalSafety) {
+      const decision = physicalSafety.evaluateSync(
+        {
+          phase: "post-lookup",
+          principal: agentPrincipal,
+          action: `rpc:${target.method}`,
+          targetNodeId: target.nodeId,
+          targetTenantId: tenantId,
+          sideEffects,
+          capability: cap,
+          params: target.params
+        },
+        { recordRateLimit: false }
+      );
+      if (decision.kind === "deny") {
+        return { kind: "deny", reason: decision.reason };
+      }
+    }
+    return { kind: "allow" };
+  };
+  return {
+    onPreExecute,
+    onToolsGuard,
+    clearPinnedState() {
+      pinnedByCallKey.clear();
+      baselineFingerprints.clear();
+    }
+  };
+}
+function attachDshPreExecuteHooks(host, options) {
+  const hooks = createDshPreExecuteHooks(options);
+  const disposers = [];
+  if (typeof host.on === "function") {
+    const off = host.on("tools/pre-execute", hooks.onPreExecute);
+    if (typeof off === "function") disposers.push(off);
+  }
+  if (typeof host.tools?.guard === "function") {
+    const off = host.tools.guard(hooks.onToolsGuard);
+    if (typeof off === "function") disposers.push(off);
+  }
+  return () => {
+    hooks.clearPinnedState();
+    for (const fn of disposers) {
+      try {
+        fn();
+      } catch {
+      }
+    }
+  };
+}
 
 // src/iroh-gateway.ts
 import { existsSync as existsSync2, readFileSync as readFileSync2, realpathSync as realpathSync2 } from "node:fs";
@@ -6355,7 +7738,7 @@ var IrohGatewayBridge = class {
 import { execFile as execFile2, spawn as spawn2 } from "node:child_process";
 
 // ../node-sdk/dist/node-client.js
-import { randomUUID as randomUUID2 } from "node:crypto";
+import { randomUUID as randomUUID3 } from "node:crypto";
 
 // ../node-sdk/dist/transport-stdio.js
 var DEFAULT_MAX_LINE_BYTES = 4 * 1024 * 1024;
@@ -7170,93 +8553,62 @@ var WsGatewayServer = class {
 var name = "workbench-device-gateway";
 var VALID_QUERY_TENANT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 function writeJson2(res, status, body, extraHeaders) {
-  res.writeHead(status, {
-    "Content-Type": "application/json; charset=utf-8",
-    "Cache-Control": "no-store",
-    ...extraHeaders
-  });
+  res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", ...extraHeaders });
   res.end(JSON.stringify(body));
 }
 function reportGatewayError(ctx, scope, err) {
-  const message = `[${name}] ${scope} failed:`;
+  const msg = `[${name}] ${scope} failed:`;
   try {
     if (typeof ctx.logger === "function") {
       const scoped = ctx.logger(name);
-      if (typeof scoped?.error === "function") {
-        scoped.error(message, err);
-        return;
-      }
-      const directError = ctx.logger.error;
-      if (typeof directError === "function") {
-        directError.call(ctx.logger, message, err);
-        return;
-      }
+      if (typeof scoped?.error === "function") return void scoped.error(msg, err);
+      const direct = ctx.logger.error;
+      if (typeof direct === "function") return void direct.call(ctx.logger, msg, err);
     } else if (typeof ctx.logger?.error === "function") {
-      ctx.logger.error(message, err);
-      return;
+      return void ctx.logger.error(msg, err);
     }
   } catch {
   }
-  console.error(message, err);
+  console.error(msg, err);
 }
 function hasTokenInQuery(rawUrl) {
   if (!rawUrl) return false;
   try {
-    const parsed = new URL(rawUrl, "http://dsh.invalid");
-    return parsed.searchParams.has("token");
+    return new URL(rawUrl, "http://dsh.invalid").searchParams.has("token");
   } catch {
     return /[?&]token(?:=|&|$)/i.test(rawUrl);
   }
 }
 function isAllowedOwnerPeer(peer) {
-  if (typeof peer !== "object" || peer === null || Array.isArray(peer)) {
-    return false;
-  }
+  if (typeof peer !== "object" || peer === null || Array.isArray(peer)) return false;
   if ("principal" in peer) {
     const principal = peer.principal;
-    if (typeof principal !== "object" || principal === null) return false;
-    return principal.kind === "owner";
+    return typeof principal === "object" && principal !== null && principal.kind === "owner";
   }
   const id = peer.id;
   return typeof id === "string" && id.trim().length > 0;
 }
 async function admitOwnerRequest(connection, req, res, preVerifiedPeer) {
   if (hasTokenInQuery(req.url)) {
-    writeJson2(res, 400, {
-      ok: false,
-      code: "TOKEN_IN_QUERY_FORBIDDEN",
-      error: "Token in URL query string is forbidden"
-    });
+    writeJson2(res, 400, { ok: false, code: "TOKEN_IN_QUERY_FORBIDDEN", error: "Token in URL query string is forbidden" });
     return false;
   }
   if (preVerifiedPeer !== void 0) {
     if (!isAllowedOwnerPeer(preVerifiedPeer)) {
-      writeJson2(res, 403, {
-        ok: false,
-        code: "FORBIDDEN_NON_OWNER",
-        error: "Forbidden"
-      });
+      writeJson2(res, 403, { ok: false, code: "FORBIDDEN_NON_OWNER", error: "Forbidden" });
       return false;
     }
     return true;
   }
   if (typeof connection?.admit !== "function") {
-    writeJson2(res, 503, {
-      ok: false,
-      code: "ADMIT_UNAVAILABLE",
-      error: "admit unavailable (fail-closed)"
-    });
+    writeJson2(res, 503, { ok: false, code: "ADMIT_UNAVAILABLE", error: "admit unavailable (fail-closed)" });
     return false;
   }
   let normalizedUrl;
   try {
     normalizedUrl = new URL(req.url ?? "/", "http://dsh.invalid").href;
   } catch {
-    writeJson2(res, 400, {
-      ok: false,
-      code: "INVALID_URL",
-      error: "Invalid request URL"
-    });
+    writeJson2(res, 400, { ok: false, code: "INVALID_URL", error: "Invalid request URL" });
     return false;
   }
   const admission = await connection.admit({
@@ -7267,8 +8619,8 @@ async function admitOwnerRequest(connection, req, res, preVerifiedPeer) {
     socket: req.socket
   });
   if (admission === false || admission == null || typeof admission !== "object" || "rejection" in admission && Boolean(admission.rejection)) {
-    const rejectionVal = typeof admission === "object" && admission !== null ? admission.rejection : void 0;
-    const status = typeof rejectionVal === "number" ? rejectionVal : 403;
+    const rej = typeof admission === "object" && admission !== null ? admission.rejection : void 0;
+    const status = typeof rej === "number" ? rej : 403;
     writeJson2(res, status, {
       ok: false,
       code: status === 401 ? "UNAUTHORIZED" : "FORBIDDEN_NON_OWNER",
@@ -7277,11 +8629,7 @@ async function admitOwnerRequest(connection, req, res, preVerifiedPeer) {
     return false;
   }
   if (!("peer" in admission) || !isAllowedOwnerPeer(admission.peer)) {
-    writeJson2(res, 403, {
-      ok: false,
-      code: "FORBIDDEN_NON_OWNER",
-      error: "Forbidden"
-    });
+    writeJson2(res, 403, { ok: false, code: "FORBIDDEN_NON_OWNER", error: "Forbidden" });
     return false;
   }
   return true;
@@ -7289,9 +8637,9 @@ async function admitOwnerRequest(connection, req, res, preVerifiedPeer) {
 async function admitDshRequest(connection, req, res, preVerifiedPeer) {
   return admitOwnerRequest(connection, req, res, preVerifiedPeer);
 }
-function resolveConnection(subCtx) {
+function resolveService(subCtx, key) {
   try {
-    return subCtx.get?.("connection") ?? subCtx.connection;
+    return subCtx.get?.(key) ?? subCtx[key];
   } catch {
     return void 0;
   }
@@ -7303,27 +8651,44 @@ function parseOptionalTenantQuery(rawUrl) {
   } catch {
     return { ok: false };
   }
-  if (!reqUrl.searchParams.has("tenantId")) {
-    return { ok: true, tenantId: void 0 };
-  }
+  if (!reqUrl.searchParams.has("tenantId")) return { ok: true, tenantId: void 0 };
   const rawTenant = reqUrl.searchParams.get("tenantId") ?? "";
-  if (!rawTenant || rawTenant.includes("..") || !VALID_QUERY_TENANT_RE.test(rawTenant)) {
-    return { ok: false };
-  }
-  return { ok: true, tenantId: rawTenant };
+  return !rawTenant || rawTenant.includes("..") || !VALID_QUERY_TENANT_RE.test(rawTenant) ? { ok: false } : { ok: true, tenantId: rawTenant };
+}
+function isSafetyController(v) {
+  return "guard" in v && typeof v.guard === "function";
 }
 function apply(ctx, config = {}) {
   const startedAt = Date.now();
-  const policy = {
-    rules: config.accessRules ?? [],
-    allowWildcardAll: false
+  const policy = { rules: config.accessRules ?? [], allowWildcardAll: false };
+  let injectedLedger;
+  let injectedEstopStore;
+  const delegatedEstopStore = {
+    latch: (input) => injectedEstopStore ? injectedEstopStore.latch(input) : {
+      scopeKey: "memory",
+      tenantId: input.scope?.tenantId ?? "default",
+      nodeId: input.scope?.nodeId ?? null,
+      latched: true,
+      reason: input.reason,
+      latchedBy: input.latchedBy,
+      latchedAtMs: input.nowMs ?? Date.now()
+    },
+    reset: (input) => injectedEstopStore ? injectedEstopStore.reset(input) : null,
+    isLatched: (scope) => injectedEstopStore ? injectedEstopStore.isLatched(scope) : false,
+    listActiveLatches: (tenantId) => injectedEstopStore ? injectedEstopStore.listActiveLatches(tenantId) : []
   };
-  const bus = new DeviceCapabilityBus({ policy });
-  if (typeof ctx.provide === "function") {
-    ctx.provide("deviceBus", bus);
-  } else {
-    ctx.deviceBus = bus;
-  }
+  const physicalSafety = config.physicalSafety ? isSafetyController(config.physicalSafety) ? config.physicalSafety : createPhysicalSafetyGuard({
+    ...config.physicalSafety,
+    estopStore: config.physicalSafety.estopStore ?? delegatedEstopStore
+  }) : void 0;
+  const bus = new DeviceCapabilityBus({
+    policy,
+    physicalSafety,
+    streamBackpressure: config.streamBackpressure,
+    liveness: config.liveness
+  });
+  if (typeof ctx.provide === "function") ctx.provide("deviceBus", bus);
+  else ctx.deviceBus = bus;
   const transportErrors = { stdio: {} };
   const stdioHost = new StdioNodeHost(bus);
   const wsServer = config.wsEnabled ? new WsGatewayServer(bus, {
@@ -7335,6 +8700,7 @@ function apply(ctx, config = {}) {
     allowedOrigins: config.allowedOrigins,
     allowedHosts: config.allowedHosts
   }) : void 0;
+  const irohBridge = config.iroh?.enabled ? new IrohGatewayBridge(bus, config.iroh) : void 0;
   for (const spec of config.stdioNodes ?? []) {
     void stdioHost.startNode(spec).catch((err) => {
       transportErrors.stdio[spec.id] = err instanceof Error ? err.message : String(err);
@@ -7347,7 +8713,6 @@ function apply(ctx, config = {}) {
       reportGatewayError(ctx, "wsServer.start", err);
     });
   }
-  const irohBridge = config.iroh?.enabled ? new IrohGatewayBridge(bus, config.iroh) : void 0;
   if (irohBridge) {
     void irohBridge.start().catch((err) => {
       transportErrors.iroh = err instanceof Error ? err.message : String(err);
@@ -7360,11 +8725,33 @@ function apply(ctx, config = {}) {
     void irohBridge?.stop();
     void bus.dispose();
   });
+  ctx.inject(["approvalLedger", "estopStore"], (subCtx) => {
+    injectedLedger = resolveService(subCtx, "approvalLedger");
+    injectedEstopStore = resolveService(subCtx, "estopStore");
+    if (injectedEstopStore && physicalSafety) {
+      void physicalSafety.syncFromStore().catch((err) => reportGatewayError(ctx, "physicalSafety.syncFromStore", err));
+    }
+    subCtx.effect?.(() => () => {
+      injectedLedger = void 0;
+      injectedEstopStore = void 0;
+    });
+  });
   ctx.inject(["tools"], (subCtx) => {
     if (!subCtx.tools) return;
     const bridge = new DshToolBridge(bus, subCtx.tools, config.agentToolMode ?? "lazy");
-    const dispose = bridge.start();
-    subCtx.effect?.(() => dispose);
+    const disposeBridge = bridge.start();
+    const disposePreExec = attachDshPreExecuteHooks(subCtx, {
+      bus,
+      bridge,
+      physicalSafety,
+      getApprovalLedger: () => injectedLedger,
+      getEstopStore: () => injectedEstopStore,
+      requireDurableLedger: config.requireDurableLedger
+    });
+    subCtx.effect?.(() => () => {
+      disposePreExec();
+      disposeBridge();
+    });
   });
   ctx.inject(["webServer", "connection", "connection.authentication"], (subCtx) => {
     if (!subCtx.webServer) return;
@@ -7373,38 +8760,21 @@ function apply(ctx, config = {}) {
       path: "/api/workbench-gateway/health",
       auth: "required",
       handler: async (req, res, peer) => {
-        const admitted = await admitOwnerRequest(resolveConnection(subCtx), req, res, peer);
-        if (!admitted) return;
+        if (!await admitOwnerRequest(resolveService(subCtx, "connection"), req, res, peer)) return;
         const connectedNodes = bus.listNodes();
         const byTransport = {};
-        for (const node of connectedNodes) {
-          byTransport[node.transportKind] = (byTransport[node.transportKind] ?? 0) + 1;
-        }
+        for (const node of connectedNodes) byTransport[node.transportKind] = (byTransport[node.transportKind] ?? 0) + 1;
         const irohStatus = irohBridge?.getStatus();
         const irohError = irohStatus?.error ?? transportErrors.iroh;
         writeJson2(res, 200, {
           ok: true,
           uptimeMs: Math.max(0, Date.now() - startedAt),
           registryVersion: bus.registryVersion,
-          nodes: {
-            total: connectedNodes.length,
-            byTransport
-          },
+          nodes: { total: connectedNodes.length, byTransport },
           transports: {
-            stdio: {
-              configured: (config.stdioNodes ?? []).length,
-              errors: { ...transportErrors.stdio }
-            },
-            ws: {
-              enabled: Boolean(wsServer),
-              port: wsServer?.port ?? null,
-              ...transportErrors.ws ? { error: transportErrors.ws } : {}
-            },
-            iroh: irohBridge ? {
-              enabled: true,
-              ready: Boolean(irohStatus?.endpointId),
-              ...irohError ? { error: irohError } : {}
-            } : { enabled: false }
+            stdio: { configured: (config.stdioNodes ?? []).length, errors: { ...transportErrors.stdio } },
+            ws: { enabled: Boolean(wsServer), port: wsServer?.port ?? null, ...transportErrors.ws ? { error: transportErrors.ws } : {} },
+            iroh: irohBridge ? { enabled: true, ready: Boolean(irohStatus?.endpointId), ...irohError ? { error: irohError } : {} } : { enabled: false }
           }
         });
       }
@@ -7414,33 +8784,18 @@ function apply(ctx, config = {}) {
       path: "/api/workbench-gateway/nodes",
       auth: "required",
       handler: async (req, res, peer) => {
-        const admitted = await admitOwnerRequest(resolveConnection(subCtx), req, res, peer);
-        if (!admitted) return;
+        if (!await admitOwnerRequest(resolveService(subCtx, "connection"), req, res, peer)) return;
         const tenantQuery = parseOptionalTenantQuery(req.url);
         if (!tenantQuery.ok) {
-          writeJson2(res, 400, {
-            ok: false,
-            code: "INVALID_TENANT_ID",
-            error: "Invalid tenantId query parameter"
-          });
-          return;
+          return writeJson2(res, 400, { ok: false, code: "INVALID_TENANT_ID", error: "Invalid tenantId query parameter" });
         }
         const etag = `"v${bus.registryVersion}"`;
         if (req.headers?.["if-none-match"] === etag && !irohBridge) {
-          res.writeHead(304, {
-            "Cache-Control": "no-store",
-            ETag: etag
-          });
-          res.end();
-          return;
+          res.writeHead(304, { "Cache-Control": "no-store", ETag: etag });
+          return void res.end();
         }
-        const body = {
-          ok: true,
-          nodes: bus.listNodes(tenantQuery.tenantId)
-        };
-        if (irohBridge) {
-          body.iroh = irohBridge.getStatus();
-        }
+        const body = { ok: true, nodes: bus.listNodes(tenantQuery.tenantId) };
+        if (irohBridge) body.iroh = irohBridge.getStatus();
         writeJson2(res, 200, body, { ETag: etag });
       }
     });
@@ -7451,15 +8806,22 @@ function apply(ctx, config = {}) {
   });
 }
 export {
+  BusLivenessMonitor,
   BusStateEventStore,
+  BusStreamRouter,
   DEFAULT_AGENT_PRINCIPAL,
   DEFAULT_MAX_EVENTS_PER_CHANNEL,
   DEFAULT_MAX_EVENT_RESUME_BATCH,
   DEFAULT_MAX_IDEMPOTENCY_KEYS,
   DEFAULT_MAX_STATE_ENTRIES,
+  DEFAULT_NORMAL_EVICT_TIMEOUT_MS,
+  DEFAULT_NORMAL_PING_INTERVAL_MS,
+  DEFAULT_PHYSICAL_WATCHDOG_TIMEOUT_MS,
+  DEFAULT_STREAM_BACKPRESSURE_POLICY,
   DeviceCapabilityBus,
   DshToolBridge,
   IrohGatewayBridge,
+  MAX_PHYSICAL_WATCHDOG_TIMEOUT_MS,
   MAX_SANITIZED_DESCRIPTION_LENGTH,
   MAX_TOOL_OUTPUT_BYTES,
   StdioNodeHost,
@@ -7469,11 +8831,15 @@ export {
   admitDshRequest,
   admitOwnerRequest,
   apply,
+  attachDshPreExecuteHooks,
   buildMinimalEnvWhitelist,
   buildSanitizedChildEnv,
   cleanupDirectorySafe,
   cloneReadonlyCapability,
   cloneReadonlyManifest,
+  computeCapabilityFingerprint,
+  computeParamsSha256,
+  createDshPreExecuteHooks,
   indexManifestCapabilities,
   isNodeIdAllowedForPeer,
   killProcessTree,
