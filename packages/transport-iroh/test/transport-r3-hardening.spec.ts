@@ -245,4 +245,43 @@ describe('@workbench/transport-iroh R3 core hardening via native addon', () => {
     expect(events.filter((e) => e.kind === 'reconnecting')).toHaveLength(0)
     expect(events.find((e) => e.kind === 'stopped')?.reason).toContain('PEER_REVOKED')
   })
+
+  it('rejects initial start() with PEER_NOT_ALLOWED and TUNNEL_TARGET_FORBIDDEN when stopOnForbidden=true', async () => {
+    const server = new IrohServerEndpoint({
+      relayMode: 'disabled',
+      tunnel: { enabled: true },
+    })
+    servers.push(server)
+    await server.start()
+
+    // 1. Unlisted peer fails start() explicitly instead of returning a dead connected handle
+    const stranger = new IrohTunnelClient({
+      ticket: server.tunnelTicket!,
+      secretKeyHex: loadOrCreateSecretKeyHex(),
+      relayMode: 'disabled',
+      reconnect: true,
+      stopOnForbidden: true,
+    })
+    tunnels.push(stranger)
+    const strangerEvents: string[] = []
+    stranger.onEvent((e) => strangerEvents.push(e.kind))
+    await expect(stranger.start()).rejects.toThrow(/PEER_NOT_ALLOWED/)
+    expect(await stranger.isConnected()).toBe(false)
+    expect(strangerEvents).not.toContain('connected')
+
+    // 2. Allowed peer without a configured target fails start() with TUNNEL_TARGET_FORBIDDEN
+    const noTargetKey = loadOrCreateSecretKeyHex()
+    const noTargetId = deriveEndpointIdFromSecretKeyHex(noTargetKey)
+    await server.allowPeer(noTargetId)
+    const noTarget = new IrohTunnelClient({
+      ticket: server.tunnelTicket!,
+      secretKeyHex: noTargetKey,
+      relayMode: 'disabled',
+      reconnect: true,
+      stopOnForbidden: true,
+    })
+    tunnels.push(noTarget)
+    await expect(noTarget.start()).rejects.toThrow(/TUNNEL_TARGET_FORBIDDEN/)
+    expect(await noTarget.isConnected()).toBe(false)
+  })
 })

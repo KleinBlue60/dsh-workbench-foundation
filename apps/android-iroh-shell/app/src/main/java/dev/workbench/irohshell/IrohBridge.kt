@@ -3,13 +3,19 @@ package dev.workbench.irohshell
 import android.content.Context
 import java.security.SecureRandom
 import java.util.concurrent.atomic.AtomicBoolean
+import uniffi.workbench_iroh_uniffi.AndroidIrohException
+import uniffi.workbench_iroh_uniffi.AndroidIrohTunnel
+import uniffi.workbench_iroh_uniffi.AndroidTunnelEvent
+import uniffi.workbench_iroh_uniffi.AndroidTunnelListener
+import uniffi.workbench_iroh_uniffi.deriveEndpointId as nativeDeriveEndpointId
+import uniffi.workbench_iroh_uniffi.pairWithGateway as nativePairWithGateway
 
 /**
- * JNI + UniFFI bridge for `libworkbench_iroh_uniffi.so`.
+ * Direct JNI + UniFFI bridge for `libworkbench_iroh_uniffi.so`.
  *
  * - Installs Android's JNI DNS context once via `iroh::dns::install_android_jni_context`.
- * - Wraps generated UniFFI bindings (`uniffi.workbench_iroh_uniffi.*`) cleanly so
- *   `TunnelForegroundService` and `MainActivity` never call raw JNI directly.
+ * - Calls generated UniFFI 0.29 Kotlin bindings (`uniffi.workbench_iroh_uniffi.*`) directly
+ *   with full compile-time type checking (zero reflection).
  */
 object IrohBridge {
     private val nativeLoaded = AtomicBoolean(false)
@@ -37,6 +43,14 @@ object IrohBridge {
         return nativeLoaded.get()
     }
 
+    fun formatError(err: Throwable, fallback: String): String {
+        return when (err) {
+            is AndroidIrohException.InvalidConfig -> err.detail
+            is AndroidIrohException.Transport -> err.detail
+            else -> err.cause?.message ?: err.message ?: fallback
+        }
+    }
+
     fun generateLocalSecretHex(): String {
         val bytes = ByteArray(32)
         SecureRandom().nextBytes(bytes)
@@ -58,12 +72,13 @@ object IrohBridge {
     }
 
     fun deriveEndpointId(secretKeyHex: String): String {
+        if (!nativeLoaded.get()) {
+            return "native-lib-unavailable"
+        }
         return try {
-            val clazz = Class.forName("uniffi.workbench_iroh_uniffi.WorkbenchIrohUniffiKt")
-            val method = clazz.getMethod("deriveEndpointId", String::class.java)
-            method.invoke(null, secretKeyHex) as String
-        } catch (_: Throwable) {
-            "native-lib-pending"
+            nativeDeriveEndpointId(secretKeyHex)
+        } catch (err: Throwable) {
+            "error: ${formatError(err, "deriveEndpointId failed")}"
         }
     }
 
@@ -78,29 +93,28 @@ object IrohBridge {
         relayUrls: List<String>?,
     ): PairingOutcome {
         return try {
-            val clazz = Class.forName("uniffi.workbench_iroh_uniffi.WorkbenchIrohUniffiKt")
-            val method = clazz.getMethod(
-                "pairWithGateway",
-                String::class.java,
-                String::class.java,
-                String::class.java,
-                String::class.java,
-                String::class.java,
-                List::class.java,
+            val res = nativePairWithGateway(
+                secretKeyHex = secretKeyHex,
+                pairingTicket = pairingTicket,
+                token = token,
+                label = label,
+                relayMode = relayMode,
+                relayUrls = relayUrls,
             )
-            val res = method.invoke(null, secretKeyHex, pairingTicket, token, label, relayMode, relayUrls)
-            val resClass = res.javaClass
-            val ok = resClass.getMethod("getOk").invoke(res) as Boolean
-            val code = resClass.getMethod("getCode").invoke(res) as String
-            val endpointId = resClass.getMethod("getEndpointId").invoke(res) as? String
-            PairingOutcome(ok, code, endpointId)
+            PairingOutcome(res.ok, res.code, res.endpointId)
         } catch (err: Throwable) {
-            val msg = err.cause?.message ?: err.message ?: "pairing bridge unavailable"
-            PairingOutcome(false, msg, null)
+            PairingOutcome(false, formatError(err, "pairing bridge unavailable"), null)
         }
     }
 
+    data class TunnelEvent(
+        val kind: String,
+        val attempt: Int?,
+        val reason: String?,
+    )
+
     interface TunnelHandle {
+        fun setListener(listener: (TunnelEvent) -> Unit)
         fun start(): Pair<String, Int>
         fun networkChange()
         fun isConnected(): Boolean
@@ -115,48 +129,63 @@ object IrohBridge {
         relayMode: String?,
         relayUrls: List<String>?,
     ): TunnelHandle {
-        val tunnelClass = Class.forName("uniffi.workbench_iroh_uniffi.AndroidIrohTunnel")
-        val ctor = tunnelClass.getConstructor(
-            String::class.java,
-            String::class.java,
-            Int::class.javaPrimitiveType,
-            String::class.java,
-            List::class.java,
-        )
-        val instance = ctor.newInstance(
-            secretKeyHex,
-            ticket,
-            fixedLoopbackPort,
-            relayMode,
-            relayUrls,
+        require(fixedLoopbackPort in 0..65535) {
+            "fixedLoopbackPort must be between 0 and 65535, got $fixedLoopbackPort"
+        }
+        val nativeTunnel = AndroidIrohTunnel(
+            secretKeyHex = secretKeyHex,
+            ticket = ticket,
+            localPort = fixedLoopbackPort.toUInt(),
+            relayMode = relayMode,
+            relayUrls = relayUrls,
         )
         return object : TunnelHandle {
+            private val closed = AtomicBoolean(false)
+
+            override fun setListener(listener: (TunnelEvent) -> Unit) {
+                if (closed.get()) return
+                nativeTunnel.setListener(object : AndroidTunnelListener {
+                    override fun onEvent(event: AndroidTunnelEvent) {
+                        listener(
+                            TunnelEvent(
+                                kind = event.kind,
+                                attempt = event.attempt?.toInt(),
+                                reason = event.reason,
+                            ),
+                        )
+                    }
+                })
+            }
+
             override fun start(): Pair<String, Int> {
-                val info = tunnelClass.getMethod("start").invoke(instance)
-                val infoClass = info.javaClass
-                val host = infoClass.getMethod("getLocalHost").invoke(info) as String
-                val port = (infoClass.getMethod("getLocalPort").invoke(info) as Number).toInt()
-                return host to port
+                val info = nativeTunnel.start()
+                return info.localHost to info.localPort.toInt()
             }
 
             override fun networkChange() {
-                tunnelClass.getMethod("networkChange").invoke(instance)
+                if (!closed.get()) {
+                    nativeTunnel.networkChange()
+                }
             }
 
             override fun isConnected(): Boolean {
-                return tunnelClass.getMethod("isConnected").invoke(instance) as Boolean
+                return !closed.get() && nativeTunnel.isConnected()
             }
 
             override fun pathSummary(): String? {
-                val info = tunnelClass.getMethod("pathInfo").invoke(instance) ?: return null
-                val infoClass = info.javaClass
-                val kind = infoClass.getMethod("getPathKind").invoke(info) as String
-                val rtt = (infoClass.getMethod("getRttMs").invoke(info) as Number).toDouble()
-                return "%s (%.0f ms)".format(kind, rtt)
+                if (closed.get()) return null
+                val info = nativeTunnel.pathInfo() ?: return null
+                return "%s (%.0f ms)".format(info.pathKind, info.rttMs)
             }
 
             override fun stop() {
-                tunnelClass.getMethod("stop").invoke(instance)
+                if (closed.compareAndSet(false, true)) {
+                    try {
+                        nativeTunnel.stop()
+                    } finally {
+                        runCatching { nativeTunnel.close() }
+                    }
+                }
             }
         }
     }

@@ -232,7 +232,8 @@ impl IrohTunnelClient {
             Err(e) => {
                 let err_str = e.to_string();
                 if is_terminal_auth_close_reason(&err_str)
-                    && (!self.reconnect || self.stop_on_forbidden)
+                    && !self.reconnect
+                    && !self.stop_on_forbidden
                 {
                     endpoint.close().await;
                     if let Some(cb) = sink.as_ref() {
@@ -250,9 +251,56 @@ impl IrohTunnelClient {
                     });
                 }
                 endpoint.close().await;
+                if is_terminal_auth_close_reason(&err_str) && self.stop_on_forbidden {
+                    if let Some(cb) = sink.as_ref() {
+                        cb.on_event(TunnelClientEvent {
+                            kind: "stopped".to_string(),
+                            attempt: None,
+                            reason: Some(err_str.clone()),
+                        });
+                    }
+                }
                 return Err(format!("iroh tunnel connect failed: {err_str}"));
             }
         };
+        if self.stop_on_forbidden {
+            // Post-handshake server hooks (`PEER_NOT_ALLOWED`) and tunnel target checks
+            // (`TUNNEL_TARGET_FORBIDDEN`) close the connection right after 1-RTT. Wait a
+            // short RTT-scaled window so unauthorized initial dials fail with Err(...)
+            // instead of returning a dead handle as Ok(...).
+            let early_close = if let Some(existing) = initial_conn.close_reason() {
+                Some(existing.to_string())
+            } else {
+                let rtt_ms = inspect_connection_path(&initial_conn)
+                    .map(|p| p.rtt_ms)
+                    .unwrap_or(15.0);
+                let settle_ms = ((rtt_ms * 3.0).ceil() as u64).clamp(60, 300);
+                tokio::select! {
+                    reason = initial_conn.closed() => Some(reason.to_string()),
+                    _ = self.stop_notify.notified() => None,
+                    _ = tokio::time::sleep(Duration::from_millis(settle_ms)) => {
+                        initial_conn.close_reason().map(|r| r.to_string())
+                    }
+                }
+            };
+            if let Some(reason_str) = early_close {
+                if is_terminal_auth_close_reason(&reason_str) {
+                    endpoint.close().await;
+                    if let Some(cb) = sink.as_ref() {
+                        cb.on_event(TunnelClientEvent {
+                            kind: "stopped".to_string(),
+                            attempt: None,
+                            reason: Some(reason_str.clone()),
+                        });
+                    }
+                    return Err(format!("iroh tunnel connect failed: {reason_str}"));
+                }
+                if !self.reconnect {
+                    endpoint.close().await;
+                    return Err(format!("iroh tunnel connect failed: {reason_str}"));
+                }
+            }
+        }
         if self.stopping.load(Ordering::SeqCst) {
             if initial_conn.close_reason().is_none() {
                 initial_conn.close(CLOSE_CODE_NORMAL.into(), b"STOPPED_DURING_START");
@@ -311,7 +359,12 @@ impl IrohTunnelClient {
     }
 
     pub async fn is_connected(&self) -> bool {
-        self.active_conn.read().await.is_some()
+        self.active_conn
+            .read()
+            .await
+            .as_ref()
+            .map(|c| c.close_reason().is_none())
+            .unwrap_or(false)
     }
 
     pub async fn get_path_info(&self) -> Option<ConnectionPathInfo> {
@@ -376,5 +429,154 @@ mod tests {
                 "expected loopback rejection for {forbidden}, got {err}"
             );
         }
+    }
+
+    struct NoopServerSink;
+    impl crate::server::ServerEventSink for NoopServerSink {
+        fn on_control_event(&self, _event: crate::server::ServerEvent) {}
+        fn on_telemetry_event(&self, _event: crate::server::ServerEvent) {}
+    }
+
+    struct RecordingClientSink {
+        events: Arc<StdMutex<Vec<TunnelClientEvent>>>,
+    }
+    impl TunnelClientEventSink for RecordingClientSink {
+        fn on_event(&self, event: TunnelClientEvent) {
+            self.events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(event);
+        }
+    }
+
+    #[tokio::test]
+    async fn start_returns_err_on_initial_peer_not_allowed_and_missing_target_when_stop_on_forbidden()
+    {
+        use crate::server::{IrohServer, IrohServerConfig};
+        use crate::ticket::parse_secret_key_hex;
+
+        let server_key = "11".repeat(32);
+        let server = IrohServer::new(IrohServerConfig {
+            secret_key_hex: server_key,
+            alpn: None,
+            relay_mode: Some("disabled".to_string()),
+            relay_urls: None,
+            allowed_peer_ids: None,
+            allow_any_peer: Some(false),
+            max_frame_bytes: None,
+            tunnel_enabled: Some(true),
+            tunnel_alpn: None,
+            tunnel_max_streams_per_peer: None,
+            tunnel_idle_timeout_ms: None,
+            peer_tunnel_targets: None,
+        })
+        .unwrap();
+        server.set_event_sink(Arc::new(NoopServerSink)).unwrap();
+        let server_info = server.start().await.unwrap();
+        let tunnel_ticket = server_info.tunnel_ticket.clone().unwrap();
+
+        // 1. Unlisted peer with stop_on_forbidden=true fails start() with PEER_NOT_ALLOWED
+        let stranger_key = "22".repeat(32);
+        let stranger = IrohTunnelClient::new(TunnelClientConfig {
+            secret_key_hex: stranger_key,
+            ticket: tunnel_ticket.clone(),
+            local_host: Some("127.0.0.1".to_string()),
+            local_port: Some(0),
+            relay_mode: Some("disabled".to_string()),
+            relay_urls: None,
+            reconnect: Some(true),
+            reconnect_initial_delay_ms: Some(50),
+            reconnect_max_delay_ms: Some(200),
+            max_reconnect_attempts: None,
+            idle_timeout_ms: None,
+            max_concurrent_streams: None,
+            stop_on_forbidden: Some(true),
+        })
+        .unwrap();
+        let events = Arc::new(StdMutex::new(Vec::new()));
+        stranger
+            .set_event_sink(Arc::new(RecordingClientSink {
+                events: events.clone(),
+            }))
+            .unwrap();
+        let err = stranger.start().await.unwrap_err();
+        assert!(
+            err.contains("PEER_NOT_ALLOWED"),
+            "expected PEER_NOT_ALLOWED error, got: {err}"
+        );
+        assert!(!stranger.is_connected().await);
+        {
+            let recorded = events.lock().unwrap();
+            assert!(
+                !recorded.iter().any(|e| e.kind == "connected"),
+                "unauthorized peer must never emit connected event: {recorded:?}"
+            );
+            assert!(
+                recorded.iter().any(|e| e.kind == "stopped"),
+                "expected stopped event on initial auth rejection: {recorded:?}"
+            );
+        }
+        stranger.stop().await;
+
+        // 2. Allowed peer without a tunnel target fails start() with TUNNEL_TARGET_FORBIDDEN
+        let no_target_key = "33".repeat(32);
+        let no_target_id = parse_secret_key_hex(&no_target_key)
+            .unwrap()
+            .public()
+            .to_string()
+            .to_lowercase();
+        server.allow_peer(&no_target_id).await.unwrap();
+
+        let no_target = IrohTunnelClient::new(TunnelClientConfig {
+            secret_key_hex: no_target_key.clone(),
+            ticket: tunnel_ticket.clone(),
+            local_host: Some("127.0.0.1".to_string()),
+            local_port: Some(0),
+            relay_mode: Some("disabled".to_string()),
+            relay_urls: None,
+            reconnect: Some(true),
+            reconnect_initial_delay_ms: Some(50),
+            reconnect_max_delay_ms: Some(200),
+            max_reconnect_attempts: None,
+            idle_timeout_ms: None,
+            max_concurrent_streams: None,
+            stop_on_forbidden: Some(true),
+        })
+        .unwrap();
+        let target_err = no_target.start().await.unwrap_err();
+        assert!(
+            target_err.contains("TUNNEL_TARGET_FORBIDDEN"),
+            "expected TUNNEL_TARGET_FORBIDDEN error, got: {target_err}"
+        );
+        assert!(!no_target.is_connected().await);
+        no_target.stop().await;
+
+        // 3. Allowed peer WITH a tunnel target succeeds and reports is_connected() == true
+        server
+            .set_peer_tunnel_target(&no_target_id, 43080)
+            .await
+            .unwrap();
+        let authorized = IrohTunnelClient::new(TunnelClientConfig {
+            secret_key_hex: no_target_key,
+            ticket: tunnel_ticket,
+            local_host: Some("127.0.0.1".to_string()),
+            local_port: Some(0),
+            relay_mode: Some("disabled".to_string()),
+            relay_urls: None,
+            reconnect: Some(true),
+            reconnect_initial_delay_ms: Some(50),
+            reconnect_max_delay_ms: Some(200),
+            max_reconnect_attempts: None,
+            idle_timeout_ms: None,
+            max_concurrent_streams: None,
+            stop_on_forbidden: Some(true),
+        })
+        .unwrap();
+        let info = authorized.start().await.unwrap();
+        assert_eq!(info.local_host, "127.0.0.1");
+        assert!(info.local_port > 0);
+        assert!(authorized.is_connected().await);
+        authorized.stop().await;
+        server.stop().await;
     }
 }

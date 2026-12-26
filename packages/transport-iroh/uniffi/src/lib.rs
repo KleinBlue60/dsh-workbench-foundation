@@ -48,10 +48,10 @@ pub extern "system" fn Java_dev_workbench_irohshell_IrohBridge_nativeInitAndroid
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 pub enum AndroidIrohError {
-    #[error("Invalid configuration: {message}")]
-    InvalidConfig { message: String },
-    #[error("Transport error: {message}")]
-    Transport { message: String },
+    #[error("Invalid configuration: {detail}")]
+    InvalidConfig { detail: String },
+    #[error("Transport error: {detail}")]
+    Transport { detail: String },
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -103,14 +103,14 @@ impl TunnelClientEventSink for BridgeSink {
 
 #[uniffi::export]
 pub fn generate_secret_key_hex() -> String {
-    let key = SecretKey::generate(&mut rand::rng());
+    let key = SecretKey::generate();
     hex::encode(key.to_bytes())
 }
 
 #[uniffi::export]
 pub fn derive_endpoint_id(secret_key_hex: String) -> Result<String, AndroidIrohError> {
     let key = parse_secret_key_hex(&secret_key_hex)
-        .map_err(|message| AndroidIrohError::InvalidConfig { message })?;
+        .map_err(|detail| AndroidIrohError::InvalidConfig { detail })?;
     Ok(key.public().to_string().to_lowercase())
 }
 
@@ -124,7 +124,7 @@ pub fn pair_with_gateway(
     relay_urls: Option<Vec<String>>,
 ) -> Result<AndroidPairingResult, AndroidIrohError> {
     let parsed_relay = parse_relay_mode(relay_mode.as_deref(), relay_urls)
-        .map_err(|message| AndroidIrohError::InvalidConfig { message })?;
+        .map_err(|detail| AndroidIrohError::InvalidConfig { detail })?;
     let resp = runtime()
         .block_on(submit_pairing_proof(
             &secret_key_hex,
@@ -133,7 +133,7 @@ pub fn pair_with_gateway(
             label,
             &parsed_relay,
         ))
-        .map_err(|message| AndroidIrohError::Transport { message })?;
+        .map_err(|detail| AndroidIrohError::Transport { detail })?;
     Ok(AndroidPairingResult {
         ok: resp.ok,
         code: resp.code,
@@ -173,7 +173,7 @@ impl AndroidIrohTunnel {
             max_concurrent_streams: Some(64),
             stop_on_forbidden: Some(true),
         })
-        .map_err(|message| AndroidIrohError::InvalidConfig { message })?;
+        .map_err(|detail| AndroidIrohError::InvalidConfig { detail })?;
         Ok(Arc::new(Self { inner }))
     }
 
@@ -186,13 +186,13 @@ impl AndroidIrohTunnel {
         });
         self.inner
             .set_event_sink(sink)
-            .map_err(|message| AndroidIrohError::Transport { message })
+            .map_err(|detail| AndroidIrohError::Transport { detail })
     }
 
     pub fn start(&self) -> Result<AndroidTunnelInfo, AndroidIrohError> {
         let info = runtime()
             .block_on(self.inner.start())
-            .map_err(|message| AndroidIrohError::Transport { message })?;
+            .map_err(|detail| AndroidIrohError::Transport { detail })?;
         Ok(AndroidTunnelInfo {
             local_endpoint_id: info.local_endpoint_id,
             remote_endpoint_id: info.remote_endpoint_id,

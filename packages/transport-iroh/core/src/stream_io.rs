@@ -15,6 +15,56 @@ pub const CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_millis(1500);
 pub const PEER_CLOSE_WAIT_TIMEOUT: Duration = Duration::from_millis(500);
 pub const CONTROL_CHANNEL_CAP: usize = 256;
 pub const TELEMETRY_RING_CAP: usize = 32;
+pub const MAX_TRACKED_STREAM_SEQ_KEYS: usize = 2048;
+
+/// Bounded FIFO tracker for per-stream `seq` values to prevent unbounded memory growth
+/// when peers emit frames across dynamic `channelId`/`streamId` combinations.
+pub struct BoundedSeqTracker {
+    cap: usize,
+    last_seq: HashMap<String, u64>,
+    order: VecDeque<String>,
+}
+
+impl BoundedSeqTracker {
+    pub fn new(cap: usize) -> Self {
+        let cap = cap.max(1);
+        Self {
+            cap,
+            last_seq: HashMap::with_capacity(cap.min(256)),
+            order: VecDeque::with_capacity(cap.min(256)),
+        }
+    }
+
+    /// Returns `true` if `seq` is strictly newer than the tracked sequence (or unseen),
+    /// updating the map and evicting the oldest key when capacity is reached.
+    pub fn accept(&mut self, key: String, seq: u64) -> bool {
+        if let Some(prev) = self.last_seq.get_mut(&key) {
+            if seq <= *prev {
+                return false;
+            }
+            *prev = seq;
+            return true;
+        }
+        while self.last_seq.len() >= self.cap {
+            if let Some(oldest) = self.order.pop_front() {
+                self.last_seq.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.order.push_back(key.clone());
+        self.last_seq.insert(key, seq);
+        true
+    }
+
+    pub fn len(&self) -> usize {
+        self.last_seq.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.last_seq.is_empty()
+    }
+}
 
 pub enum WriterCommand {
     Frame {
@@ -187,20 +237,60 @@ where
     F: Fn(String) + Send + Sync + 'static,
 {
     tokio::spawn(async move {
-        let mut last_seq: HashMap<String, u64> = HashMap::new();
+        let mut seq_tracker = BoundedSeqTracker::new(MAX_TRACKED_STREAM_SEQ_KEYS);
         while let Ok(bytes) = conn.read_datagram().await {
             let Ok(payload) = decode_datagram_frame(&bytes, max_frame_bytes) else {
                 continue;
             };
             if let Some((key, seq)) = extract_stream_seq(&payload) {
-                if let Some(&prev) = last_seq.get(&key) {
-                    if seq <= prev {
-                        continue;
-                    }
+                if !seq_tracker.accept(key, seq) {
+                    continue;
                 }
-                last_seq.insert(key, seq);
             }
             on_payload(payload);
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_seq_tracker_drops_stale_and_evicts_oldest_fifo() {
+        let mut tracker = BoundedSeqTracker::new(3);
+        assert!(tracker.is_empty());
+
+        assert!(tracker.accept("ch1:s1".to_string(), 10));
+        assert!(!tracker.accept("ch1:s1".to_string(), 10));
+        assert!(!tracker.accept("ch1:s1".to_string(), 9));
+        assert!(tracker.accept("ch1:s1".to_string(), 11));
+        assert_eq!(tracker.len(), 1);
+
+        assert!(tracker.accept("ch2:s1".to_string(), 1));
+        assert!(tracker.accept("ch3:s1".to_string(), 1));
+        assert_eq!(tracker.len(), 3);
+
+        // Inserting a 4th distinct key evicts oldest ("ch1:s1") while keeping map capped at 3
+        assert!(tracker.accept("ch4:s1".to_string(), 1));
+        assert_eq!(tracker.len(), 3);
+
+        // Remaining keys still enforce monotonic seq
+        assert!(!tracker.accept("ch2:s1".to_string(), 1));
+        assert!(tracker.accept("ch2:s1".to_string(), 2));
+
+        // Evicted key can be re-accepted fresh with seq=1 and evicts "ch2:s1"
+        assert!(tracker.accept("ch1:s1".to_string(), 1));
+        assert_eq!(tracker.len(), 3);
+    }
+
+    #[test]
+    fn bounded_seq_tracker_respects_default_cap_under_churn() {
+        let mut tracker = BoundedSeqTracker::new(MAX_TRACKED_STREAM_SEQ_KEYS);
+        for i in 0..(MAX_TRACKED_STREAM_SEQ_KEYS + 500) {
+            assert!(tracker.accept(format!("dyn-{i}:telemetry"), 1));
+            assert!(tracker.len() <= MAX_TRACKED_STREAM_SEQ_KEYS);
+        }
+        assert_eq!(tracker.len(), MAX_TRACKED_STREAM_SEQ_KEYS);
+    }
 }

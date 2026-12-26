@@ -32,6 +32,10 @@ class MainActivity : AppCompatActivity() {
 
     private val ioExecutor = Executors.newSingleThreadExecutor()
 
+    private var pendingOpenTabOnConnect = false
+    private var boundHost = TunnelForegroundService.FIXED_LOOPBACK_HOST
+    private var boundPort = TunnelForegroundService.DEFAULT_FIXED_PORT
+
     private lateinit var statusView: TextView
     private lateinit var endpointIdView: TextView
     private lateinit var pairingTicketInput: EditText
@@ -49,6 +53,26 @@ class MainActivity : AppCompatActivity() {
         override fun onReceive(context: Context?, intent: Intent?) {
             val text = intent?.getStringExtra(TunnelForegroundService.EXTRA_STATUS_TEXT) ?: return
             statusView.text = text
+
+            val isConnected = intent.getBooleanExtra(TunnelForegroundService.EXTRA_CONNECTED, false)
+            val isRunning = intent.getBooleanExtra(TunnelForegroundService.EXTRA_RUNNING, false)
+            val host = intent.getStringExtra(TunnelForegroundService.EXTRA_BOUND_HOST)
+            val port = intent.getIntExtra(TunnelForegroundService.EXTRA_BOUND_PORT, 0)
+            if (!host.isNullOrBlank()) {
+                boundHost = host
+            }
+            if (port in 1..65535) {
+                boundPort = port
+            }
+
+            if (pendingOpenTabOnConnect) {
+                if (isConnected) {
+                    pendingOpenTabOnConnect = false
+                    openCustomTabLoopback(boundHost, boundPort)
+                } else if (!isRunning) {
+                    pendingOpenTabOnConnect = false
+                }
+            }
         }
     }
 
@@ -133,13 +157,17 @@ class MainActivity : AppCompatActivity() {
         val startBtn = Button(this).apply {
             text = "Start Tunnel & Open Workbench"
             setOnClickListener {
-                startTunnelService()
-                openCustomTabLoopback()
+                pendingOpenTabOnConnect = true
+                if (startTunnelService()) {
+                    statusView.text = "Starting tunnel; Workbench will open once connected..."
+                } else {
+                    pendingOpenTabOnConnect = false
+                }
             }
         }
         val openTabBtn = Button(this).apply {
             text = "Open 127.0.0.1:${TunnelForegroundService.DEFAULT_FIXED_PORT}"
-            setOnClickListener { openCustomTabLoopback() }
+            setOnClickListener { openCustomTabLoopback(boundHost, boundPort) }
         }
         val stopBtn = Button(this).apply {
             text = "Stop Tunnel"
@@ -202,11 +230,11 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun startTunnelService() {
+    private fun startTunnelService(): Boolean {
         val ticket = tunnelTicketInput.text.toString().trim()
         if (ticket.isEmpty()) {
             statusView.text = "Enter a valid workbench/tcp-tunnel/v1 ticket first"
-            return
+            return false
         }
         getSharedPreferences(IrohBridge.PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
@@ -220,17 +248,19 @@ class MainActivity : AppCompatActivity() {
             putExtra(TunnelForegroundService.EXTRA_RELAY_MODE, "default")
         }
         ContextCompat.startForegroundService(this, intent)
+        return true
     }
 
     private fun stopTunnelService() {
+        pendingOpenTabOnConnect = false
         val intent = Intent(this, TunnelForegroundService::class.java).apply {
             action = TunnelForegroundService.ACTION_STOP
         }
         startService(intent)
     }
 
-    private fun openCustomTabLoopback() {
-        val url = "http://${TunnelForegroundService.FIXED_LOOPBACK_HOST}:${TunnelForegroundService.DEFAULT_FIXED_PORT}/"
+    private fun openCustomTabLoopback(host: String, port: Int) {
+        val url = "http://$host:$port/"
         val customTabsIntent = CustomTabsIntent.Builder()
             .setToolbarColor(Color.parseColor("#18181B"))
             .setShowTitle(true)

@@ -26,7 +26,7 @@ pub async fn pump_bidirectional(
     let started = tokio::time::Instant::now();
     let last_activity_ms = Arc::new(AtomicU64::new(0));
     let (cancel_tx, cancel_rx) = watch::channel(false);
-    let done = Arc::new(AtomicBool::new(false));
+    let (done_tx, mut done_rx) = watch::channel(false);
     let timed_out = Arc::new(AtomicBool::new(false));
 
     let record_activity = |ts: &AtomicU64| {
@@ -113,12 +113,17 @@ pub async fn pump_bidirectional(
         quic_send
     };
 
-    // Idle timeout watcher sharing Arc<AtomicU64>
+    // Inline idle timeout watcher (polled via tokio::join! so external abort drops it immediately
+    // with zero detached Tokio task leaks).
     let last_w = last_activity_ms.clone();
     let cancel_tx_w = cancel_tx.clone();
-    let done_w = done.clone();
     let timed_out_w = timed_out.clone();
-    let watcher = tokio::spawn(async move {
+    let pumps = async move {
+        let res = tokio::join!(c2s, s2c);
+        let _ = done_tx.send(true);
+        res
+    };
+    let watcher = async move {
         let timeout_ms = idle_timeout.as_millis().max(1).min(u64::MAX as u128) as u64;
         loop {
             let now_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
@@ -130,16 +135,14 @@ pub async fn pump_bidirectional(
                 break;
             }
             let sleep_ms = (timeout_ms - idle_for).min(5_000).max(1);
-            tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
-            if done_w.load(Ordering::Relaxed) {
-                break;
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(sleep_ms)) => {}
+                _ = done_rx.wait_for(|&v| v) => break,
             }
         }
-    });
+    };
 
-    let (mut quic_recv, mut quic_send) = tokio::join!(c2s, s2c);
-    done.store(true, Ordering::Relaxed);
-    watcher.abort();
+    let ((mut quic_recv, mut quic_send), ()) = tokio::join!(pumps, watcher);
     if timed_out.load(Ordering::SeqCst) {
         let _ = quic_send.reset(CLOSE_CODE_IDLE_TIMEOUT.into());
         let _ = quic_recv.stop(CLOSE_CODE_IDLE_TIMEOUT.into());

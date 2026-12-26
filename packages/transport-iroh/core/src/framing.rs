@@ -1,5 +1,6 @@
 use bytes::Bytes;
 use iroh::endpoint::{RecvStream, SendStream};
+use serde::Deserialize;
 
 pub const DEFAULT_MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 pub const CLOSE_CODE_NORMAL: u32 = 1000;
@@ -145,15 +146,27 @@ pub fn decode_datagram_frame(
         .map_err(|_| FrameIoError::InvalidUtf8)
 }
 
-/// Extracts `(stream_key, seq)` for `stream:data` frames to enable receiver-side stale datagram drop.
+#[derive(Debug, Deserialize)]
+struct StreamSeqHeader<'a> {
+    #[serde(rename = "type", borrow)]
+    frame_type: Option<&'a str>,
+    #[serde(rename = "channelId", borrow)]
+    channel_id: Option<&'a str>,
+    #[serde(rename = "streamId", borrow)]
+    stream_id: Option<&'a str>,
+    seq: Option<u64>,
+}
+
+/// Extracts `(stream_key, seq)` for `stream:data` frames to enable receiver-side stale datagram drop
+/// without allocating a `serde_json::Value` tree for the payload body.
 pub fn extract_stream_seq(payload: &str) -> Option<(String, u64)> {
-    let val: serde_json::Value = serde_json::from_str(payload).ok()?;
-    if val.get("type")?.as_str()? != "stream:data" {
+    let header: StreamSeqHeader<'_> = serde_json::from_str(payload).ok()?;
+    if header.frame_type? != "stream:data" {
         return None;
     }
-    let channel_id = val.get("channelId")?.as_str()?;
-    let stream_id = val.get("streamId")?.as_str()?;
-    let seq = val.get("seq")?.as_u64()?;
+    let channel_id = header.channel_id?;
+    let stream_id = header.stream_id?;
+    let seq = header.seq?;
     Some((format!("{channel_id}:{stream_id}"), seq))
 }
 
@@ -220,6 +233,34 @@ mod tests {
             Some(("c1:arm.telemetry".to_string(), 42))
         );
         assert_eq!(extract_stream_seq(r#"{"type":"ping","ts":1}"#), None);
+    }
+
+    #[test]
+    fn stream_seq_header_borrows_fields_and_skips_nested_payload() {
+        let frame = r#"{"payload":{"nested":[1,2,3],"escaped":"line1\n\"quoted\"","blob":"abcdef"},"type":"stream:data","channelId":"ch-9","streamId":"imu.raw","seq":9001,"encoding":"json"}"#;
+        let header: StreamSeqHeader<'_> = serde_json::from_str(frame).unwrap();
+        assert_eq!(header.frame_type, Some("stream:data"));
+        assert_eq!(header.channel_id, Some("ch-9"));
+        assert_eq!(header.stream_id, Some("imu.raw"));
+        assert_eq!(header.seq, Some(9001));
+        assert_eq!(
+            extract_stream_seq(frame),
+            Some(("ch-9:imu.raw".to_string(), 9001))
+        );
+        // Rejects missing fields, wrong types, negative seq, and non-stream:data frames
+        assert_eq!(
+            extract_stream_seq(r#"{"type":"stream:data","channelId":"c1","seq":1}"#),
+            None
+        );
+        assert_eq!(
+            extract_stream_seq(r#"{"type":"stream:data","channelId":"c1","streamId":"s1","seq":-5}"#),
+            None
+        );
+        assert_eq!(
+            extract_stream_seq(r#"{"type":"rpc:req","channelId":"c1","streamId":"s1","seq":1}"#),
+            None
+        );
+        assert_eq!(extract_stream_seq("{not-json"), None);
     }
 
     #[test]
