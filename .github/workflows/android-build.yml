@@ -75,26 +75,27 @@ jobs:
         run: cargo test --manifest-path packages/transport-iroh/Cargo.toml -p workbench-iroh-core
 
       - name: Cross-compile libworkbench_iroh_uniffi.so for arm64-v8a
+        working-directory: packages/transport-iroh/uniffi
         run: |
-          mkdir -p apps/android-iroh-shell/app/src/main/jniLibs
+          mkdir -p ../../../apps/android-iroh-shell/app/src/main/jniLibs
           cargo ndk \
             --target arm64-v8a \
             --platform 26 \
-            --output-dir apps/android-iroh-shell/app/src/main/jniLibs \
-            build --release --manifest-path packages/transport-iroh/uniffi/Cargo.toml
+            --output-dir ../../../apps/android-iroh-shell/app/src/main/jniLibs \
+            build --release --lib
 
-      - name: Verify arm64-v8a ELF binary with readelf
+      - name: Verify arm64-v8a ELF binary with readelf and nm
         run: |
           SO_PATH="apps/android-iroh-shell/app/src/main/jniLibs/arm64-v8a/libworkbench_iroh_uniffi.so"
           test -f "$SO_PATH"
           readelf -h "$SO_PATH" | grep -q "AArch64"
-          readelf -d "$SO_PATH" | grep -q "SONAME"
+          nm -D "$SO_PATH" | grep -q "uniffi_workbench_iroh_uniffi"
           ls -lh "$SO_PATH"
 
       - name: Generate Kotlin UniFFI bindings
         working-directory: packages/transport-iroh/uniffi
         run: |
-          cargo run --bin uniffi-bindgen -- generate \
+          cargo run --features bindgen-cli --bin uniffi-bindgen -- generate \
             --library ../../../apps/android-iroh-shell/app/src/main/jniLibs/arm64-v8a/libworkbench_iroh_uniffi.so \
             --language kotlin \
             --no-format \
