@@ -325,9 +325,10 @@ describe('@workbench/dsh-gateway R0-A2 ws, stdio, tenant-web & iroh hardening', 
     managers.push(mgr2)
 
     const startPromise = mgr2.startTenant({ tenantId: 'abort-me', port: 41235 })
+    const startRejection = expect(startPromise).rejects.toThrow(/TENANT_WEB_STOPPED/)
     await new Promise((r) => setTimeout(r, 80))
     await mgr2.stopTenant('abort-me')
-    await expect(startPromise).rejects.toThrow(/TENANT_WEB_STOPPED/)
+    await startRejection
     expect(mgr2.getTenantStatus('abort-me')).toBeUndefined()
   })
 

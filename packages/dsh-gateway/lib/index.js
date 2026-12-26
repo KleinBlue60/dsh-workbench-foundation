@@ -7987,6 +7987,9 @@ var TenantWebManager = class {
     const entry = this.instances.get(tenantId);
     if (!entry) return;
     entry.aborted = true;
+    const inflightStart = entry.startPromise;
+    inflightStart?.catch(() => {
+    });
     entry.abortStart?.();
     this.instances.delete(tenantId);
     this.usedHomes.delete(entry.status.dshHome.toLowerCase());
@@ -7995,8 +7998,8 @@ var TenantWebManager = class {
     if (child?.pid) {
       await killProcessTree(child.pid, child);
     }
-    if (entry.startPromise) {
-      await entry.startPromise.catch(() => {
+    if (inflightStart) {
+      await inflightStart.catch(() => {
       });
     }
     entry.status.state = "stopped";
