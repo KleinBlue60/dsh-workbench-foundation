@@ -1,0 +1,123 @@
+name: Android Iroh Shell Build
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'apps/android-iroh-shell/**'
+      - 'packages/transport-iroh/core/**'
+      - 'packages/transport-iroh/uniffi/**'
+      - '.github/workflows/android-build.yml'
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'apps/android-iroh-shell/**'
+      - 'packages/transport-iroh/core/**'
+      - 'packages/transport-iroh/uniffi/**'
+      - '.github/workflows/android-build.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: android-build-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-android-apk:
+    name: Build arm64-v8a UniFFI .so & Android Debug APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      ANDROID_NDK_VERSION: "27.2.12479018"
+      ANDROID_BUILD_TOOLS_VERSION: "35.0.0"
+      ANDROID_PLATFORM_VERSION: "android-35"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Android SDK & NDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android NDK and platform tools
+        run: |
+          sdkmanager --install \
+            "platforms;${ANDROID_PLATFORM_VERSION}" \
+            "build-tools;${ANDROID_BUILD_TOOLS_VERSION}" \
+            "ndk;${ANDROID_NDK_VERSION}"
+          echo "ANDROID_NDK_HOME=${ANDROID_SDK_ROOT}/ndk/${ANDROID_NDK_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Setup Rust toolchain (aarch64-linux-android)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Install cargo-ndk
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+
+      - name: Run pure-Rust workbench-iroh-core tests
+        run: cargo test --manifest-path packages/transport-iroh/Cargo.toml -p workbench-iroh-core
+
+      - name: Cross-compile libworkbench_iroh_uniffi.so for arm64-v8a
+        run: |
+          mkdir -p apps/android-iroh-shell/app/src/main/jniLibs
+          cargo ndk \
+            --target arm64-v8a \
+            --platform 26 \
+            --output-dir apps/android-iroh-shell/app/src/main/jniLibs \
+            build --release --manifest-path packages/transport-iroh/uniffi/Cargo.toml
+
+      - name: Verify arm64-v8a ELF binary with readelf
+        run: |
+          SO_PATH="apps/android-iroh-shell/app/src/main/jniLibs/arm64-v8a/libworkbench_iroh_uniffi.so"
+          test -f "$SO_PATH"
+          readelf -h "$SO_PATH" | grep -q "AArch64"
+          readelf -d "$SO_PATH" | grep -q "SONAME"
+          ls -lh "$SO_PATH"
+
+      - name: Generate Kotlin UniFFI bindings
+        run: |
+          cargo run --manifest-path packages/transport-iroh/uniffi/Cargo.toml \
+            --bin uniffi-bindgen -- generate \
+            --library apps/android-iroh-shell/app/src/main/jniLibs/arm64-v8a/libworkbench_iroh_uniffi.so \
+            --language kotlin \
+            --out-dir apps/android-iroh-shell/app/src/main/java
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+
+      - name: Build Android Debug APK
+        working-directory: apps/android-iroh-shell
+        run: gradle assembleDebug --no-daemon
+
+      - name: Verify APK ABI & specialUse FGS manifest with aapt2
+        run: |
+          APK_PATH="apps/android-iroh-shell/app/build/outputs/apk/debug/app-debug.apk"
+          test -f "$APK_PATH"
+          AAPT2="${ANDROID_SDK_ROOT}/build-tools/${ANDROID_BUILD_TOOLS_VERSION}/aapt2"
+          "$AAPT2" dump badging "$APK_PATH" | grep -E "package:|native-code:|uses-permission:"
+          unzip -l "$APK_PATH" | grep -q "lib/arm64-v8a/libworkbench_iroh_uniffi.so"
+          "$AAPT2" dump xmltree "$APK_PATH" --file AndroidManifest.xml | grep -q "PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+
+      - name: Upload Android APK & native library artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-iroh-shell-arm64-v8a
+          path: |
+            apps/android-iroh-shell/app/build/outputs/apk/debug/app-debug.apk
+            apps/android-iroh-shell/app/src/main/jniLibs/arm64-v8a/libworkbench_iroh_uniffi.so
+          retention-days: 14

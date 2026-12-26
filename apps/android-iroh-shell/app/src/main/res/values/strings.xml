@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Workbench Tunnel</string>
+    <string name="channel_tunnel_name">Iroh Tunnel</string>
+    <string name="channel_tunnel_desc">Keeps the encrypted loopback tunnel to your workstation alive</string>
+</resources>

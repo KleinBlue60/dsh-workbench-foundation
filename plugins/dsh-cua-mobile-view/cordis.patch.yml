@@ -1,0 +1,8 @@
+- insert:
+    - id: dsh-cua-mobile-view
+      name: '@workbench/dsh-cua-mobile-view'
+      config:
+        apiPrefix: /api/cua-mobile
+        viewPath: /cua-mobile
+        maxFps: 2
+        maxTrajectoryItems: 100

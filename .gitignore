@@ -16,5 +16,9 @@ coverage/
 Thumbs.db
 .devflow/.runtime/
 .soak-runs/
-packages/transport-iroh/native/target/
+packages/transport-iroh/target/
+packages/transport-iroh/uniffi/target/
+apps/android-iroh-shell/.gradle/
+apps/android-iroh-shell/build/
+apps/android-iroh-shell/app/build/
 

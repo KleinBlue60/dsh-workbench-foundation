@@ -4,6 +4,7 @@ import { dirname } from 'node:path'
 
 export const DEFAULT_IROH_ALPN = 'workbench/v2'
 export const TCP_TUNNEL_ALPN = 'workbench/tcp-tunnel/v1'
+export const PAIRING_ALPN = 'workbench/pair/v1'
 
 export interface IrohTicketPayload {
   v: 1

@@ -39,6 +39,17 @@ export interface NativeServerEvent {
   reason?: string
 }
 
+export interface NativePendingPairing {
+  endpointId: string
+  label?: string
+  receivedAtMs: number
+}
+
+export interface NativePathInfo {
+  pathKind: 'direct' | 'relay' | string
+  rttMs: number
+}
+
 export interface NativeClientOptions {
   secretKeyHex: string
   ticket: string
@@ -70,6 +81,8 @@ export interface NativeTunnelClientOptions {
   reconnectMaxDelayMs?: number
   maxReconnectAttempts?: number
   idleTimeoutMs?: number
+  maxConcurrentStreams?: number
+  stopOnForbidden?: boolean
 }
 
 export interface NativeTunnelClientInfo {
@@ -91,11 +104,15 @@ export interface NativeIrohServerInstance {
   allowPeer(endpointId: string): Promise<void>
   revokePeer(endpointId: string): Promise<void>
   listAllowedPeers(): Promise<string[]>
+  openPairingWindow?(token: string, ttlMs?: number): Promise<string>
+  closePairingWindow?(): void
+  listPendingPairings?(): NativePendingPairing[]
+  getConnectionPathInfo?(connId: number): Promise<NativePathInfo | undefined | null>
   setPeerTunnelTarget(endpointId: string, targetPort: number): Promise<void>
   clearPeerTunnelTarget(endpointId: string): Promise<void>
   getPeerTunnelTarget(endpointId: string): Promise<number | undefined | null>
   getActiveTunnelStreamCount(endpointId: string): Promise<number>
-  sendFrame(connId: number, payload: string): Promise<void>
+  sendFrame(connId: number, payload: string, priority?: string): Promise<void>
   closeConnection(connId: number, code: number, reason: string): Promise<void>
   stop(): Promise<void>
 }
@@ -103,7 +120,9 @@ export interface NativeIrohServerInstance {
 export interface NativeIrohClientInstance {
   setEventHandler(onEvent: (event: NativeClientEvent) => void): void
   connect(): Promise<NativeClientInfo>
-  sendFrame(payload: string): Promise<void>
+  sendFrame(payload: string, priority?: string): Promise<void>
+  getPathInfo?(): Promise<NativePathInfo | undefined | null>
+  networkChange?(): Promise<void>
   close(code?: number, reason?: string): Promise<void>
 }
 
@@ -111,6 +130,8 @@ export interface NativeIrohTunnelClientInstance {
   setEventHandler(onEvent: (event: NativeTunnelClientEvent) => void): void
   start(): Promise<NativeTunnelClientInfo>
   isConnected(): Promise<boolean>
+  getPathInfo?(): Promise<NativePathInfo | undefined | null>
+  networkChange?(): Promise<void>
   stop(): Promise<void>
 }
 

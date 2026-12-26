@@ -1,0 +1,4 @@
+[workspace]
+members = ["core", "native"]
+exclude = ["uniffi"]
+resolver = "2"
