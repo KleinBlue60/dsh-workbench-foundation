@@ -5,6 +5,7 @@ import {
   verifyAgentTokenHeader,
 } from './agent-bridge-auth.js'
 import { HarnessPool } from './harness-pool.js'
+import { handleAttachmentRoute, type DshAttachmentsLike } from './http-routes-attachments.js'
 import { handleControlPlaneRoute } from './http-routes-control.js'
 import { handlePipelineRoute } from './http-routes-pipeline.js'
 import { handleSlice3Route } from './http-routes-slice3.js'
@@ -12,6 +13,11 @@ import { MemoryOutboxWorker } from './memory-outbox-worker.js'
 import { PreviewManager } from './preview-manager.js'
 import { parseEventCursor, type TaskBoardEventBus } from './sse-bus.js'
 import type { TaskBoardStore } from './store.js'
+import {
+  cleanupCancelledTaskAttachments,
+  linkAttachmentsToMessage,
+  listTaskAttachments,
+} from './store-attachments.js'
 import { enqueueFinalArchive } from './store-slice2.js'
 import {
   BoardDomainError,
@@ -288,6 +294,7 @@ export function createTaskBoardHttpHandler(deps: {
   outboxWorker?: MemoryOutboxWorker
   previewManager?: PreviewManager
   dshHome?: string
+  getAttachmentsService?: () => DshAttachmentsLike | undefined
   getOrchestrator?: () => { getStatus: () => unknown; retryTask: (taskId: string) => { scheduled: boolean; reason: string } } | null
 }): (req: IncomingMessage, res: ServerResponse, peer?: unknown) => Promise<void> {
   const prefix = normalizeApiPrefix(deps.apiPrefix)
@@ -456,6 +463,9 @@ export function createTaskBoardHttpHandler(deps: {
         const cascadeAction =
           url.searchParams.get('cascadeAction') === 'cancel_active' ? 'cancel_active' : undefined
         const result = deps.store.removeProject(projectId, { cascadeAction })
+        for (const cancelledId of result.cancelledTaskIds) {
+          cleanupCancelledTaskAttachments(deps.store, cancelledId, deps.dshHome)
+        }
         sendJson(res, 200, { ok: true, ...result })
         return
       }
@@ -500,6 +510,23 @@ export function createTaskBoardHttpHandler(deps: {
         return
       }
 
+      // ── Attachments (streaming binary upload & authenticated download; bypasses JSON cap) ──
+      const handledAttachment = await handleAttachmentRoute(
+        {
+          store: deps.store,
+          dshHome: deps.dshHome,
+          getAttachmentsService: deps.getAttachmentsService,
+          safeDecodeParam,
+          sendJson,
+        },
+        method,
+        subPath,
+        url,
+        req,
+        res,
+      )
+      if (handledAttachment) return
+
       const taskMatch = /^\/tasks\/([^/]+)(?:\/([^/]+))?$/.exec(subPath)
       if (taskMatch?.[1]) {
         const taskId = safeDecodeParam(taskMatch[1])
@@ -516,6 +543,7 @@ export function createTaskBoardHttpHandler(deps: {
             task,
             messages: deps.store.listMessages(taskId),
             runs: deps.store.listRuns(taskId),
+            attachments: listTaskAttachments(deps.store, taskId),
           })
           return
         }
@@ -598,6 +626,7 @@ export function createTaskBoardHttpHandler(deps: {
             taskId,
             typeof body.reason === 'string' ? body.reason : undefined,
           )
+          cleanupCancelledTaskAttachments(deps.store, task.id, deps.dshHome)
           enqueueFinalArchive(deps.store, task.id)
           outboxWorker.nudge()
           sendJson(res, 200, { ok: true, task })
@@ -634,6 +663,7 @@ export function createTaskBoardHttpHandler(deps: {
             content: String(body.content ?? ''),
             attachments: asStringArray(body.attachments),
           })
+          linkAttachmentsToMessage(deps.store, taskId, message.id, message.attachments)
           sendJson(res, 201, { ok: true, message })
           return
         }

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import { assertDistinctReviewSession, assertSpecVersionFence, isTaskActive } from './state-machine.js'
+import { supersedeApprovalsTx } from './store-approvals.js'
 import {
   assertNonEmptyString,
   decodeEventRow,
@@ -555,6 +556,7 @@ export function removeProjectTx(
        SET status = 'failed', summary = COALESCE(summary, 'Project removed'), finished_at = ?
        WHERE task_id = ? AND status = 'running';`,
     ).run(ts, active.id)
+    supersedeApprovalsTx(db, { taskId: active.id, reason: 'project_removed', nowMs: ts })
     cancelledTaskIds.push(active.id)
     emit({
       type: 'task.cancelled',

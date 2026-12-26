@@ -285,3 +285,26 @@ export interface EvidenceBundleManifest {
   rootSha256: string
   generatedAt: number
 }
+
+export type TaskAttachmentState = 'staged' | 'linked' | 'deleted'
+
+export interface TaskAttachmentRecord {
+  id: string
+  taskId: string
+  messageId: string | null
+  originalName: string
+  storedRelPath: string
+  thumbRelPath: string | null
+  mimeType: string
+  sizeBytes: number
+  width: number | null
+  height: number | null
+  sha256: string
+  state: TaskAttachmentState
+  createdAt: number
+  expiresAt: number | null
+}
+
+export type ResolvedMessageAttachment =
+  | { kind: 'attachment'; id: string; attachment: TaskAttachmentRecord }
+  | { kind: 'legacy'; name: string }

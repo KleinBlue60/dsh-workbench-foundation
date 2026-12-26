@@ -40,7 +40,7 @@ __export(index_exports, {
   name: () => name
 });
 module.exports = __toCommonJS(index_exports);
-var import_react14 = __toESM(require("react"), 1);
+var import_react17 = __toESM(require("react"), 1);
 
 // src/client/components/icons.tsx
 var import_react = __toESM(require("react"), 1);
@@ -358,7 +358,7 @@ function AvatarSquare({
 }
 
 // src/client/components/task-board-app.tsx
-var import_react13 = __toESM(require("react"), 1);
+var import_react16 = __toESM(require("react"), 1);
 
 // src/client/use-task-board.ts
 var import_react3 = require("react");
@@ -602,6 +602,48 @@ function createTaskBoardApi(apiPrefix = DEFAULT_PREFIX) {
       `/tasks/${encodeURIComponent(taskId)}/messages`,
       { method: "POST", body: JSON.stringify(input) }
     ),
+    listAttachments: (taskId) => requestJson(
+      p,
+      `/tasks/${encodeURIComponent(taskId)}/attachments`
+    ),
+    uploadAttachment: async (taskId, file) => {
+      const resp = await fetch(`${p}/tasks/${encodeURIComponent(taskId)}/attachments`, {
+        method: "POST",
+        credentials: "same-origin",
+        headers: {
+          Accept: "application/json",
+          "Content-Type": "application/octet-stream",
+          "X-File-Name": encodeURIComponent(file.name || "attachment"),
+          "X-File-Mime": file.type || "application/octet-stream"
+        },
+        body: file
+      });
+      const text = await resp.text();
+      let parsed = {};
+      if (text) {
+        try {
+          parsed = JSON.parse(text);
+        } catch {
+          parsed = { error: text };
+        }
+      }
+      if (!resp.ok || parsed.ok === false) {
+        const msg = typeof parsed.error === "string" && parsed.error ? parsed.error : `\u4E0A\u4F20\u5931\u8D25 (${resp.status})`;
+        throw new ApiClientError(
+          msg,
+          resp.status,
+          typeof parsed.code === "string" ? parsed.code : void 0,
+          parsed.details && typeof parsed.details === "object" ? parsed.details : void 0
+        );
+      }
+      return parsed;
+    },
+    deleteAttachment: (taskId, attId) => requestJson(
+      p,
+      `/tasks/${encodeURIComponent(taskId)}/attachments/${encodeURIComponent(attId)}`,
+      { method: "DELETE" }
+    ),
+    getAttachmentUrl: (taskId, attId, variant = "raw") => `${p}/tasks/${encodeURIComponent(taskId)}/attachments/${encodeURIComponent(attId)}?variant=${variant}`,
     evaluateGate: (taskId, input = {}) => requestJson(p, `/tasks/${encodeURIComponent(taskId)}/gate/evaluate`, {
       method: "POST",
       body: JSON.stringify(input)
@@ -1482,6 +1524,43 @@ function useTaskBoardActions(d) {
       return false;
     }
   }, [api, d, guardOnline, reportError, showToast]);
+  const uploadTaskAttachment = (0, import_react2.useCallback)(
+    async (taskId, file) => {
+      if (!guardOnline()) return { error: "\u5F53\u524D\u65AD\u7F51\uFF0C\u65E0\u6CD5\u4E0A\u4F20\u9644\u4EF6", code: "OFFLINE" };
+      try {
+        const res = await api.uploadAttachment(taskId, file);
+        d.setAttachmentsByTask((prev) => {
+          const cur = prev[taskId] ?? [];
+          if (cur.some((a) => a.id === res.attachment.id)) return prev;
+          return { ...prev, [taskId]: [...cur, res.attachment] };
+        });
+        return { attachment: res.attachment };
+      } catch (err) {
+        const msg = err instanceof ApiClientError ? err.message : "\u9644\u4EF6\u4E0A\u4F20\u5931\u8D25";
+        const code = err instanceof ApiClientError ? err.code : void 0;
+        showToast(code ? `${code}: ${msg}` : msg, "danger");
+        return { error: msg, code };
+      }
+    },
+    [api, d, guardOnline, showToast]
+  );
+  const deleteTaskAttachment = (0, import_react2.useCallback)(
+    async (taskId, attId) => {
+      if (!guardOnline()) return false;
+      try {
+        await api.deleteAttachment(taskId, attId);
+        d.setAttachmentsByTask((prev) => ({
+          ...prev,
+          [taskId]: (prev[taskId] ?? []).filter((a) => a.id !== attId)
+        }));
+        return true;
+      } catch (err) {
+        reportError(err, "\u5220\u9664\u9644\u4EF6\u5931\u8D25");
+        return false;
+      }
+    },
+    [api, d, guardOnline, reportError]
+  );
   return {
     createTask,
     bindProject,
@@ -1495,6 +1574,8 @@ function useTaskBoardActions(d) {
     reassignTask,
     cancelTask,
     sendTaskMessage,
+    uploadTaskAttachment,
+    deleteTaskAttachment,
     resolveSpecPrompt,
     submitTestingVerdict,
     finalizeTask,
@@ -1524,6 +1605,8 @@ var BOARD_SSE_EVENT_TYPE_MAP = {
   "task.reassigned": true,
   "task.cancelled": true,
   "task.message_added": true,
+  "task.attachment_added": true,
+  "task.attachment_deleted": true,
   "task.run_registered": true,
   "task.run_completed": true,
   "task.run_rejected_stale_spec": true,
@@ -1577,6 +1660,7 @@ function useTaskBoard(apiPrefix = "/api/task-board", onJumpToDshSession) {
   const [messagesByTask, setMessagesByTask] = (0, import_react3.useState)(
     initialCache?.messagesByTask ?? {}
   );
+  const [attachmentsByTask, setAttachmentsByTask] = (0, import_react3.useState)({});
   const [runsByTask, setRunsByTask] = (0, import_react3.useState)(
     initialCache?.runsByTask ?? {}
   );
@@ -1718,6 +1802,9 @@ function useTaskBoard(apiPrefix = "/api/task-board", onJumpToDshSession) {
         setTasks((prev) => upsertById(prev, detail.task, true));
         setMessagesByTask((prev) => ({ ...prev, [taskId]: detail.messages }));
         setRunsByTask((prev) => ({ ...prev, [taskId]: detail.runs }));
+        if (Array.isArray(detail.attachments)) {
+          setAttachmentsByTask((prev) => ({ ...prev, [taskId]: detail.attachments }));
+        }
         setSubstepsByTask((prev) => ({ ...prev, [taskId]: subRes.substeps }));
       } catch {
       }
@@ -1762,6 +1849,22 @@ function useTaskBoard(apiPrefix = "/api/task-board", onJumpToDshSession) {
           if (cur.some((m) => m.id === incoming.id)) return prev;
           return { ...prev, [ev.taskId]: [...cur, incoming] };
         });
+        return;
+      }
+      if (ev.type === "task.attachment_added" && ev.taskId && ev.payload.attachment) {
+        const att = ev.payload.attachment;
+        setAttachmentsByTask((prev) => ({
+          ...prev,
+          [ev.taskId]: upsertById(prev[ev.taskId] ?? [], att)
+        }));
+        return;
+      }
+      if (ev.type === "task.attachment_deleted" && ev.taskId) {
+        const removedId = typeof ev.payload.attachmentId === "string" ? ev.payload.attachmentId : null;
+        setAttachmentsByTask((prev) => ({
+          ...prev,
+          [ev.taskId]: removedId ? (prev[ev.taskId] ?? []).filter((a) => a.id !== removedId) : []
+        }));
         return;
       }
       if (ev.type === "node.upserted" && ev.payload.node) {
@@ -1988,6 +2091,7 @@ function useTaskBoard(apiPrefix = "/api/task-board", onJumpToDshSession) {
     setProjects,
     setTasks,
     setMessagesByTask,
+    setAttachmentsByTask,
     setGatesByTask,
     setOfflineQueue,
     setSpecPromptsByTask,
@@ -2016,6 +2120,7 @@ function useTaskBoard(apiPrefix = "/api/task-board", onJumpToDshSession) {
     outbox,
     pendingCleanups,
     messagesByTask,
+    attachmentsByTask,
     runsByTask,
     substepsByTask,
     gatesByTask,
@@ -2039,58 +2144,206 @@ function useTaskBoard(apiPrefix = "/api/task-board", onJumpToDshSession) {
 }
 
 // src/client/components/desktop-board.tsx
-var import_react9 = __toESM(require("react"), 1);
+var import_react12 = __toESM(require("react"), 1);
 
 // src/client/components/desktop-drawer.tsx
-var import_react6 = __toESM(require("react"), 1);
+var import_react9 = __toESM(require("react"), 1);
+
+// src/client/components/attachment-uploader.tsx
+var import_react4 = __toESM(require("react"), 1);
+var MAX_CLIENT_FILE_BYTES = 10 * 1024 * 1024;
+function formatBytes(bytes) {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+function IconClip() {
+  return /* @__PURE__ */ import_react4.default.createElement("svg", { width: "13", height: "13", viewBox: "0 0 16 16", fill: "none", stroke: "currentColor", strokeWidth: "1.6", strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": "true" }, /* @__PURE__ */ import_react4.default.createElement("path", { d: "M13.5 7.2 7.4 13.3a3.2 3.2 0 0 1-4.5-4.5L9.3 2.4a2.1 2.1 0 1 1 3 3L6.1 11.6a1 1 0 0 1-1.5-1.5l5.4-5.4" }));
+}
+function IconCamera() {
+  return /* @__PURE__ */ import_react4.default.createElement("svg", { width: "13", height: "13", viewBox: "0 0 16 16", fill: "none", stroke: "currentColor", strokeWidth: "1.6", strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": "true" }, /* @__PURE__ */ import_react4.default.createElement("path", { d: "M2.2 5.2A1.5 1.5 0 0 1 3.7 3.7h1.4l1-1.4h3.8l1 1.4h1.4a1.5 1.5 0 0 1 1.5 1.5v6.6a1.5 1.5 0 0 1-1.5 1.5H3.7a1.5 1.5 0 0 1-1.5-1.5V5.2Z" }), /* @__PURE__ */ import_react4.default.createElement("circle", { cx: "8", cy: "8.4", r: "2.3" }));
+}
+function AttachmentUploader({
+  api,
+  taskId,
+  attachments = [],
+  selectedIds,
+  pendingFiles = [],
+  disabled = false,
+  compact = false,
+  showCamera = true,
+  onUploadFile,
+  onRemoveAttachment,
+  onPendingFilesChange
+}) {
+  const [uploadingName, setUploadingName] = (0, import_react4.useState)(null);
+  const [inlineError, setInlineError] = (0, import_react4.useState)(null);
+  const visibleAttachments = selectedIds ? attachments.filter((a) => selectedIds.includes(a.id)) : attachments;
+  const handleFiles = async (fileList, inputEl) => {
+    if (!fileList || fileList.length === 0) return;
+    const files = Array.from(fileList);
+    inputEl.value = "";
+    setInlineError(null);
+    if (!taskId && onPendingFilesChange) {
+      const accepted = [];
+      for (const f of files) {
+        if (f.size > MAX_CLIENT_FILE_BYTES) {
+          setInlineError(`ATTACHMENT_TOO_LARGE: \u300C${f.name}\u300D\u8D85\u8FC7 10 MiB \u4E0A\u9650`);
+          continue;
+        }
+        accepted.push(f);
+      }
+      if (accepted.length > 0) {
+        onPendingFilesChange([...pendingFiles, ...accepted].slice(0, 20));
+      }
+      return;
+    }
+    if (!onUploadFile) return;
+    for (const file of files) {
+      if (file.size > MAX_CLIENT_FILE_BYTES) {
+        setInlineError(`ATTACHMENT_TOO_LARGE: \u300C${file.name}\u300D\u8D85\u8FC7 10 MiB \u4E0A\u9650`);
+        continue;
+      }
+      setUploadingName(file.name);
+      const res = await onUploadFile(file);
+      if (res.error) {
+        setInlineError(res.code ? `${res.code}: ${res.error}` : res.error);
+      }
+    }
+    setUploadingName(null);
+  };
+  return /* @__PURE__ */ import_react4.default.createElement("div", { className: `tb-att-uploader${compact ? " is-compact" : ""}` }, /* @__PURE__ */ import_react4.default.createElement("div", { className: "tb-att-bar" }, /* @__PURE__ */ import_react4.default.createElement("label", { className: `tb-btn tb-btn-sm tb-btn-file${disabled || uploadingName ? " is-disabled" : ""}` }, /* @__PURE__ */ import_react4.default.createElement(IconClip, null), /* @__PURE__ */ import_react4.default.createElement("span", null, uploadingName ? `\u4E0A\u4F20\u4E2D ${uploadingName.slice(0, 14)}\u2026` : compact ? "\u9644\u4EF6" : "\u4E0A\u4F20\u56FE\u7247/\u6587\u672C"), /* @__PURE__ */ import_react4.default.createElement(
+    "input",
+    {
+      type: "file",
+      accept: "image/png,image/jpeg,image/webp,image/gif,text/plain,.txt,.log,.md",
+      multiple: true,
+      disabled: disabled || Boolean(uploadingName),
+      onChange: (e) => void handleFiles(e.target.files, e.currentTarget)
+    }
+  )), showCamera ? /* @__PURE__ */ import_react4.default.createElement("label", { className: `tb-btn tb-btn-sm tb-btn-file${disabled || uploadingName ? " is-disabled" : ""}` }, /* @__PURE__ */ import_react4.default.createElement(IconCamera, null), /* @__PURE__ */ import_react4.default.createElement("span", null, "\u62CD\u7167"), /* @__PURE__ */ import_react4.default.createElement(
+    "input",
+    {
+      type: "file",
+      accept: "image/*",
+      capture: "environment",
+      disabled: disabled || Boolean(uploadingName),
+      onChange: (e) => void handleFiles(e.target.files, e.currentTarget)
+    }
+  )) : null), inlineError ? /* @__PURE__ */ import_react4.default.createElement("div", { className: "tb-att-err", role: "alert" }, /* @__PURE__ */ import_react4.default.createElement("span", null, inlineError), /* @__PURE__ */ import_react4.default.createElement(
+    "button",
+    {
+      type: "button",
+      className: "tb-att-err-x",
+      "aria-label": "\u5173\u95ED\u9519\u8BEF\u63D0\u793A",
+      onClick: () => setInlineError(null)
+    },
+    "\xD7"
+  )) : null, taskId && visibleAttachments.length > 0 ? /* @__PURE__ */ import_react4.default.createElement("div", { className: "tb-att-gallery" }, visibleAttachments.map((att) => {
+    const isImage = att.mimeType.startsWith("image/");
+    const thumbUrl = api.getAttachmentUrl(taskId, att.id, "thumb");
+    const rawUrl = api.getAttachmentUrl(taskId, att.id, "raw");
+    return /* @__PURE__ */ import_react4.default.createElement("div", { key: att.id, className: "tb-att-item" }, isImage ? /* @__PURE__ */ import_react4.default.createElement(
+      "a",
+      {
+        href: rawUrl,
+        target: "_blank",
+        rel: "noopener noreferrer",
+        className: "tb-att-thumb-link",
+        title: `${att.originalName} (${formatBytes(att.sizeBytes)})`
+      },
+      /* @__PURE__ */ import_react4.default.createElement("img", { src: thumbUrl, alt: att.originalName, className: "tb-att-thumb", loading: "lazy" })
+    ) : /* @__PURE__ */ import_react4.default.createElement(
+      "a",
+      {
+        href: rawUrl,
+        target: "_blank",
+        rel: "noopener noreferrer",
+        className: "tb-att-file-link",
+        title: att.originalName
+      },
+      /* @__PURE__ */ import_react4.default.createElement("span", { className: "tb-att-file-name" }, att.originalName),
+      /* @__PURE__ */ import_react4.default.createElement("span", { className: "tb-att-file-sz" }, formatBytes(att.sizeBytes))
+    ), onRemoveAttachment && att.state === "staged" ? /* @__PURE__ */ import_react4.default.createElement(
+      "button",
+      {
+        type: "button",
+        className: "tb-att-rm",
+        "aria-label": `\u79FB\u9664 ${att.originalName}`,
+        onClick: () => void onRemoveAttachment(att.id)
+      },
+      "\xD7"
+    ) : null);
+  })) : null, !taskId && pendingFiles.length > 0 ? /* @__PURE__ */ import_react4.default.createElement("div", { className: "tb-file-chips" }, pendingFiles.map((file, idx) => /* @__PURE__ */ import_react4.default.createElement("span", { key: `${file.name}_${file.size}_${idx}`, className: "tb-attach" }, file.name, " (", formatBytes(file.size), ")", " ", onPendingFilesChange ? /* @__PURE__ */ import_react4.default.createElement(
+    "button",
+    {
+      type: "button",
+      onClick: () => onPendingFilesChange(pendingFiles.filter((_, i) => i !== idx))
+    },
+    "\xD7"
+  ) : null))) : null);
+}
 
 // src/client/components/chat-stream.tsx
-var import_react4 = __toESM(require("react"), 1);
+var import_react5 = __toESM(require("react"), 1);
 function ChatStream({
   task,
+  api,
   messages,
+  attachments = [],
   offlineMessages,
   specPrompts,
   nodes,
   nodesById,
   connectionState,
   compact = false,
+  onUploadAttachment,
+  onDeleteAttachment,
   onSend,
   onResolveSpecPrompt,
   onOpenSession,
   onCreateTaskFromText,
   onToast
 }) {
-  const [draft, setDraft] = (0, import_react4.useState)("");
-  const [mentionOpen, setMentionOpen] = (0, import_react4.useState)(false);
-  const [selectedTargets, setSelectedTargets] = (0, import_react4.useState)([]);
-  const [replyTo, setReplyTo] = (0, import_react4.useState)(null);
-  const [expandedIds, setExpandedIds] = (0, import_react4.useState)({});
-  const [menu, setMenu] = (0, import_react4.useState)(null);
-  const [multiMode, setMultiMode] = (0, import_react4.useState)(false);
-  const [multiSelected, setMultiSelected] = (0, import_react4.useState)({});
-  const [speakingId, setSpeakingId] = (0, import_react4.useState)(null);
-  const [sending, setSending] = (0, import_react4.useState)(false);
-  const composingRef = (0, import_react4.useRef)(false);
-  const longPressRef = (0, import_react4.useRef)(null);
-  const feedRef = (0, import_react4.useRef)(null);
-  const rootRef = (0, import_react4.useRef)(null);
-  const msgById = (0, import_react4.useMemo)(() => {
+  const [draft, setDraft] = (0, import_react5.useState)("");
+  const [mentionOpen, setMentionOpen] = (0, import_react5.useState)(false);
+  const [selectedTargets, setSelectedTargets] = (0, import_react5.useState)([]);
+  const [stagedAttIds, setStagedAttIds] = (0, import_react5.useState)([]);
+  const [showAttachTray, setShowAttachTray] = (0, import_react5.useState)(false);
+  const [replyTo, setReplyTo] = (0, import_react5.useState)(null);
+  const [expandedIds, setExpandedIds] = (0, import_react5.useState)({});
+  const [menu, setMenu] = (0, import_react5.useState)(null);
+  const [multiMode, setMultiMode] = (0, import_react5.useState)(false);
+  const [multiSelected, setMultiSelected] = (0, import_react5.useState)({});
+  const [speakingId, setSpeakingId] = (0, import_react5.useState)(null);
+  const [sending, setSending] = (0, import_react5.useState)(false);
+  const composingRef = (0, import_react5.useRef)(false);
+  const longPressRef = (0, import_react5.useRef)(null);
+  const feedRef = (0, import_react5.useRef)(null);
+  const rootRef = (0, import_react5.useRef)(null);
+  const msgById = (0, import_react5.useMemo)(() => {
     const map = {};
     for (const m of messages) map[m.id] = m;
     return map;
   }, [messages]);
-  (0, import_react4.useEffect)(() => {
+  const attById = (0, import_react5.useMemo)(() => {
+    const map = {};
+    for (const a of attachments) map[a.id] = a;
+    return map;
+  }, [attachments]);
+  (0, import_react5.useEffect)(() => {
     const el = feedRef.current;
     if (el) el.scrollTop = el.scrollHeight;
   }, [messages.length, offlineMessages.length, specPrompts.length, task.id]);
-  (0, import_react4.useEffect)(() => {
+  (0, import_react5.useEffect)(() => {
     setMenu(null);
     setMultiMode(false);
     setMultiSelected({});
     setReplyTo(null);
+    setStagedAttIds([]);
+    setShowAttachTray(false);
   }, [task.id]);
-  const mentionCandidates = (0, import_react4.useMemo)(
+  const mentionCandidates = (0, import_react5.useMemo)(
     () => [
       { id: "all", name: "\u6240\u6709\u4EBA", role: "\u5E7F\u64AD\u7ED9\u672C\u4EFB\u52A1\u5168\u90E8\u534F\u4F5C\u8282\u70B9" },
       ...nodes.map((n) => ({
@@ -2116,17 +2369,19 @@ function ChatStream({
   };
   const submitDraft = async () => {
     const trimmed = draft.trim();
-    if (!trimmed || sending) return;
+    if (!trimmed && stagedAttIds.length === 0 || sending) return;
     setSending(true);
     try {
-      const ok = await onSend(trimmed, {
+      const ok = await onSend(trimmed || `[\u9644\u4EF6 \xD7${stagedAttIds.length}]`, {
         targetRecipients: selectedTargets,
         replyToMessageId: replyTo?.id ?? null,
-        attachments: []
+        attachments: stagedAttIds
       });
       if (ok) {
         setDraft("");
         setSelectedTargets([]);
+        setStagedAttIds([]);
+        setShowAttachTray(false);
         setReplyTo(null);
         setMentionOpen(false);
       }
@@ -2166,19 +2421,30 @@ function ChatStream({
   };
   const copyText = async (text) => {
     try {
-      await navigator.clipboard.writeText(text);
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        await navigator.clipboard.writeText(text);
+      } else {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand("copy");
+        document.body.removeChild(ta);
+      }
       onToast("\u5DF2\u590D\u5236\u5185\u5BB9", "ok");
     } catch {
       onToast("\u590D\u5236\u5931\u8D25\uFF0C\u8BF7\u624B\u52A8\u9009\u4E2D", "warn");
     }
   };
-  const selectedMultiMessages = (0, import_react4.useMemo)(
+  const selectedMultiMessages = (0, import_react5.useMemo)(
     () => messages.filter((m) => multiSelected[m.id]),
     [messages, multiSelected]
   );
   const renderMessageRow = (msg) => {
     if (msg.senderKind === "system") {
-      return /* @__PURE__ */ import_react4.default.createElement("div", { key: msg.id, className: "tb-chat-sys" }, msg.content, " \xB7 ", formatShortTime(msg.createdAt));
+      return /* @__PURE__ */ import_react5.default.createElement("div", { key: msg.id, className: "tb-chat-sys" }, msg.content, " \xB7 ", formatShortTime(msg.createdAt));
     }
     const isMe = msg.senderKind === "human";
     const avatar = mapSessionAvatar(msg.senderKind, msg.senderId, msg.senderSessionId, nodesById);
@@ -2187,22 +2453,22 @@ function ChatStream({
     const quoted = msg.replyToMessageId ? msgById[msg.replyToMessageId] : void 0;
     const targetLabel = msg.targetRecipients.length > 0 ? msg.targetRecipients.map((id) => id === "all" ? "@\u6240\u6709\u4EBA" : `@${nodesById[id]?.displayName ?? id}`).join(" ") : "";
     const isChecked = Boolean(multiSelected[msg.id]);
-    return /* @__PURE__ */ import_react4.default.createElement(
+    return /* @__PURE__ */ import_react5.default.createElement(
       "div",
       {
         key: msg.id,
         className: `tb-msg-row-wrap${multiMode ? " is-selectable" : ""}`,
         onClick: multiMode ? () => setMultiSelected((prev) => ({ ...prev, [msg.id]: !prev[msg.id] })) : void 0
       },
-      multiMode ? /* @__PURE__ */ import_react4.default.createElement("span", { className: `tb-multi-chk${isChecked ? " checked" : ""}` }, isChecked ? /* @__PURE__ */ import_react4.default.createElement(CheckSvg, null) : null) : null,
-      /* @__PURE__ */ import_react4.default.createElement("div", { className: `tb-msg${isMe ? " me" : ""}`, "data-msg-id": msg.id }, /* @__PURE__ */ import_react4.default.createElement(
+      multiMode ? /* @__PURE__ */ import_react5.default.createElement("span", { className: `tb-multi-chk${isChecked ? " checked" : ""}` }, isChecked ? /* @__PURE__ */ import_react5.default.createElement(CheckSvg, null) : null) : null,
+      /* @__PURE__ */ import_react5.default.createElement("div", { className: `tb-msg${isMe ? " me" : ""}`, "data-msg-id": msg.id }, /* @__PURE__ */ import_react5.default.createElement(
         AvatarSquare,
         {
           info: avatar,
           clickable: !isMe,
           onClick: () => onOpenSession(msg.senderSessionId ?? null)
         }
-      ), /* @__PURE__ */ import_react4.default.createElement("div", { className: "tb-msg-col" }, !isMe ? /* @__PURE__ */ import_react4.default.createElement("span", { className: "tb-msg-name" }, avatar.label, msg.senderSessionId ? ` \xB7 #${msg.senderSessionId.slice(-6)}` : "", " \xB7", " ", formatShortTime(msg.createdAt)) : null, /* @__PURE__ */ import_react4.default.createElement("div", { className: "tb-bubble-wrap" }, /* @__PURE__ */ import_react4.default.createElement(
+      ), /* @__PURE__ */ import_react5.default.createElement("div", { className: "tb-msg-col" }, !isMe ? /* @__PURE__ */ import_react5.default.createElement("span", { className: "tb-msg-name" }, avatar.label, msg.senderSessionId ? ` \xB7 #${msg.senderSessionId.slice(-6)}` : "", " \xB7", " ", formatShortTime(msg.createdAt)) : null, /* @__PURE__ */ import_react5.default.createElement("div", { className: "tb-bubble-wrap" }, /* @__PURE__ */ import_react5.default.createElement(
         "div",
         {
           className: "tb-bubble",
@@ -2231,8 +2497,8 @@ function ChatStream({
             }
           }
         },
-        summary ? /* @__PURE__ */ import_react4.default.createElement("div", { className: "tb-msg-sum" }, summary) : null,
-        /* @__PURE__ */ import_react4.default.createElement(
+        summary ? /* @__PURE__ */ import_react5.default.createElement("div", { className: "tb-msg-sum" }, summary) : null,
+        /* @__PURE__ */ import_react5.default.createElement(
           "div",
           {
             className: `tb-msg-detail${isLong && !expanded ? " clamped" : ""}`,
@@ -2240,8 +2506,46 @@ function ChatStream({
           },
           detail
         ),
-        msg.attachments.length > 0 ? /* @__PURE__ */ import_react4.default.createElement("div", { className: "tb-file-chips", style: { marginTop: 6 } }, msg.attachments.map((att, idx) => /* @__PURE__ */ import_react4.default.createElement("span", { key: `${msg.id}_a_${idx}`, className: "tb-attach" }, att))) : null,
-        isLong ? /* @__PURE__ */ import_react4.default.createElement("div", { className: "tb-bubble-foot" }, /* @__PURE__ */ import_react4.default.createElement(
+        msg.attachments.length > 0 ? /* @__PURE__ */ import_react5.default.createElement("div", { className: "tb-att-gallery", style: { marginTop: 6 } }, msg.attachments.map((attRef, idx) => {
+          const rec = attById[attRef];
+          if (rec && rec.mimeType.startsWith("image/")) {
+            return /* @__PURE__ */ import_react5.default.createElement(
+              "a",
+              {
+                key: `${msg.id}_a_${idx}`,
+                href: api.getAttachmentUrl(task.id, rec.id, "raw"),
+                target: "_blank",
+                rel: "noopener noreferrer",
+                className: "tb-att-thumb-link",
+                title: rec.originalName
+              },
+              /* @__PURE__ */ import_react5.default.createElement(
+                "img",
+                {
+                  src: api.getAttachmentUrl(task.id, rec.id, "thumb"),
+                  alt: rec.originalName,
+                  className: "tb-att-thumb",
+                  loading: "lazy"
+                }
+              )
+            );
+          }
+          if (rec) {
+            return /* @__PURE__ */ import_react5.default.createElement(
+              "a",
+              {
+                key: `${msg.id}_a_${idx}`,
+                href: api.getAttachmentUrl(task.id, rec.id, "raw"),
+                target: "_blank",
+                rel: "noopener noreferrer",
+                className: "tb-attach"
+              },
+              rec.originalName
+            );
+          }
+          return /* @__PURE__ */ import_react5.default.createElement("span", { key: `${msg.id}_a_${idx}`, className: "tb-attach" }, attRef);
+        })) : null,
+        isLong ? /* @__PURE__ */ import_react5.default.createElement("div", { className: "tb-bubble-foot" }, /* @__PURE__ */ import_react5.default.createElement(
           "button",
           {
             type: "button",
@@ -2253,7 +2557,7 @@ function ChatStream({
           },
           expanded ? "\u6536\u8D77" : "\u5C55\u5F00\u5168\u6587"
         )) : null
-      ), !multiMode ? /* @__PURE__ */ import_react4.default.createElement(
+      ), !multiMode ? /* @__PURE__ */ import_react5.default.createElement(
         "button",
         {
           type: "button",
@@ -2264,17 +2568,17 @@ function ChatStream({
             openMenuAt(msg, e.clientX, e.clientY);
           }
         },
-        /* @__PURE__ */ import_react4.default.createElement(IconMore, { size: 13 })
-      ) : null), quoted ? /* @__PURE__ */ import_react4.default.createElement("div", { className: "tb-quote-ref" }, /* @__PURE__ */ import_react4.default.createElement("strong", null, quoted.senderKind === "human" ? "\u6211" : nodesById[quoted.senderId]?.displayName ?? quoted.senderId, "\uFF1A"), /* @__PURE__ */ import_react4.default.createElement("span", null, quoted.content)) : null, isMe ? /* @__PURE__ */ import_react4.default.createElement("span", { className: "tb-msg-route" }, targetLabel ? `${targetLabel} \xB7 ` : "", formatShortTime(msg.createdAt)) : null))
+        /* @__PURE__ */ import_react5.default.createElement(IconMore, { size: 13 })
+      ) : null), quoted ? /* @__PURE__ */ import_react5.default.createElement("div", { className: "tb-quote-ref" }, /* @__PURE__ */ import_react5.default.createElement("strong", null, quoted.senderKind === "human" ? "\u6211" : nodesById[quoted.senderId]?.displayName ?? quoted.senderId, "\uFF1A"), /* @__PURE__ */ import_react5.default.createElement("span", null, quoted.content)) : null, isMe ? /* @__PURE__ */ import_react5.default.createElement("span", { className: "tb-msg-route" }, targetLabel ? `${targetLabel} \xB7 ` : "", formatShortTime(msg.createdAt)) : null))
     );
   };
-  return /* @__PURE__ */ import_react4.default.createElement(
+  return /* @__PURE__ */ import_react5.default.createElement(
     "div",
     {
       ref: rootRef,
       className: compact ? "tb-drawer-chat tb-m-wx-menu-host" : "tb-m-view tb-m-wx-menu-host"
     },
-    multiMode ? /* @__PURE__ */ import_react4.default.createElement("div", { className: "tb-multi-strip" }, /* @__PURE__ */ import_react4.default.createElement("span", null, "\u5DF2\u9009 ", selectedMultiMessages.length, " \u6761"), /* @__PURE__ */ import_react4.default.createElement(
+    multiMode ? /* @__PURE__ */ import_react5.default.createElement("div", { className: "tb-multi-strip" }, /* @__PURE__ */ import_react5.default.createElement("span", null, "\u5DF2\u9009 ", selectedMultiMessages.length, " \u6761"), /* @__PURE__ */ import_react5.default.createElement(
       "button",
       {
         type: "button",
@@ -2286,14 +2590,14 @@ function ChatStream({
       },
       "\u53D6\u6D88"
     )) : null,
-    /* @__PURE__ */ import_react4.default.createElement("div", { ref: feedRef, className: "tb-room-feed" }, messages.length === 0 && offlineMessages.length === 0 ? /* @__PURE__ */ import_react4.default.createElement("div", { className: "tb-chat-hint" }, "\u6682\u65E0\u534F\u4F5C\u5BF9\u8BDD\uFF0C\u53D1\u53E5\u8BDD\u6216 @\u534F\u4F5C\u8282\u70B9 \u5F00\u59CB\u6C9F\u901A") : null, messages.map(renderMessageRow), offlineMessages.map((q) => /* @__PURE__ */ import_react4.default.createElement("div", { key: q.localId, className: "tb-msg me" }, /* @__PURE__ */ import_react4.default.createElement(AvatarSquare, { info: { label: "\u6211", glyph: "\u6211", toneCls: "is-me", sessionKey: "human" } }), /* @__PURE__ */ import_react4.default.createElement("div", { className: "tb-msg-col" }, /* @__PURE__ */ import_react4.default.createElement("div", { className: "tb-bubble" }, /* @__PURE__ */ import_react4.default.createElement("div", { className: "tb-msg-detail" }, q.content)), /* @__PURE__ */ import_react4.default.createElement("span", { className: "tb-offline-badge" }, "\u5F85\u53D1\u9001 \xB7 \u91CD\u8FDE\u540E\u81EA\u52A8\u53D1\u51FA")))), specPrompts.map((sp) => /* @__PURE__ */ import_react4.default.createElement(
+    /* @__PURE__ */ import_react5.default.createElement("div", { ref: feedRef, className: "tb-room-feed" }, messages.length === 0 && offlineMessages.length === 0 ? /* @__PURE__ */ import_react5.default.createElement("div", { className: "tb-chat-hint" }, "\u6682\u65E0\u534F\u4F5C\u5BF9\u8BDD\uFF0C\u53D1\u53E5\u8BDD\u6216 @\u534F\u4F5C\u8282\u70B9 \u5F00\u59CB\u6C9F\u901A") : null, messages.map(renderMessageRow), offlineMessages.map((q) => /* @__PURE__ */ import_react5.default.createElement("div", { key: q.localId, className: "tb-msg me" }, /* @__PURE__ */ import_react5.default.createElement(AvatarSquare, { info: { label: "\u6211", glyph: "\u6211", toneCls: "is-me", sessionKey: "human" } }), /* @__PURE__ */ import_react5.default.createElement("div", { className: "tb-msg-col" }, /* @__PURE__ */ import_react5.default.createElement("div", { className: "tb-bubble" }, /* @__PURE__ */ import_react5.default.createElement("div", { className: "tb-msg-detail" }, q.content)), /* @__PURE__ */ import_react5.default.createElement("span", { className: "tb-offline-badge" }, "\u5F85\u53D1\u9001 \xB7 \u91CD\u8FDE\u540E\u81EA\u52A8\u53D1\u51FA")))), specPrompts.map((sp) => /* @__PURE__ */ import_react5.default.createElement(
       "div",
       {
         key: sp.localId,
         className: `tb-intent-card${sp.resolved ? " is-resolved" : ""}`
       },
-      /* @__PURE__ */ import_react4.default.createElement("span", null, sp.resolved === "bumped" ? "\u5DF2\u5347\u7248\u6539\u9700\u6C42\u5E76\u4F5C\u5E9F\u65E7\u8FD0\u884C\u3002" : sp.resolved === "supplement" ? "\u5DF2\u6309\u8865\u5145\u8BF4\u660E\u5904\u7406\uFF0C\u7EE7\u7EED\u5F53\u524D\u6267\u884C\u3002" : "\u68C0\u6D4B\u5230\u4F60\u53EF\u80FD\u60F3\u4FEE\u6539\u5DF2\u9501\u5B9A\u7684\u9700\u6C42\uFF0C\u662F\u5426\u4F5C\u5E9F\u65E7\u7248\u672C\u8FDB\u5EA6\u5E76\u5347\u7248\uFF1F"),
-      !sp.resolved ? /* @__PURE__ */ import_react4.default.createElement("div", { className: "tb-intent-card-btns" }, /* @__PURE__ */ import_react4.default.createElement(
+      /* @__PURE__ */ import_react5.default.createElement("span", null, sp.resolved === "bumped" ? "\u5DF2\u5347\u7248\u6539\u9700\u6C42\u5E76\u4F5C\u5E9F\u65E7\u8FD0\u884C\u3002" : sp.resolved === "supplement" ? "\u5DF2\u6309\u8865\u5145\u8BF4\u660E\u5904\u7406\uFF0C\u7EE7\u7EED\u5F53\u524D\u6267\u884C\u3002" : "\u68C0\u6D4B\u5230\u4F60\u53EF\u80FD\u60F3\u4FEE\u6539\u5DF2\u9501\u5B9A\u7684\u9700\u6C42\uFF0C\u662F\u5426\u4F5C\u5E9F\u65E7\u7248\u672C\u8FDB\u5EA6\u5E76\u5347\u7248\uFF1F"),
+      !sp.resolved ? /* @__PURE__ */ import_react5.default.createElement("div", { className: "tb-intent-card-btns" }, /* @__PURE__ */ import_react5.default.createElement(
         "button",
         {
           type: "button",
@@ -2302,7 +2606,7 @@ function ChatStream({
           onClick: () => void onResolveSpecPrompt(sp.localId, "bump")
         },
         "\u4F5C\u5E9F\u5E76\u6539\u9700\u6C42"
-      ), /* @__PURE__ */ import_react4.default.createElement(
+      ), /* @__PURE__ */ import_react5.default.createElement(
         "button",
         {
           type: "button",
@@ -2312,7 +2616,7 @@ function ChatStream({
         "\u53EA\u662F\u8865\u5145\uFF0C\u7EE7\u7EED\u505A"
       )) : null
     ))),
-    menu ? /* @__PURE__ */ import_react4.default.createElement(import_react4.default.Fragment, null, /* @__PURE__ */ import_react4.default.createElement("div", { className: "tb-wx-pop-backdrop", onClick: () => setMenu(null) }), /* @__PURE__ */ import_react4.default.createElement("div", { className: "tb-wx-pop", style: { left: `${menu.x}px`, top: `${menu.y}px` } }, /* @__PURE__ */ import_react4.default.createElement(
+    menu ? /* @__PURE__ */ import_react5.default.createElement(import_react5.default.Fragment, null, /* @__PURE__ */ import_react5.default.createElement("div", { className: "tb-wx-pop-backdrop", onClick: () => setMenu(null) }), /* @__PURE__ */ import_react5.default.createElement("div", { className: "tb-wx-pop", style: { left: `${menu.x}px`, top: `${menu.y}px` } }, /* @__PURE__ */ import_react5.default.createElement(
       "button",
       {
         type: "button",
@@ -2323,7 +2627,7 @@ function ChatStream({
         }
       },
       "\u5F15\u7528"
-    ), /* @__PURE__ */ import_react4.default.createElement(
+    ), /* @__PURE__ */ import_react5.default.createElement(
       "button",
       {
         type: "button",
@@ -2336,7 +2640,7 @@ function ChatStream({
         }
       },
       "\u8FFD\u95EETA"
-    ), /* @__PURE__ */ import_react4.default.createElement(
+    ), /* @__PURE__ */ import_react5.default.createElement(
       "button",
       {
         type: "button",
@@ -2348,7 +2652,7 @@ function ChatStream({
         }
       },
       "\u6267\u884C\u8FC7\u7A0B"
-    ), /* @__PURE__ */ import_react4.default.createElement(
+    ), /* @__PURE__ */ import_react5.default.createElement(
       "button",
       {
         type: "button",
@@ -2359,7 +2663,7 @@ function ChatStream({
         }
       },
       speakingId === menu.msg.id ? "\u505C\u6B62" : "\u6717\u8BFB"
-    ), /* @__PURE__ */ import_react4.default.createElement(
+    ), /* @__PURE__ */ import_react5.default.createElement(
       "button",
       {
         type: "button",
@@ -2370,7 +2674,7 @@ function ChatStream({
         }
       },
       "\u590D\u5236"
-    ), /* @__PURE__ */ import_react4.default.createElement(
+    ), /* @__PURE__ */ import_react5.default.createElement(
       "button",
       {
         type: "button",
@@ -2382,7 +2686,7 @@ function ChatStream({
         }
       },
       "\u8F6C\u7ED9AI"
-    ), /* @__PURE__ */ import_react4.default.createElement(
+    ), /* @__PURE__ */ import_react5.default.createElement(
       "button",
       {
         type: "button",
@@ -2393,7 +2697,7 @@ function ChatStream({
         }
       },
       "\u5EFA\u65B0\u4EFB\u52A1"
-    ), /* @__PURE__ */ import_react4.default.createElement(
+    ), /* @__PURE__ */ import_react5.default.createElement(
       "button",
       {
         type: "button",
@@ -2406,7 +2710,7 @@ function ChatStream({
       },
       "\u591A\u9009"
     ))) : null,
-    multiMode ? /* @__PURE__ */ import_react4.default.createElement("div", { className: "tb-multi-bar" }, /* @__PURE__ */ import_react4.default.createElement(
+    multiMode ? /* @__PURE__ */ import_react5.default.createElement("div", { className: "tb-multi-bar" }, /* @__PURE__ */ import_react5.default.createElement(
       "button",
       {
         type: "button",
@@ -2422,7 +2726,7 @@ ${merged}`);
         }
       },
       "\u8F6C\u53D1\u7ED9 AI"
-    ), /* @__PURE__ */ import_react4.default.createElement(
+    ), /* @__PURE__ */ import_react5.default.createElement(
       "button",
       {
         type: "button",
@@ -2435,7 +2739,7 @@ ${merged}`);
         }
       },
       "\u5B58\u8FDB\u8BB0\u5FC6\u5E93"
-    ), /* @__PURE__ */ import_react4.default.createElement(
+    ), /* @__PURE__ */ import_react5.default.createElement(
       "button",
       {
         type: "button",
@@ -2448,7 +2752,7 @@ ${merged}`);
         }
       },
       "\u5EFA\u65B0\u4EFB\u52A1"
-    )) : /* @__PURE__ */ import_react4.default.createElement("div", { className: "tb-composer-wrap" }, mentionOpen ? /* @__PURE__ */ import_react4.default.createElement("div", { className: "tb-mention-pop" }, /* @__PURE__ */ import_react4.default.createElement("div", { className: "tb-mention-pop-title" }, "\u9009\u62E9\u8981\u901A\u77E5\u7684\u534F\u4F5C\u5BF9\u8C61"), mentionCandidates.map((cand) => /* @__PURE__ */ import_react4.default.createElement(
+    )) : /* @__PURE__ */ import_react5.default.createElement("div", { className: "tb-composer-wrap" }, mentionOpen ? /* @__PURE__ */ import_react5.default.createElement("div", { className: "tb-mention-pop" }, /* @__PURE__ */ import_react5.default.createElement("div", { className: "tb-mention-pop-title" }, "\u9009\u62E9\u8981\u901A\u77E5\u7684\u534F\u4F5C\u5BF9\u8C61"), mentionCandidates.map((cand) => /* @__PURE__ */ import_react5.default.createElement(
       "button",
       {
         key: cand.id,
@@ -2456,8 +2760,8 @@ ${merged}`);
         className: "tb-mention-opt",
         onClick: () => pickMention(cand.id, cand.name)
       },
-      /* @__PURE__ */ import_react4.default.createElement("span", { className: "tb-mention-opt-main" }, /* @__PURE__ */ import_react4.default.createElement("span", { className: "tb-mention-opt-name" }, "@", cand.name), /* @__PURE__ */ import_react4.default.createElement("span", { className: "tb-mention-opt-role" }, cand.role))
-    ))) : null, replyTo ? /* @__PURE__ */ import_react4.default.createElement("div", { className: "tb-quote-draft" }, /* @__PURE__ */ import_react4.default.createElement("span", { className: "tb-quote-draft-txt" }, /* @__PURE__ */ import_react4.default.createElement("strong", null, "\u5F15\u7528\uFF1A"), replyTo.content), /* @__PURE__ */ import_react4.default.createElement(
+      /* @__PURE__ */ import_react5.default.createElement("span", { className: "tb-mention-opt-main" }, /* @__PURE__ */ import_react5.default.createElement("span", { className: "tb-mention-opt-name" }, "@", cand.name), /* @__PURE__ */ import_react5.default.createElement("span", { className: "tb-mention-opt-role" }, cand.role))
+    ))) : null, replyTo ? /* @__PURE__ */ import_react5.default.createElement("div", { className: "tb-quote-draft" }, /* @__PURE__ */ import_react5.default.createElement("span", { className: "tb-quote-draft-txt" }, /* @__PURE__ */ import_react5.default.createElement("strong", null, "\u5F15\u7528\uFF1A"), replyTo.content), /* @__PURE__ */ import_react5.default.createElement(
       "button",
       {
         type: "button",
@@ -2466,7 +2770,29 @@ ${merged}`);
         onClick: () => setReplyTo(null)
       },
       "\xD7"
-    )) : null, /* @__PURE__ */ import_react4.default.createElement("div", { className: `tb-composer${draft.trim() ? " has-text" : ""}` }, /* @__PURE__ */ import_react4.default.createElement(
+    )) : null, showAttachTray || stagedAttIds.length > 0 ? /* @__PURE__ */ import_react5.default.createElement(
+      AttachmentUploader,
+      {
+        api,
+        taskId: task.id,
+        attachments,
+        selectedIds: stagedAttIds,
+        compact: true,
+        disabled: connectionState !== "connected",
+        onUploadFile: onUploadAttachment ? async (file) => {
+          const res = await onUploadAttachment(file);
+          if (res.attachment) {
+            setStagedAttIds((prev) => Array.from(/* @__PURE__ */ new Set([...prev, res.attachment.id])));
+          }
+          return res;
+        } : void 0,
+        onRemoveAttachment: onDeleteAttachment ? async (attId) => {
+          const removed = await onDeleteAttachment(attId);
+          if (removed) setStagedAttIds((prev) => prev.filter((id) => id !== attId));
+          return removed;
+        } : void 0
+      }
+    ) : null, /* @__PURE__ */ import_react5.default.createElement("div", { className: `tb-composer${draft.trim() || stagedAttIds.length > 0 ? " has-text" : ""}` }, /* @__PURE__ */ import_react5.default.createElement(
       "button",
       {
         type: "button",
@@ -2476,13 +2802,13 @@ ${merged}`);
         onClick: () => setMentionOpen((v) => !v)
       },
       "@"
-    ), /* @__PURE__ */ import_react4.default.createElement(
+    ), /* @__PURE__ */ import_react5.default.createElement(
       "input",
       {
         type: "text",
         className: "tb-room-input",
         value: draft,
-        placeholder: connectionState === "connected" ? "\u53D1\u6D88\u606F\u6216 @\u6307\u5B9A\u534F\u4F5C\u8282\u70B9\u2026" : "\u65AD\u7F51\u4E2D\uFF1A\u6D88\u606F\u5C06\u6682\u5B58\u672C\u5730\uFF0C\u91CD\u8FDE\u540E\u53D1\u9001",
+        placeholder: connectionState === "connected" ? "\u53D1\u6D88\u606F\u3001\u4F20\u56FE\u6216 @\u6307\u5B9A\u534F\u4F5C\u8282\u70B9\u2026" : "\u65AD\u7F51\u4E2D\uFF1A\u6D88\u606F\u5C06\u6682\u5B58\u672C\u5730\uFF0C\u91CD\u8FDE\u540E\u53D1\u9001",
         onChange: (e) => handleDraftChange(e.target.value),
         onCompositionStart: () => {
           composingRef.current = true;
@@ -2498,7 +2824,7 @@ ${merged}`);
           }
         }
       }
-    ), /* @__PURE__ */ import_react4.default.createElement(
+    ), /* @__PURE__ */ import_react5.default.createElement(
       "button",
       {
         type: "button",
@@ -2507,14 +2833,14 @@ ${merged}`);
         onClick: () => void submitDraft()
       },
       "\u53D1\u9001"
-    ), !draft.trim() ? /* @__PURE__ */ import_react4.default.createElement(
+    ), !draft.trim() && stagedAttIds.length === 0 ? /* @__PURE__ */ import_react5.default.createElement(
       "button",
       {
         type: "button",
         className: "tb-icon-round tb-comp-plus",
-        title: "\u65B0\u5EFA\u5B50\u9700\u6C42",
-        "aria-label": "\u65B0\u5EFA\u5B50\u9700\u6C42",
-        onClick: () => onCreateTaskFromText("")
+        title: "\u4E0A\u4F20\u56FE\u7247\u6216\u6587\u672C\u9644\u4EF6",
+        "aria-label": "\u4E0A\u4F20\u56FE\u7247\u6216\u6587\u672C\u9644\u4EF6",
+        onClick: () => setShowAttachTray((v) => !v)
       },
       "+"
     ) : null))
@@ -2522,76 +2848,40 @@ ${merged}`);
 }
 
 // src/client/components/portal.tsx
-var import_react5 = __toESM(require("react"), 1);
+var import_react6 = __toESM(require("react"), 1);
 var import_react_dom = require("react-dom");
 function TbPortal({
   children,
   reducedMotion = false
 }) {
   if (typeof document === "undefined" || !document.body) {
-    return /* @__PURE__ */ import_react5.default.createElement(import_react5.default.Fragment, null, children);
+    return /* @__PURE__ */ import_react6.default.createElement(import_react6.default.Fragment, null, children);
   }
   const cls = reducedMotion ? "tb-root tb-portal-host reduced-motion" : "tb-root tb-portal-host";
-  return (0, import_react_dom.createPortal)(/* @__PURE__ */ import_react5.default.createElement("div", { className: cls }, children), document.body);
+  return (0, import_react_dom.createPortal)(/* @__PURE__ */ import_react6.default.createElement("div", { className: cls }, children), document.body);
 }
 
-// src/client/components/desktop-drawer.tsx
-function DesktopDrawer({
-  task,
-  board,
-  onClose,
-  onOpenModal
-}) {
-  const [specDraft, setSpecDraft] = (0, import_react6.useState)(task.lockedSpecText ?? task.summary ?? task.title);
-  const [bumpReason, setBumpReason] = (0, import_react6.useState)("");
-  const [showBumpBox, setShowBumpBox] = (0, import_react6.useState)(false);
-  const [items, setItems] = (0, import_react6.useState)(task.acceptanceItems);
-  const [reworkNote, setReworkNote] = (0, import_react6.useState)("");
-  const [attachments, setAttachments] = (0, import_react6.useState)([]);
-  const [runnerInputs, setRunnerInputs] = (0, import_react6.useState)({});
-  const [runnerOut, setRunnerOut] = (0, import_react6.useState)({});
-  const [accOpen, setAccOpen] = (0, import_react6.useState)({
-    substeps: false,
-    sessions: false
-  });
-  (0, import_react6.useEffect)(() => {
-    setSpecDraft(task.lockedSpecText ?? task.summary ?? task.title);
-    setItems(task.acceptanceItems);
-    setReworkNote("");
-    setAttachments([]);
-    setShowBumpBox(false);
-    setBumpReason("");
-    void board.loadTaskDetail(task.id);
-  }, [task.id, task.specVersion]);
-  (0, import_react6.useEffect)(() => {
-    setItems(task.acceptanceItems);
-  }, [task.acceptanceItems]);
-  const project = board.projectsById[task.projectId];
-  const gate = board.gatesByTask[task.id];
-  const gateBlocked = isTaskGateBlocked(task, board.gatesByTask);
-  const offline = isMutationBlockedOffline(board.connectionState);
-  const messages = board.messagesByTask[task.id] ?? [];
-  const runs = board.runsByTask[task.id] ?? [];
-  const substeps = board.substepsByTask[task.id] ?? [];
-  const previews = board.previews.filter((p) => p.taskId === task.id && p.status !== "stopped");
-  const offlineMsgs = board.offlineQueue.filter((q) => q.taskId === task.id);
-  const specPrompts = board.specPromptsByTask[task.id] ?? [];
-  const hasIssueItem = items.some((i) => i.status === "issue");
-  const implSessionIds = runs.filter((r) => r.role === "implement").map((r) => r.nodeId);
-  const readyNodes = board.nodes.filter(
-    (n) => n.connState === "active_online" || n.connState === "standby_wakeable"
-  );
-  const handleVerdict = async (verdict) => {
-    const ok = await board.submitTestingVerdict({
-      task,
-      verdict,
-      items,
-      note: reworkNote.trim() || void 0,
-      attachments
-    });
-    if (ok) {
-      setReworkNote("");
-      setAttachments([]);
+// src/client/components/preview-runner-card.tsx
+var import_react7 = __toESM(require("react"), 1);
+function PreviewRunnerCard({ previews, board, offline }) {
+  const [runnerInputs, setRunnerInputs] = (0, import_react7.useState)({});
+  const [runnerOut, setRunnerOut] = (0, import_react7.useState)({});
+  if (previews.length === 0) return null;
+  const openRealPreview = async (previewId) => {
+    if (offline) {
+      board.showToast("\u65AD\u7F51\u4E2D\uFF0C\u65E0\u6CD5\u6253\u5F00\u5B9E\u65F6\u9884\u89C8", "warn");
+      return;
+    }
+    try {
+      const res = await board.api.issuePreviewAccess(previewId);
+      const safe = safeExternalUrl(res.access.url);
+      if (!safe) {
+        board.showToast("\u9884\u89C8\u5730\u5740\u65E0\u6548", "danger");
+        return;
+      }
+      window.open(safe, "_blank", "noopener,noreferrer");
+    } catch {
+      board.showToast("\u83B7\u53D6\u5B89\u5168\u9884\u89C8\u4EE4\u724C\u5931\u8D25", "danger");
     }
   };
   const runCli = async (preview) => {
@@ -2614,158 +2904,9 @@ ${res.result.stderr}` : ""
       board.showToast(err instanceof Error ? err.message : "\u8FD0\u884C\u5931\u8D25", "danger");
     }
   };
-  const addFileNames = (files) => {
-    if (!files || files.length === 0) return;
-    const names = Array.from(files).map((f) => f.name);
-    setAttachments((prev) => Array.from(/* @__PURE__ */ new Set([...prev, ...names])));
-  };
-  const patchItem = (idx, patch) => {
-    setItems((prev) => prev.map((item, i) => i === idx ? { ...item, ...patch } : item));
-  };
-  const stageLabel = getStageLabel(task.stage);
-  const isTerminal = task.stage === "done" || task.stage === "cancelled";
-  const activeRun = [...runs].reverse().find((r) => r.status === "running");
-  const openRealPreview = async (previewId) => {
-    if (offline) {
-      board.showToast("\u65AD\u7F51\u4E2D\uFF0C\u65E0\u6CD5\u6253\u5F00\u5B9E\u65F6\u9884\u89C8", "warn");
-      return;
-    }
-    try {
-      const res = await board.api.issuePreviewAccess(previewId);
-      const safe = safeExternalUrl(res.access.url);
-      if (!safe) {
-        board.showToast("\u9884\u89C8\u5730\u5740\u65E0\u6548", "danger");
-        return;
-      }
-      window.open(safe, "_blank", "noopener,noreferrer");
-    } catch {
-      board.showToast("\u83B7\u53D6\u5B89\u5168\u9884\u89C8\u4EE4\u724C\u5931\u8D25", "danger");
-    }
-  };
-  return /* @__PURE__ */ import_react6.default.createElement(TbPortal, { reducedMotion: board.prefs.reducedMotion }, /* @__PURE__ */ import_react6.default.createElement("div", { className: "tb-scrim", onClick: onClose }), /* @__PURE__ */ import_react6.default.createElement("aside", { className: "tb-drawer", role: "dialog", "aria-label": task.title }, /* @__PURE__ */ import_react6.default.createElement("div", { className: "tb-drawer-head" }, /* @__PURE__ */ import_react6.default.createElement("div", { className: "tb-row-between" }, /* @__PURE__ */ import_react6.default.createElement("h2", { className: "tb-drawer-title" }, task.title), /* @__PURE__ */ import_react6.default.createElement("button", { type: "button", className: "tb-btn tb-btn-sm tb-btn-ghost", onClick: onClose, "aria-label": "\u5173\u95ED\u62BD\u5C49" }, /* @__PURE__ */ import_react6.default.createElement(IconClose, { size: 15 }))), /* @__PURE__ */ import_react6.default.createElement("div", { className: "tb-drawer-sub" }, /* @__PURE__ */ import_react6.default.createElement("span", { className: "tb-pill" }, project?.name ?? "\u672A\u77E5\u9879\u76EE"), /* @__PURE__ */ import_react6.default.createElement("span", { className: `tb-pill${task.stoppedReason ? " tb-pill-warn" : gateBlocked ? " tb-pill-danger" : ""}` }, task.stoppedReason ? "\u8282\u70B9\u79BB\u7EBF\u5DF2\u505C\u7EBF" : task.paused ? "\u5DF2\u624B\u52A8\u6682\u505C" : stageLabel), /* @__PURE__ */ import_react6.default.createElement("span", null, "v", task.specVersion), /* @__PURE__ */ import_react6.default.createElement("span", null, "\xB7 ", formatUpdatedLabel(task.updatedAt)))), /* @__PURE__ */ import_react6.default.createElement("div", { className: "tb-drawer-body" }, task.stoppedReason ? /* @__PURE__ */ import_react6.default.createElement("div", { className: "tb-notice tb-notice-warn" }, /* @__PURE__ */ import_react6.default.createElement("div", { style: { marginBottom: 6 } }, "\u8282\u70B9\u79BB\u7EBF\u505C\u7EBF\uFF1A", task.stoppedReason, "\uFF08\u7981\u6B62\u9759\u9ED8\u964D\u7EA7\u66FF\u4EE3\uFF09"), /* @__PURE__ */ import_react6.default.createElement("div", { className: "tb-actions" }, /* @__PURE__ */ import_react6.default.createElement(
-    "button",
-    {
-      type: "button",
-      className: "tb-btn tb-btn-sm tb-btn-primary",
-      disabled: offline,
-      onClick: () => onOpenModal({
-        kind: "reassign",
-        task,
-        forbidNodeIds: task.stage === "verifying" ? implSessionIds : []
-      })
-    },
-    "\u624B\u52A8\u6539\u6D3E\u5728\u7EBF\u8282\u70B9"
-  ))) : null, activeRun && !task.paused ? /* @__PURE__ */ import_react6.default.createElement("div", { className: "tb-notice tb-notice-info" }, /* @__PURE__ */ import_react6.default.createElement("div", { className: "tb-row-between" }, /* @__PURE__ */ import_react6.default.createElement("span", null, /* @__PURE__ */ import_react6.default.createElement("span", { className: "tb-dot is-pulse", style: { background: "var(--tb-c-doing)", marginRight: 6 } }), "AI \u6B63\u5728\u6267\u884C\uFF08", activeRun.role === "research" ? "\u6478\u5E95\u5206\u6790" : activeRun.role === "implement" ? "\u5F00\u53D1\u5B9E\u73B0" : "\u72EC\u7ACB\u76F2\u5BA1", "\u4E2D\uFF09\u2026"), /* @__PURE__ */ import_react6.default.createElement(
-    "button",
-    {
-      type: "button",
-      className: "tb-btn tb-btn-sm tb-btn-ghost",
-      onClick: () => onOpenModal({ kind: "session", taskId: task.id, focusSessionId: activeRun.sessionId })
-    },
-    "\u56F4\u89C2\u5B9E\u65F6\u4F1A\u8BDD \u203A"
-  ))) : null, task.paused ? /* @__PURE__ */ import_react6.default.createElement("div", { className: "tb-notice tb-notice-info" }, /* @__PURE__ */ import_react6.default.createElement("div", { className: "tb-row-between" }, /* @__PURE__ */ import_react6.default.createElement("span", null, "\u4EFB\u52A1\u5DF2\u6682\u505C\uFF08\u4FDD\u6301\u5728\u300C", stageLabel, "\u300D\uFF09\uFF0C\u53EF\u968F\u65F6\u7EE7\u7EED\u3002"), /* @__PURE__ */ import_react6.default.createElement(
-    "button",
-    {
-      type: "button",
-      className: "tb-btn tb-btn-sm tb-btn-primary",
-      disabled: offline,
-      onClick: () => void board.resumeTask(task.id)
-    },
-    "\u7EE7\u7EED\u6267\u884C"
-  ))) : null, gateBlocked ? /* @__PURE__ */ import_react6.default.createElement("div", { className: "tb-notice tb-notice-danger" }, /* @__PURE__ */ import_react6.default.createElement("div", { style: { marginBottom: 6 } }, /* @__PURE__ */ import_react6.default.createElement("strong", null, "\u9632\u4F5C\u5F0A/\u673A\u68B0\u68C0\u67E5\u62E6\u622A\uFF1A"), task.circuitBreakerReason ?? gate?.violations[0] ?? "\u5B58\u5728\u672A\u901A\u8FC7\u7684\u9A8C\u6536\u6216\u8DEF\u5F84\u7B56\u7565\u8FDD\u89C4"), /* @__PURE__ */ import_react6.default.createElement("div", { className: "tb-actions" }, /* @__PURE__ */ import_react6.default.createElement(
-    "button",
-    {
-      type: "button",
-      className: "tb-btn tb-btn-sm tb-btn-primary",
-      disabled: offline || isTerminal,
-      onClick: () => void board.transitionStage(task.id, "developing", "gate_rejected_rework")
-    },
-    "\u9000\u56DE\u91CD\u65B0\u4FEE\u6539"
-  ), /* @__PURE__ */ import_react6.default.createElement(
-    "button",
-    {
-      type: "button",
-      className: "tb-btn tb-btn-sm",
-      disabled: offline,
-      onClick: () => onOpenModal({ kind: "session", taskId: task.id })
-    },
-    "\u67E5\u770B\u68C0\u67E5\u8BB0\u5F55"
-  ))) : null, task.stage === "confirm" ? /* @__PURE__ */ import_react6.default.createElement("div", { className: "tb-block" }, /* @__PURE__ */ import_react6.default.createElement("div", { className: "tb-sec-label" }, "\u9700\u6C42\u786E\u8BA4\u5355\uFF08\u786E\u8BA4\u540E\u9501\u5B9A\u5E76\u4E0A\u62A5\u8BB0\u5FC6\u5E93\uFF09"), /* @__PURE__ */ import_react6.default.createElement(
-    "textarea",
-    {
-      className: "tb-textarea",
-      value: specDraft,
-      onChange: (e) => setSpecDraft(e.target.value),
-      rows: 4
-    }
-  ), /* @__PURE__ */ import_react6.default.createElement("div", { className: "tb-actions" }, /* @__PURE__ */ import_react6.default.createElement(
-    "button",
-    {
-      type: "button",
-      className: "tb-btn tb-btn-primary",
-      disabled: offline || !specDraft.trim(),
-      onClick: () => void board.lockSpec(task.id, specDraft.trim(), true)
-    },
-    "\u786E\u8BA4\u9700\u6C42\u5E76\u5165\u961F\u5F00\u5DE5"
-  ))) : null, task.stage === "queued" ? /* @__PURE__ */ import_react6.default.createElement("div", { className: "tb-block" }, /* @__PURE__ */ import_react6.default.createElement("div", { className: "tb-sec-label" }, "\u6392\u961F\u7B49\u5F85\u8282\u70B9\u9886\u53D6\uFF08v", task.specVersion, "\uFF09"), /* @__PURE__ */ import_react6.default.createElement("div", { className: "tb-actions" }, readyNodes.map((n) => /* @__PURE__ */ import_react6.default.createElement(
-    "button",
-    {
-      key: n.id,
-      type: "button",
-      className: "tb-btn tb-btn-primary",
-      disabled: offline,
-      onClick: () => void board.dispatchTask(task.id, n.id, task.specVersion)
-    },
-    "\u6D3E\u53D1\u7ED9 ",
-    n.displayName
-  )), readyNodes.length === 0 ? /* @__PURE__ */ import_react6.default.createElement("span", { className: "tb-acc-summary" }, "\u6682\u65E0\u5728\u7EBF\u8282\u70B9\uFF0C\u8BF7\u5148\u5728\u53F3\u4E0A\u89D2\u68C0\u67E5 AI \u52A9\u624B\u6C60\u3002") : null)) : null, task.stage === "developing" && !task.stoppedReason && !task.paused ? /* @__PURE__ */ import_react6.default.createElement("div", { className: "tb-block" }, /* @__PURE__ */ import_react6.default.createElement("div", { className: "tb-sec-label" }, "\u5F53\u524D\u8FDB\u5C55"), /* @__PURE__ */ import_react6.default.createElement("div", { className: "tb-lead" }, task.summary || "AI \u6B63\u5728\u4ED3\u5916\u72EC\u7ACB worktree \u4E2D\u5B9E\u73B0\u9700\u6C42\u3002"), /* @__PURE__ */ import_react6.default.createElement("div", { className: "tb-actions" }, /* @__PURE__ */ import_react6.default.createElement(
-    "button",
-    {
-      type: "button",
-      className: "tb-btn tb-btn-primary",
-      disabled: offline,
-      onClick: () => void board.transitionStage(task.id, "verifying", "submit_verify")
-    },
-    "\u63D0\u4EA4\u53CC\u5173\u68C0\u67E5"
-  ), canPauseTask(task) ? /* @__PURE__ */ import_react6.default.createElement(
-    "button",
-    {
-      type: "button",
-      className: "tb-btn",
-      disabled: offline,
-      onClick: () => void board.pauseTask(task.id, "manual_pause")
-    },
-    "\u6682\u505C\u6267\u884C"
-  ) : null)) : null, task.stage === "verifying" && !task.stoppedReason && !gateBlocked ? /* @__PURE__ */ import_react6.default.createElement("div", { className: "tb-block" }, /* @__PURE__ */ import_react6.default.createElement("div", { className: "tb-sec-label" }, "\u53CC\u5173\u9632\u4F5C\u5F0A\u68C0\u67E5\u4E2D"), /* @__PURE__ */ import_react6.default.createElement("div", { className: "tb-actions" }, /* @__PURE__ */ import_react6.default.createElement(
-    "button",
-    {
-      type: "button",
-      className: "tb-btn tb-btn-primary",
-      disabled: offline,
-      onClick: () => void board.transitionStage(task.id, "testing", "gate_passed")
-    },
-    "\u8FDB\u5165\u5B9E\u6D4B\u9A8C\u6536"
-  ), /* @__PURE__ */ import_react6.default.createElement(
-    "button",
-    {
-      type: "button",
-      className: "tb-btn",
-      disabled: offline,
-      onClick: () => void board.transitionStage(task.id, "developing", "gate_rejected_rework")
-    },
-    "\u9000\u56DE\u91CD\u65B0\u4FEE\u6539"
-  ), canPauseTask(task) ? /* @__PURE__ */ import_react6.default.createElement(
-    "button",
-    {
-      type: "button",
-      className: "tb-btn",
-      disabled: offline,
-      onClick: () => void board.pauseTask(task.id, "manual_pause")
-    },
-    "\u6682\u505C\u6267\u884C"
-  ) : null)) : null, previews.length > 0 ? /* @__PURE__ */ import_react6.default.createElement("div", { className: "tb-block" }, /* @__PURE__ */ import_react6.default.createElement("div", { className: "tb-sec-label" }, "\u5B89\u5168\u6C99\u7BB1\u9884\u89C8\u4E0E\u4EA4\u4ED8\u7269\uFF08\u65E0\u70ED\u66F4\u65B0 \xB7 \u65B0\u6807\u7B7E\u9875\u6253\u5F00\uFF09"), previews.map((pv) => {
+  return /* @__PURE__ */ import_react7.default.createElement("div", { className: "tb-block" }, /* @__PURE__ */ import_react7.default.createElement("div", { className: "tb-sec-label" }, "\u5B89\u5168\u6C99\u7BB1\u9884\u89C8\u4E0E\u4EA4\u4ED8\u7269\uFF08\u65E0\u70ED\u66F4\u65B0 \xB7 \u65B0\u6807\u7B7E\u9875\u6253\u5F00\uFF09"), previews.map((pv) => {
     const access = board.api.resolvePreviewAccessUrl(pv);
-    return /* @__PURE__ */ import_react6.default.createElement("div", { key: pv.id, className: "tb-deliv-card" }, /* @__PURE__ */ import_react6.default.createElement("div", { className: "tb-row-between" }, /* @__PURE__ */ import_react6.default.createElement("span", { className: "tb-pill" }, pv.kind, " \xB7 ", access.banner), pv.kind !== "cli_or_api" ? /* @__PURE__ */ import_react6.default.createElement(
+    return /* @__PURE__ */ import_react7.default.createElement("div", { key: pv.id, className: "tb-deliv-card" }, /* @__PURE__ */ import_react7.default.createElement("div", { className: "tb-row-between" }, /* @__PURE__ */ import_react7.default.createElement("span", { className: "tb-pill" }, pv.kind, " \xB7 ", access.banner), pv.kind !== "cli_or_api" ? /* @__PURE__ */ import_react7.default.createElement(
       "button",
       {
         type: "button",
@@ -2774,10 +2915,10 @@ ${res.result.stderr}` : ""
         onClick: () => void openRealPreview(pv.id)
       },
       "\u65B0\u6807\u7B7E\u9875\u6253\u5F00\u9884\u89C8"
-    ) : null), pv.kind === "cli_or_api" && pv.runnerSchema ? /* @__PURE__ */ import_react6.default.createElement("div", { className: "tb-block" }, /* @__PURE__ */ import_react6.default.createElement("div", { className: "tb-runner-grid" }, pv.runnerSchema.fields.map((field) => {
+    ) : null), pv.kind === "cli_or_api" && pv.runnerSchema ? /* @__PURE__ */ import_react7.default.createElement("div", { className: "tb-block" }, /* @__PURE__ */ import_react7.default.createElement("div", { className: "tb-runner-grid" }, pv.runnerSchema.fields.map((field) => {
       const cur = runnerInputs[pv.id]?.[field.name] ?? field.defaultValue ?? "";
       if (field.type === "boolean") {
-        return /* @__PURE__ */ import_react6.default.createElement("label", { key: field.name, className: "tb-runner-toggle" }, /* @__PURE__ */ import_react6.default.createElement("span", null, field.label), /* @__PURE__ */ import_react6.default.createElement(
+        return /* @__PURE__ */ import_react7.default.createElement("label", { key: field.name, className: "tb-runner-toggle" }, /* @__PURE__ */ import_react7.default.createElement("span", null, field.label), /* @__PURE__ */ import_react7.default.createElement(
           "input",
           {
             type: "checkbox",
@@ -2790,7 +2931,7 @@ ${res.result.stderr}` : ""
         ));
       }
       if (field.type === "select") {
-        return /* @__PURE__ */ import_react6.default.createElement("div", { key: field.name }, /* @__PURE__ */ import_react6.default.createElement("label", { className: "tb-label" }, field.label), /* @__PURE__ */ import_react6.default.createElement(
+        return /* @__PURE__ */ import_react7.default.createElement("div", { key: field.name }, /* @__PURE__ */ import_react7.default.createElement("label", { className: "tb-label" }, field.label), /* @__PURE__ */ import_react7.default.createElement(
           "select",
           {
             className: "tb-select",
@@ -2800,10 +2941,10 @@ ${res.result.stderr}` : ""
               [pv.id]: { ...prev[pv.id] ?? {}, [field.name]: e.target.value }
             }))
           },
-          (field.options ?? []).map((opt) => /* @__PURE__ */ import_react6.default.createElement("option", { key: opt, value: opt }, opt))
+          (field.options ?? []).map((opt) => /* @__PURE__ */ import_react7.default.createElement("option", { key: opt, value: opt }, opt))
         ));
       }
-      return /* @__PURE__ */ import_react6.default.createElement("div", { key: field.name }, /* @__PURE__ */ import_react6.default.createElement("label", { className: "tb-label" }, field.label), /* @__PURE__ */ import_react6.default.createElement(
+      return /* @__PURE__ */ import_react7.default.createElement("div", { key: field.name }, /* @__PURE__ */ import_react7.default.createElement("label", { className: "tb-label" }, field.label), /* @__PURE__ */ import_react7.default.createElement(
         "input",
         {
           type: field.type === "number" ? "number" : "text",
@@ -2818,7 +2959,7 @@ ${res.result.stderr}` : ""
           }))
         }
       ));
-    })), /* @__PURE__ */ import_react6.default.createElement(
+    })), /* @__PURE__ */ import_react7.default.createElement(
       "button",
       {
         type: "button",
@@ -2828,50 +2969,132 @@ ${res.result.stderr}` : ""
       },
       "\u8FD0\u884C ",
       pv.runnerSchema.title
-    ), runnerOut[pv.id] ? /* @__PURE__ */ import_react6.default.createElement("pre", { className: "tb-mono" }, runnerOut[pv.id]) : null) : null);
-  })) : null, task.stage === "testing" ? /* @__PURE__ */ import_react6.default.createElement("div", { className: "tb-block" }, /* @__PURE__ */ import_react6.default.createElement("div", { className: "tb-sec-label" }, "\u5BF9\u7167\u4F60\u63D0\u7684\u8981\u6C42\uFF08\u53D1\u73B0\u4E0D\u5BF9\u518D\u6807\u51FA\u6765\uFF09"), /* @__PURE__ */ import_react6.default.createElement("div", { className: "tb-checks" }, items.map((item, idx) => /* @__PURE__ */ import_react6.default.createElement("div", { key: item.id, className: "tb-check-row" }, /* @__PURE__ */ import_react6.default.createElement("div", { className: "tb-check-top" }, /* @__PURE__ */ import_react6.default.createElement("span", { className: "tb-check-text" }, item.frozen ? "\u{1F512} " : "", item.label), /* @__PURE__ */ import_react6.default.createElement("div", { className: "tb-check-btns" }, /* @__PURE__ */ import_react6.default.createElement(
+    ), runnerOut[pv.id] ? /* @__PURE__ */ import_react7.default.createElement("pre", { className: "tb-mono" }, runnerOut[pv.id]) : null) : null);
+  }));
+}
+
+// src/client/components/testing-verdict-panel.tsx
+var import_react8 = __toESM(require("react"), 1);
+function TestingVerdictPanel({
+  task,
+  board,
+  offline,
+  variant,
+  onApprovePreflight
+}) {
+  const [items, setItems] = (0, import_react8.useState)(task.acceptanceItems);
+  const [reworkNote, setReworkNote] = (0, import_react8.useState)("");
+  const [stagedAttIds, setStagedAttIds] = (0, import_react8.useState)([]);
+  (0, import_react8.useEffect)(() => {
+    setItems(task.acceptanceItems);
+    setReworkNote("");
+    setStagedAttIds([]);
+  }, [task.id, task.specVersion]);
+  (0, import_react8.useEffect)(() => {
+    setItems(task.acceptanceItems);
+  }, [task.acceptanceItems]);
+  const hasIssueItem = items.some((i) => i.status === "issue");
+  const taskAttachments = board.attachmentsByTask[task.id] ?? [];
+  const patchItem = (idx, patch) => {
+    setItems((prev) => prev.map((item, i) => i === idx ? { ...item, ...patch } : item));
+  };
+  const handleVerdict = async (verdict) => {
+    const ok = await board.submitTestingVerdict({
+      task,
+      verdict,
+      items,
+      note: reworkNote.trim() || void 0,
+      attachments: stagedAttIds
+    });
+    if (ok) {
+      setReworkNote("");
+      setStagedAttIds([]);
+    }
+  };
+  const isMobile = variant === "mobile";
+  return /* @__PURE__ */ import_react8.default.createElement("div", { className: isMobile ? "tb-m-work-card" : "tb-block" }, /* @__PURE__ */ import_react8.default.createElement("div", { className: "tb-sec-label" }, "\u5BF9\u7167\u4F60\u63D0\u7684\u8981\u6C42\uFF08\u53D1\u73B0\u4E0D\u5BF9\u518D\u6807\u51FA\u6765\uFF09"), /* @__PURE__ */ import_react8.default.createElement("div", { className: "tb-checks" }, items.map((item, idx) => /* @__PURE__ */ import_react8.default.createElement("div", { key: item.id, className: "tb-check-row" }, /* @__PURE__ */ import_react8.default.createElement("div", { className: "tb-check-top" }, /* @__PURE__ */ import_react8.default.createElement("span", { className: "tb-check-text" }, item.frozen ? "[\u5FC5\u4FDD] " : "", item.label), /* @__PURE__ */ import_react8.default.createElement("div", { className: "tb-check-btns" }, /* @__PURE__ */ import_react8.default.createElement(
     "button",
     {
       type: "button",
       className: `tb-seg-btn${item.status === "passed" ? " is-pass" : ""}`,
       onClick: () => patchItem(idx, { status: item.status === "passed" ? "pending" : "passed" })
     },
-    /* @__PURE__ */ import_react6.default.createElement(CheckSvg, { animate: item.status === "passed" }),
-    " \u5BF9\u5F97\u4E0A"
-  ), /* @__PURE__ */ import_react6.default.createElement(
+    /* @__PURE__ */ import_react8.default.createElement(CheckSvg, { animate: item.status === "passed" }),
+    isMobile ? null : " \u5BF9\u5F97\u4E0A"
+  ), /* @__PURE__ */ import_react8.default.createElement(
     "button",
     {
       type: "button",
       className: `tb-seg-btn${item.status === "issue" ? " is-fail" : ""}`,
       onClick: () => patchItem(idx, { status: item.status === "issue" ? "pending" : "issue" })
     },
-    "\u6709\u95EE\u9898"
-  ))), item.status === "issue" ? /* @__PURE__ */ import_react6.default.createElement(
+    isMobile ? "\u4E0D\u5BF9" : "\u6709\u95EE\u9898"
+  ))), item.status === "issue" ? /* @__PURE__ */ import_react8.default.createElement(
     "input",
     {
       className: "tb-input",
       value: item.note ?? "",
-      placeholder: "\u5199\u660E\u54EA\u5904\u4E0D\u5BF9\uFF0C\u9000\u56DE\u65F6\u5C06\u5B8C\u6574\u5E26\u5165\u8FD4\u5DE5\u4E0A\u4E0B\u6587",
+      placeholder: isMobile ? "\u5907\u6CE8\u95EE\u9898\u7EC6\u8282\u2026" : "\u5199\u660E\u54EA\u5904\u4E0D\u5BF9\uFF0C\u9000\u56DE\u65F6\u5C06\u5B8C\u6574\u5E26\u5165\u8FD4\u5DE5\u4E0A\u4E0B\u6587",
       onChange: (e) => patchItem(idx, { note: e.target.value })
     }
-  ) : null))), /* @__PURE__ */ import_react6.default.createElement(
+  ) : null))), /* @__PURE__ */ import_react8.default.createElement(
     "textarea",
     {
       className: "tb-textarea",
       value: reworkNote,
-      placeholder: "\u8865\u5145\u8BF4\u660E\uFF08\u53EF\u9009\uFF1B\u9000\u56DE\u91CD\u6539\u65F6\u4F1A\u8FDE\u540C\u95EE\u9898\u5907\u6CE8\u4E0E\u622A\u56FE\u5B8C\u6574\u5199\u5165\u5BF9\u8BDD\u6D41\uFF09",
+      placeholder: isMobile ? "\u8865\u5145\u6587\u5B57\uFF08\u9000\u56DE\u65F6\u5168\u91CF\u5E26\u5165\u5BF9\u8BDD\u6D41\uFF09" : "\u8865\u5145\u8BF4\u660E\uFF08\u53EF\u9009\uFF1B\u9000\u56DE\u91CD\u6539\u65F6\u4F1A\u8FDE\u540C\u95EE\u9898\u5907\u6CE8\u4E0E\u771F\u5B9E\u9644\u4EF6\u5199\u5165\u5BF9\u8BDD\u6D41\uFF09",
       onChange: (e) => setReworkNote(e.target.value)
     }
-  ), /* @__PURE__ */ import_react6.default.createElement("div", { className: "tb-actions" }, /* @__PURE__ */ import_react6.default.createElement("label", { className: "tb-btn tb-btn-sm tb-btn-file" }, "\u6DFB\u52A0\u622A\u56FE\u9644\u4EF6", /* @__PURE__ */ import_react6.default.createElement("input", { type: "file", accept: "image/*", multiple: true, onChange: (e) => addFileNames(e.target.files) })), attachments.map((name2) => /* @__PURE__ */ import_react6.default.createElement("span", { key: name2, className: "tb-attach" }, name2, " ", /* @__PURE__ */ import_react6.default.createElement("button", { type: "button", onClick: () => setAttachments((prev) => prev.filter((a) => a !== name2)) }, "\xD7")))), /* @__PURE__ */ import_react6.default.createElement("div", { className: "tb-actions" }, /* @__PURE__ */ import_react6.default.createElement(
+  ), /* @__PURE__ */ import_react8.default.createElement(
+    AttachmentUploader,
+    {
+      api: board.api,
+      taskId: task.id,
+      attachments: taskAttachments,
+      selectedIds: stagedAttIds,
+      disabled: offline,
+      showCamera: true,
+      onUploadFile: async (file) => {
+        const res = await board.uploadTaskAttachment(task.id, file);
+        if (res.attachment) {
+          setStagedAttIds((prev) => Array.from(/* @__PURE__ */ new Set([...prev, res.attachment.id])));
+        }
+        return res;
+      },
+      onRemoveAttachment: async (attId) => {
+        const removed = await board.deleteTaskAttachment(task.id, attId);
+        if (removed) setStagedAttIds((prev) => prev.filter((id) => id !== attId));
+        return removed;
+      }
+    }
+  ), isMobile ? /* @__PURE__ */ import_react8.default.createElement(import_react8.default.Fragment, null, /* @__PURE__ */ import_react8.default.createElement(
+    "button",
+    {
+      type: "button",
+      className: "tb-btn tb-btn-primary tb-btn-block",
+      disabled: offline || hasIssueItem,
+      onClick: onApprovePreflight
+    },
+    "\u6EE1\u610F\uFF0C\u5B8C\u6210"
+  ), /* @__PURE__ */ import_react8.default.createElement(
+    "button",
+    {
+      type: "button",
+      className: "tb-btn tb-btn-block",
+      disabled: offline,
+      onClick: () => void handleVerdict("reject_impl")
+    },
+    "\u9000\u56DE\u91CD\u65B0\u4FEE\u6539"
+  )) : /* @__PURE__ */ import_react8.default.createElement("div", { className: "tb-actions" }, /* @__PURE__ */ import_react8.default.createElement(
     "button",
     {
       type: "button",
       className: "tb-btn tb-btn-primary",
       disabled: offline || hasIssueItem,
-      onClick: () => onOpenModal({ kind: "preflight", task, mode: board.prefs.defaultFinishMode })
+      onClick: onApprovePreflight
     },
     "\u6EE1\u610F\uFF0C\u5B8C\u6210\u6536\u5C3E"
-  ), /* @__PURE__ */ import_react6.default.createElement(
+  ), /* @__PURE__ */ import_react8.default.createElement(
     "button",
     {
       type: "button",
@@ -2880,7 +3103,7 @@ ${res.result.stderr}` : ""
       onClick: () => void handleVerdict("partial_pass")
     },
     "\u90E8\u5206\u901A\u8FC7\u5E76\u7EE7\u7EED\u4FEE"
-  ), /* @__PURE__ */ import_react6.default.createElement(
+  ), /* @__PURE__ */ import_react8.default.createElement(
     "button",
     {
       type: "button",
@@ -2889,7 +3112,7 @@ ${res.result.stderr}` : ""
       onClick: () => void handleVerdict("reject_impl")
     },
     "\u9000\u56DE\u91CD\u65B0\u4FEE\u6539"
-  ), /* @__PURE__ */ import_react6.default.createElement(
+  ), /* @__PURE__ */ import_react8.default.createElement(
     "button",
     {
       type: "button",
@@ -2898,51 +3121,116 @@ ${res.result.stderr}` : ""
       onClick: () => void handleVerdict("reject_spec")
     },
     "\u9700\u6C42\u504F\u4E86\uFF08\u5347\u7248\uFF09"
-  ))) : null, task.stage === "pr_open" ? /* @__PURE__ */ import_react6.default.createElement("div", { className: "tb-actions" }, /* @__PURE__ */ import_react6.default.createElement(
+  )));
+}
+
+// src/client/components/desktop-drawer.tsx
+function DesktopDrawer({
+  task,
+  board,
+  onClose,
+  onOpenModal
+}) {
+  const [specDraft, setSpecDraft] = (0, import_react9.useState)(task.lockedSpecText ?? task.summary ?? task.title);
+  const [bumpReason, setBumpReason] = (0, import_react9.useState)("");
+  const [showBumpBox, setShowBumpBox] = (0, import_react9.useState)(false);
+  const [accOpen, setAccOpen] = (0, import_react9.useState)({
+    substeps: false,
+    attachments: false
+  });
+  (0, import_react9.useEffect)(() => {
+    setSpecDraft(task.lockedSpecText ?? task.summary ?? task.title);
+    setShowBumpBox(false);
+    setBumpReason("");
+    void board.loadTaskDetail(task.id);
+  }, [task.id, task.specVersion]);
+  const project = board.projectsById[task.projectId];
+  const gate = board.gatesByTask[task.id];
+  const gateBlocked = isTaskGateBlocked(task, board.gatesByTask);
+  const offline = isMutationBlockedOffline(board.connectionState);
+  const messages = board.messagesByTask[task.id] ?? [];
+  const runs = board.runsByTask[task.id] ?? [];
+  const substeps = board.substepsByTask[task.id] ?? [];
+  const taskAttachments = board.attachmentsByTask[task.id] ?? [];
+  const previews = board.previews.filter((p) => p.taskId === task.id && p.status !== "stopped");
+  const offlineMsgs = board.offlineQueue.filter((q) => q.taskId === task.id);
+  const specPrompts = board.specPromptsByTask[task.id] ?? [];
+  const implNodeIds = runs.filter((r) => r.role === "implement").map((r) => r.nodeId);
+  const readyNodes = board.nodes.filter(
+    (n) => n.connState === "active_online" || n.connState === "standby_wakeable"
+  );
+  const stageLabel = getStageLabel(task.stage);
+  const isTerminal = task.stage === "done" || task.stage === "cancelled";
+  const activeRun = [...runs].reverse().find((r) => r.status === "running");
+  return /* @__PURE__ */ import_react9.default.createElement(TbPortal, { reducedMotion: board.prefs.reducedMotion }, /* @__PURE__ */ import_react9.default.createElement("div", { className: "tb-scrim", onClick: onClose }), /* @__PURE__ */ import_react9.default.createElement("aside", { className: "tb-drawer", role: "dialog", "aria-label": task.title }, /* @__PURE__ */ import_react9.default.createElement("div", { className: "tb-drawer-head" }, /* @__PURE__ */ import_react9.default.createElement("div", { className: "tb-row-between" }, /* @__PURE__ */ import_react9.default.createElement("h2", { className: "tb-drawer-title" }, task.title), /* @__PURE__ */ import_react9.default.createElement("button", { type: "button", className: "tb-btn tb-btn-sm tb-btn-ghost", onClick: onClose, "aria-label": "\u5173\u95ED\u62BD\u5C49" }, /* @__PURE__ */ import_react9.default.createElement(IconClose, { size: 15 }))), /* @__PURE__ */ import_react9.default.createElement("div", { className: "tb-drawer-sub" }, /* @__PURE__ */ import_react9.default.createElement("span", { className: "tb-pill" }, project?.name ?? "\u672A\u77E5\u9879\u76EE"), /* @__PURE__ */ import_react9.default.createElement("span", { className: `tb-pill${task.stoppedReason ? " tb-pill-warn" : gateBlocked ? " tb-pill-danger" : ""}` }, task.stoppedReason ? "\u8282\u70B9\u79BB\u7EBF\u5DF2\u505C\u7EBF" : task.paused ? "\u5DF2\u624B\u52A8\u6682\u505C" : stageLabel), /* @__PURE__ */ import_react9.default.createElement("span", null, "v", task.specVersion), /* @__PURE__ */ import_react9.default.createElement("span", null, "\xB7 ", formatUpdatedLabel(task.updatedAt)))), /* @__PURE__ */ import_react9.default.createElement("div", { className: "tb-drawer-body" }, task.stoppedReason ? /* @__PURE__ */ import_react9.default.createElement("div", { className: "tb-notice tb-notice-warn" }, /* @__PURE__ */ import_react9.default.createElement("div", { style: { marginBottom: 6 } }, "\u8282\u70B9\u79BB\u7EBF\u505C\u7EBF\uFF1A", task.stoppedReason, "\uFF08\u7981\u6B62\u9759\u9ED8\u964D\u7EA7\u66FF\u4EE3\uFF09"), /* @__PURE__ */ import_react9.default.createElement("div", { className: "tb-actions" }, /* @__PURE__ */ import_react9.default.createElement(
+    "button",
+    {
+      type: "button",
+      className: "tb-btn tb-btn-sm tb-btn-primary",
+      disabled: offline,
+      onClick: () => onOpenModal({ kind: "reassign", task, forbidNodeIds: task.stage === "verifying" ? implNodeIds : [] })
+    },
+    "\u624B\u52A8\u6539\u6D3E\u5728\u7EBF\u8282\u70B9"
+  ))) : null, activeRun && !task.paused ? /* @__PURE__ */ import_react9.default.createElement("div", { className: "tb-notice tb-notice-info" }, /* @__PURE__ */ import_react9.default.createElement("div", { className: "tb-row-between" }, /* @__PURE__ */ import_react9.default.createElement("span", null, /* @__PURE__ */ import_react9.default.createElement("span", { className: "tb-dot is-pulse", style: { background: "var(--tb-c-doing)", marginRight: 6 } }), "AI \u6B63\u5728\u6267\u884C\uFF08", activeRun.role === "research" ? "\u6478\u5E95\u5206\u6790" : activeRun.role === "implement" ? "\u5F00\u53D1\u5B9E\u73B0" : "\u72EC\u7ACB\u76F2\u5BA1", "\u4E2D\uFF09\u2026"), /* @__PURE__ */ import_react9.default.createElement(
+    "button",
+    {
+      type: "button",
+      className: "tb-btn tb-btn-sm tb-btn-ghost",
+      onClick: () => onOpenModal({ kind: "session", taskId: task.id, focusSessionId: activeRun.sessionId })
+    },
+    "\u56F4\u89C2\u5B9E\u65F6\u4F1A\u8BDD \u203A"
+  ))) : null, task.paused ? /* @__PURE__ */ import_react9.default.createElement("div", { className: "tb-notice tb-notice-info" }, /* @__PURE__ */ import_react9.default.createElement("div", { className: "tb-row-between" }, /* @__PURE__ */ import_react9.default.createElement("span", null, "\u4EFB\u52A1\u5DF2\u6682\u505C\uFF08\u4FDD\u6301\u5728\u300C", stageLabel, "\u300D\uFF09\uFF0C\u53EF\u968F\u65F6\u7EE7\u7EED\u3002"), /* @__PURE__ */ import_react9.default.createElement("button", { type: "button", className: "tb-btn tb-btn-sm tb-btn-primary", disabled: offline, onClick: () => void board.resumeTask(task.id) }, "\u7EE7\u7EED\u6267\u884C"))) : null, gateBlocked ? /* @__PURE__ */ import_react9.default.createElement("div", { className: "tb-notice tb-notice-danger" }, /* @__PURE__ */ import_react9.default.createElement("div", { style: { marginBottom: 6 } }, /* @__PURE__ */ import_react9.default.createElement("strong", null, "\u9632\u4F5C\u5F0A/\u673A\u68B0\u68C0\u67E5\u62E6\u622A\uFF1A"), task.circuitBreakerReason ?? gate?.violations[0] ?? "\u5B58\u5728\u672A\u901A\u8FC7\u7684\u9A8C\u6536\u6216\u8DEF\u5F84\u7B56\u7565\u8FDD\u89C4"), /* @__PURE__ */ import_react9.default.createElement("div", { className: "tb-actions" }, /* @__PURE__ */ import_react9.default.createElement(
+    "button",
+    {
+      type: "button",
+      className: "tb-btn tb-btn-sm tb-btn-primary",
+      disabled: offline || isTerminal,
+      onClick: () => void board.transitionStage(task.id, "developing", "gate_rejected_rework")
+    },
+    "\u9000\u56DE\u91CD\u65B0\u4FEE\u6539"
+  ), /* @__PURE__ */ import_react9.default.createElement("button", { type: "button", className: "tb-btn tb-btn-sm", disabled: offline, onClick: () => onOpenModal({ kind: "session", taskId: task.id }) }, "\u67E5\u770B\u68C0\u67E5\u8BB0\u5F55"))) : null, task.stage === "confirm" ? /* @__PURE__ */ import_react9.default.createElement("div", { className: "tb-block" }, /* @__PURE__ */ import_react9.default.createElement("div", { className: "tb-sec-label" }, "\u9700\u6C42\u786E\u8BA4\u5355\uFF08\u786E\u8BA4\u540E\u9501\u5B9A\u5E76\u4E0A\u62A5\u8BB0\u5FC6\u5E93\uFF09"), /* @__PURE__ */ import_react9.default.createElement("textarea", { className: "tb-textarea", value: specDraft, onChange: (e) => setSpecDraft(e.target.value), rows: 4 }), /* @__PURE__ */ import_react9.default.createElement("div", { className: "tb-actions" }, /* @__PURE__ */ import_react9.default.createElement(
     "button",
     {
       type: "button",
       className: "tb-btn tb-btn-primary",
-      disabled: offline,
-      onClick: () => onOpenModal({ kind: "preflight", task, mode: "local_merge" })
+      disabled: offline || !specDraft.trim(),
+      onClick: () => void board.lockSpec(task.id, specDraft.trim(), true)
     },
-    "\u5B8C\u6210\u5408\u5E76\u5F52\u6863"
-  ), /* @__PURE__ */ import_react6.default.createElement(
+    "\u786E\u8BA4\u9700\u6C42\u5E76\u5165\u961F\u5F00\u5DE5"
+  ))) : null, task.stage === "queued" ? /* @__PURE__ */ import_react9.default.createElement("div", { className: "tb-block" }, /* @__PURE__ */ import_react9.default.createElement("div", { className: "tb-sec-label" }, "\u6392\u961F\u7B49\u5F85\u8282\u70B9\u9886\u53D6\uFF08v", task.specVersion, "\uFF09"), /* @__PURE__ */ import_react9.default.createElement("div", { className: "tb-actions" }, readyNodes.map((n) => /* @__PURE__ */ import_react9.default.createElement(
     "button",
     {
+      key: n.id,
       type: "button",
-      className: "tb-btn",
+      className: "tb-btn tb-btn-primary",
       disabled: offline,
-      onClick: () => void board.transitionStage(task.id, "developing", "pr_review_rework")
+      onClick: () => void board.dispatchTask(task.id, n.id, task.specVersion)
     },
-    "PR \u9000\u56DE\u4FEE\u6539"
-  )) : null, task.stage === "cancelled" ? /* @__PURE__ */ import_react6.default.createElement("div", { className: "tb-actions" }, /* @__PURE__ */ import_react6.default.createElement(
+    "\u6D3E\u53D1\u7ED9 ",
+    n.displayName
+  )), readyNodes.length === 0 ? /* @__PURE__ */ import_react9.default.createElement("span", { className: "tb-acc-summary" }, "\u6682\u65E0\u5728\u7EBF\u8282\u70B9\uFF0C\u8BF7\u5148\u5728\u53F3\u4E0A\u89D2\u68C0\u67E5 AI \u52A9\u624B\u6C60\u3002") : null)) : null, task.stage === "developing" && !task.stoppedReason && !task.paused ? /* @__PURE__ */ import_react9.default.createElement("div", { className: "tb-block" }, /* @__PURE__ */ import_react9.default.createElement("div", { className: "tb-sec-label" }, "\u5F53\u524D\u8FDB\u5C55"), /* @__PURE__ */ import_react9.default.createElement("div", { className: "tb-lead" }, task.summary || "AI \u6B63\u5728\u4ED3\u5916\u72EC\u7ACB worktree \u4E2D\u5B9E\u73B0\u9700\u6C42\u3002"), /* @__PURE__ */ import_react9.default.createElement("div", { className: "tb-actions" }, /* @__PURE__ */ import_react9.default.createElement("button", { type: "button", className: "tb-btn tb-btn-primary", disabled: offline, onClick: () => void board.transitionStage(task.id, "verifying", "submit_verify") }, "\u63D0\u4EA4\u53CC\u5173\u68C0\u67E5"), canPauseTask(task) ? /* @__PURE__ */ import_react9.default.createElement("button", { type: "button", className: "tb-btn", disabled: offline, onClick: () => void board.pauseTask(task.id, "manual_pause") }, "\u6682\u505C\u6267\u884C") : null)) : null, task.stage === "verifying" && !task.stoppedReason && !gateBlocked ? /* @__PURE__ */ import_react9.default.createElement("div", { className: "tb-block" }, /* @__PURE__ */ import_react9.default.createElement("div", { className: "tb-sec-label" }, "\u53CC\u5173\u9632\u4F5C\u5F0A\u68C0\u67E5\u4E2D"), /* @__PURE__ */ import_react9.default.createElement("div", { className: "tb-actions" }, /* @__PURE__ */ import_react9.default.createElement("button", { type: "button", className: "tb-btn tb-btn-primary", disabled: offline, onClick: () => void board.transitionStage(task.id, "testing", "gate_passed") }, "\u8FDB\u5165\u5B9E\u6D4B\u9A8C\u6536"), /* @__PURE__ */ import_react9.default.createElement("button", { type: "button", className: "tb-btn", disabled: offline, onClick: () => void board.transitionStage(task.id, "developing", "gate_rejected_rework") }, "\u9000\u56DE\u91CD\u65B0\u4FEE\u6539"), canPauseTask(task) ? /* @__PURE__ */ import_react9.default.createElement("button", { type: "button", className: "tb-btn", disabled: offline, onClick: () => void board.pauseTask(task.id, "manual_pause") }, "\u6682\u505C\u6267\u884C") : null)) : null, /* @__PURE__ */ import_react9.default.createElement(PreviewRunnerCard, { previews, board, offline }), task.stage === "testing" ? /* @__PURE__ */ import_react9.default.createElement(
+    TestingVerdictPanel,
+    {
+      task,
+      board,
+      offline,
+      variant: "desktop",
+      onApprovePreflight: () => onOpenModal({ kind: "preflight", task, mode: board.prefs.defaultFinishMode })
+    }
+  ) : null, task.stage === "pr_open" ? /* @__PURE__ */ import_react9.default.createElement("div", { className: "tb-actions" }, /* @__PURE__ */ import_react9.default.createElement("button", { type: "button", className: "tb-btn tb-btn-primary", disabled: offline, onClick: () => onOpenModal({ kind: "preflight", task, mode: "local_merge" }) }, "\u5B8C\u6210\u5408\u5E76\u5F52\u6863"), /* @__PURE__ */ import_react9.default.createElement("button", { type: "button", className: "tb-btn", disabled: offline, onClick: () => void board.transitionStage(task.id, "developing", "pr_review_rework") }, "PR \u9000\u56DE\u4FEE\u6539")) : null, task.stage === "cancelled" ? /* @__PURE__ */ import_react9.default.createElement("div", { className: "tb-actions" }, /* @__PURE__ */ import_react9.default.createElement(
     "button",
     {
       type: "button",
       className: "tb-btn tb-btn-primary",
       disabled: offline,
       onClick: () => {
-        void board.createTask({
-          projectId: task.projectId,
-          title: task.title,
-          summary: task.summary,
-          deviceTestTarget: task.deviceTestTarget
-        }).then((created) => {
+        void board.createTask({ projectId: task.projectId, title: task.title, summary: task.summary, deviceTestTarget: task.deviceTestTarget }).then((created) => {
           if (created) onClose();
         });
       }
     },
     "\u6309\u539F\u9700\u6C42\u91CD\u65B0\u53D1\u8D77"
-  )) : null, showBumpBox ? /* @__PURE__ */ import_react6.default.createElement("div", { className: "tb-deliv-card" }, /* @__PURE__ */ import_react6.default.createElement("div", { className: "tb-sec-label" }, "\u6539\u9700\u6C42\u5E76\u5347\u7248\uFF08\u5C06\u4F5C\u5E9F\u65E7\u7248\u672C\u5728\u9014\u7ED3\u679C\uFF09"), /* @__PURE__ */ import_react6.default.createElement(
-    "input",
-    {
-      className: "tb-input",
-      value: bumpReason,
-      placeholder: "\u586B\u5199\u9700\u6C42\u53D8\u66F4\u539F\u56E0\u2026",
-      onChange: (e) => setBumpReason(e.target.value)
-    }
-  ), /* @__PURE__ */ import_react6.default.createElement("div", { className: "tb-actions" }, /* @__PURE__ */ import_react6.default.createElement(
+  )) : null, showBumpBox ? /* @__PURE__ */ import_react9.default.createElement("div", { className: "tb-deliv-card" }, /* @__PURE__ */ import_react9.default.createElement("div", { className: "tb-sec-label" }, "\u6539\u9700\u6C42\u5E76\u5347\u7248\uFF08\u5C06\u4F5C\u5E9F\u65E7\u7248\u672C\u5728\u9014\u7ED3\u679C\uFF09"), /* @__PURE__ */ import_react9.default.createElement("input", { className: "tb-input", value: bumpReason, placeholder: "\u586B\u5199\u9700\u6C42\u53D8\u66F4\u539F\u56E0\u2026", onChange: (e) => setBumpReason(e.target.value) }), /* @__PURE__ */ import_react9.default.createElement("div", { className: "tb-actions" }, /* @__PURE__ */ import_react9.default.createElement(
     "button",
     {
       type: "button",
@@ -2959,90 +3247,51 @@ ${res.result.stderr}` : ""
     },
     "\u786E\u8BA4\u5347\u7248\u81F3 v",
     task.specVersion + 1
-  ), /* @__PURE__ */ import_react6.default.createElement("button", { type: "button", className: "tb-btn tb-btn-sm", onClick: () => setShowBumpBox(false) }, "\u53D6\u6D88"))) : null, /* @__PURE__ */ import_react6.default.createElement("div", { className: "tb-block" }, /* @__PURE__ */ import_react6.default.createElement("div", { className: "tb-row-between" }, /* @__PURE__ */ import_react6.default.createElement("span", { className: "tb-sec-label" }, "\u534F\u4F5C\u5BF9\u8BDD\uFF08\u4E0E\u624B\u673A\u7AEF\u540C\u6E90 \xB7 ", messages.length, "\uFF09"), !isTerminal && task.stage !== "confirm" ? /* @__PURE__ */ import_react6.default.createElement(
-    "button",
-    {
-      type: "button",
-      className: "tb-btn tb-btn-sm tb-btn-ghost",
-      onClick: () => setShowBumpBox((v) => !v)
-    },
-    "\u6539\u9700\u6C42\u5347\u7248"
-  ) : null), /* @__PURE__ */ import_react6.default.createElement(
+  ), /* @__PURE__ */ import_react9.default.createElement("button", { type: "button", className: "tb-btn tb-btn-sm", onClick: () => setShowBumpBox(false) }, "\u53D6\u6D88"))) : null, /* @__PURE__ */ import_react9.default.createElement("div", { className: "tb-block" }, /* @__PURE__ */ import_react9.default.createElement("div", { className: "tb-row-between" }, /* @__PURE__ */ import_react9.default.createElement("span", { className: "tb-sec-label" }, "\u534F\u4F5C\u5BF9\u8BDD\uFF08\u4E0E\u624B\u673A\u7AEF\u540C\u6E90 \xB7 ", messages.length, "\uFF09"), !isTerminal && task.stage !== "confirm" ? /* @__PURE__ */ import_react9.default.createElement("button", { type: "button", className: "tb-btn tb-btn-sm tb-btn-ghost", onClick: () => setShowBumpBox((v) => !v) }, "\u6539\u9700\u6C42\u5347\u7248") : null), /* @__PURE__ */ import_react9.default.createElement(
     ChatStream,
     {
       task,
+      api: board.api,
       messages,
+      attachments: taskAttachments,
       offlineMessages: offlineMsgs,
       specPrompts,
       nodes: board.nodes,
       nodesById: board.nodesById,
       connectionState: board.connectionState,
       compact: true,
+      onUploadAttachment: (file) => board.uploadTaskAttachment(task.id, file),
+      onDeleteAttachment: (attId) => board.deleteTaskAttachment(task.id, attId),
       onSend: (content, opts) => board.sendTaskMessage(task, content, opts),
       onResolveSpecPrompt: (localId, action) => board.resolveSpecPrompt(task.id, localId, action),
       onOpenSession: (sid) => onOpenModal({ kind: "session", taskId: task.id, focusSessionId: sid }),
       onCreateTaskFromText: (text) => onOpenModal({ kind: "create-task", defaultProjectId: task.projectId, prefillText: text }),
       onToast: board.showToast
     }
-  )), /* @__PURE__ */ import_react6.default.createElement("div", { className: "tb-acc-group" }, /* @__PURE__ */ import_react6.default.createElement(
-    "button",
+  )), /* @__PURE__ */ import_react9.default.createElement("div", { className: "tb-acc-group" }, /* @__PURE__ */ import_react9.default.createElement("button", { type: "button", className: "tb-acc-head", onClick: () => setAccOpen((p) => ({ ...p, attachments: !p.attachments })) }, /* @__PURE__ */ import_react9.default.createElement("span", null, "\u4EFB\u52A1\u771F\u5B9E\u9644\u4EF6\u5E93"), /* @__PURE__ */ import_react9.default.createElement("span", { className: "tb-acc-summary" }, taskAttachments.length, " \u4E2A")), accOpen.attachments ? /* @__PURE__ */ import_react9.default.createElement("div", { className: "tb-acc-body" }, /* @__PURE__ */ import_react9.default.createElement(
+    AttachmentUploader,
     {
-      type: "button",
-      className: "tb-acc-head",
-      onClick: () => setAccOpen((p) => ({ ...p, substeps: !p.substeps }))
-    },
-    /* @__PURE__ */ import_react6.default.createElement("span", null, "\u5B50\u6B65\u9AA4\u62C6\u5206"),
-    /* @__PURE__ */ import_react6.default.createElement("span", { className: "tb-acc-summary" }, substeps.length, " \u9879")
-  ), accOpen.substeps ? /* @__PURE__ */ import_react6.default.createElement("div", { className: "tb-acc-body" }, substeps.length === 0 ? /* @__PURE__ */ import_react6.default.createElement("span", { className: "tb-acc-summary" }, "\u5355\u5361\u4E32\u884C\u6267\u884C\uFF0C\u65E0\u62C6\u5206\u5E76\u884C\u5B50\u6B65\u9AA4") : substeps.map((s) => /* @__PURE__ */ import_react6.default.createElement("div", { key: s.id, className: `tb-substep${s.status === "pending" ? " is-pending" : ""}` }, /* @__PURE__ */ import_react6.default.createElement("span", null, s.title), /* @__PURE__ */ import_react6.default.createElement("span", { className: "tb-pill" }, s.status)))) : null, /* @__PURE__ */ import_react6.default.createElement(
-    "button",
-    {
-      type: "button",
-      className: "tb-acc-head",
-      onClick: () => onOpenModal({ kind: "session", taskId: task.id })
-    },
-    /* @__PURE__ */ import_react6.default.createElement("span", null, "\u67E5\u770B\u8BE6\u7EC6\u8FC7\u7A0B\u4E0E\u771F\u5B9E DSH \u4F1A\u8BDD"),
-    /* @__PURE__ */ import_react6.default.createElement("span", { className: "tb-acc-summary" }, runs.length, " \u6B21\u8FD0\u884C \u203A")
-  ))), /* @__PURE__ */ import_react6.default.createElement("div", { className: "tb-drawer-foot" }, /* @__PURE__ */ import_react6.default.createElement("div", { className: "tb-actions" }, canResumeTask(task) ? /* @__PURE__ */ import_react6.default.createElement(
-    "button",
-    {
-      type: "button",
-      className: "tb-btn tb-btn-sm tb-btn-primary",
-      disabled: offline,
-      onClick: () => void board.resumeTask(task.id)
-    },
-    "\u7EE7\u7EED\u6267\u884C"
-  ) : canPauseTask(task) ? /* @__PURE__ */ import_react6.default.createElement(
-    "button",
-    {
-      type: "button",
-      className: "tb-btn tb-btn-sm",
-      disabled: offline,
-      onClick: () => void board.pauseTask(task.id, "manual_pause")
-    },
-    "\u6682\u505C"
-  ) : null), !isTerminal ? /* @__PURE__ */ import_react6.default.createElement(
-    "button",
-    {
-      type: "button",
-      className: "tb-btn tb-btn-sm tb-btn-danger",
-      disabled: offline,
-      onClick: () => onOpenModal({ kind: "cancel-task", task })
-    },
-    "\u53D6\u6D88\u4EFB\u52A1"
-  ) : null)));
+      api: board.api,
+      taskId: task.id,
+      attachments: taskAttachments,
+      disabled: offline || task.stage === "cancelled",
+      onUploadFile: (file) => board.uploadTaskAttachment(task.id, file),
+      onRemoveAttachment: (attId) => board.deleteTaskAttachment(task.id, attId)
+    }
+  )) : null, /* @__PURE__ */ import_react9.default.createElement("button", { type: "button", className: "tb-acc-head", onClick: () => setAccOpen((p) => ({ ...p, substeps: !p.substeps })) }, /* @__PURE__ */ import_react9.default.createElement("span", null, "\u5B50\u6B65\u9AA4\u62C6\u5206"), /* @__PURE__ */ import_react9.default.createElement("span", { className: "tb-acc-summary" }, substeps.length, " \u9879")), accOpen.substeps ? /* @__PURE__ */ import_react9.default.createElement("div", { className: "tb-acc-body" }, substeps.length === 0 ? /* @__PURE__ */ import_react9.default.createElement("span", { className: "tb-acc-summary" }, "\u5355\u5361\u4E32\u884C\u6267\u884C\uFF0C\u65E0\u62C6\u5206\u5E76\u884C\u5B50\u6B65\u9AA4") : substeps.map((s) => /* @__PURE__ */ import_react9.default.createElement("div", { key: s.id, className: `tb-substep${s.status === "pending" ? " is-pending" : ""}` }, /* @__PURE__ */ import_react9.default.createElement("span", null, s.title), /* @__PURE__ */ import_react9.default.createElement("span", { className: "tb-pill" }, s.status)))) : null, /* @__PURE__ */ import_react9.default.createElement("button", { type: "button", className: "tb-acc-head", onClick: () => onOpenModal({ kind: "session", taskId: task.id }) }, /* @__PURE__ */ import_react9.default.createElement("span", null, "\u67E5\u770B\u8BE6\u7EC6\u8FC7\u7A0B\u4E0E\u771F\u5B9E DSH \u4F1A\u8BDD"), /* @__PURE__ */ import_react9.default.createElement("span", { className: "tb-acc-summary" }, runs.length, " \u6B21\u8FD0\u884C \u203A")))), /* @__PURE__ */ import_react9.default.createElement("div", { className: "tb-drawer-foot" }, /* @__PURE__ */ import_react9.default.createElement("div", { className: "tb-actions" }, canResumeTask(task) ? /* @__PURE__ */ import_react9.default.createElement("button", { type: "button", className: "tb-btn tb-btn-sm tb-btn-primary", disabled: offline, onClick: () => void board.resumeTask(task.id) }, "\u7EE7\u7EED\u6267\u884C") : canPauseTask(task) ? /* @__PURE__ */ import_react9.default.createElement("button", { type: "button", className: "tb-btn tb-btn-sm", disabled: offline, onClick: () => void board.pauseTask(task.id, "manual_pause") }, "\u6682\u505C") : null), !isTerminal ? /* @__PURE__ */ import_react9.default.createElement("button", { type: "button", className: "tb-btn tb-btn-sm tb-btn-danger", disabled: offline, onClick: () => onOpenModal({ kind: "cancel-task", task }) }, "\u53D6\u6D88\u4EFB\u52A1") : null)));
 }
 
 // src/client/components/modals.tsx
-var import_react8 = __toESM(require("react"), 1);
+var import_react11 = __toESM(require("react"), 1);
 
 // src/client/components/modals-ops.tsx
-var import_react7 = __toESM(require("react"), 1);
+var import_react10 = __toESM(require("react"), 1);
 function SettingsModal({
   board,
   onClose
 }) {
   const set = (patch) => board.updatePrefs(patch);
-  return /* @__PURE__ */ import_react7.default.createElement(import_react7.default.Fragment, null, /* @__PURE__ */ import_react7.default.createElement("div", { className: "tb-modal-head" }, /* @__PURE__ */ import_react7.default.createElement("h3", { className: "tb-modal-title" }, "\u504F\u597D\u4E0E\u8FD0\u7EF4"), /* @__PURE__ */ import_react7.default.createElement("button", { type: "button", className: "tb-btn tb-btn-sm tb-btn-ghost", onClick: onClose }, /* @__PURE__ */ import_react7.default.createElement(IconClose, { size: 14 }))), /* @__PURE__ */ import_react7.default.createElement("div", { className: "tb-modal-body" }, /* @__PURE__ */ import_react7.default.createElement("div", { className: "tb-setting-row" }, /* @__PURE__ */ import_react7.default.createElement("span", null, "\u5916\u89C2\u4E3B\u9898"), /* @__PURE__ */ import_react7.default.createElement(
+  return /* @__PURE__ */ import_react10.default.createElement(import_react10.default.Fragment, null, /* @__PURE__ */ import_react10.default.createElement("div", { className: "tb-modal-head" }, /* @__PURE__ */ import_react10.default.createElement("h3", { className: "tb-modal-title" }, "\u504F\u597D\u4E0E\u8FD0\u7EF4"), /* @__PURE__ */ import_react10.default.createElement("button", { type: "button", className: "tb-btn tb-btn-sm tb-btn-ghost", onClick: onClose }, /* @__PURE__ */ import_react10.default.createElement(IconClose, { size: 14 }))), /* @__PURE__ */ import_react10.default.createElement("div", { className: "tb-modal-body" }, /* @__PURE__ */ import_react10.default.createElement("div", { className: "tb-setting-row" }, /* @__PURE__ */ import_react10.default.createElement("span", null, "\u5916\u89C2\u4E3B\u9898"), /* @__PURE__ */ import_react10.default.createElement(
     "select",
     {
       className: "tb-select",
@@ -3050,10 +3299,10 @@ function SettingsModal({
       value: board.prefs.theme,
       onChange: (e) => set({ theme: e.target.value })
     },
-    /* @__PURE__ */ import_react7.default.createElement("option", { value: "auto" }, "\u8DDF\u968F\u5BBF\u4E3B"),
-    /* @__PURE__ */ import_react7.default.createElement("option", { value: "light" }, "\u6D45\u8272"),
-    /* @__PURE__ */ import_react7.default.createElement("option", { value: "dark" }, "\u6DF1\u8272")
-  )), /* @__PURE__ */ import_react7.default.createElement("div", { className: "tb-setting-row" }, /* @__PURE__ */ import_react7.default.createElement("span", null, "\u754C\u9762\u5F62\u6001"), /* @__PURE__ */ import_react7.default.createElement(
+    /* @__PURE__ */ import_react10.default.createElement("option", { value: "auto" }, "\u8DDF\u968F\u5BBF\u4E3B"),
+    /* @__PURE__ */ import_react10.default.createElement("option", { value: "light" }, "\u6D45\u8272"),
+    /* @__PURE__ */ import_react10.default.createElement("option", { value: "dark" }, "\u6DF1\u8272")
+  )), /* @__PURE__ */ import_react10.default.createElement("div", { className: "tb-setting-row" }, /* @__PURE__ */ import_react10.default.createElement("span", null, "\u754C\u9762\u5F62\u6001"), /* @__PURE__ */ import_react10.default.createElement(
     "select",
     {
       className: "tb-select",
@@ -3061,10 +3310,10 @@ function SettingsModal({
       value: board.prefs.layout,
       onChange: (e) => set({ layout: e.target.value })
     },
-    /* @__PURE__ */ import_react7.default.createElement("option", { value: "auto" }, "\u81EA\u52A8\u9002\u914D\u5BBD\u5EA6"),
-    /* @__PURE__ */ import_react7.default.createElement("option", { value: "desktop" }, "\u5F3A\u5236\u7535\u8111\u770B\u677F"),
-    /* @__PURE__ */ import_react7.default.createElement("option", { value: "mobile" }, "\u9884\u89C8\u624B\u673A\u754C\u9762")
-  )), /* @__PURE__ */ import_react7.default.createElement("div", { className: "tb-setting-row" }, /* @__PURE__ */ import_react7.default.createElement("span", null, "\u51CF\u5F31\u754C\u9762\u52A8\u6548"), /* @__PURE__ */ import_react7.default.createElement(
+    /* @__PURE__ */ import_react10.default.createElement("option", { value: "auto" }, "\u81EA\u52A8\u9002\u914D\u5BBD\u5EA6"),
+    /* @__PURE__ */ import_react10.default.createElement("option", { value: "desktop" }, "\u5F3A\u5236\u7535\u8111\u770B\u677F"),
+    /* @__PURE__ */ import_react10.default.createElement("option", { value: "mobile" }, "\u9884\u89C8\u624B\u673A\u754C\u9762")
+  )), /* @__PURE__ */ import_react10.default.createElement("div", { className: "tb-setting-row" }, /* @__PURE__ */ import_react10.default.createElement("span", null, "\u51CF\u5F31\u754C\u9762\u52A8\u6548"), /* @__PURE__ */ import_react10.default.createElement(
     "button",
     {
       type: "button",
@@ -3073,7 +3322,7 @@ function SettingsModal({
       role: "switch",
       onClick: () => set({ reducedMotion: !board.prefs.reducedMotion })
     }
-  )), /* @__PURE__ */ import_react7.default.createElement("div", { className: "tb-setting-row" }, /* @__PURE__ */ import_react7.default.createElement("span", null, "\u8BB0\u5FC6\u5E93\u5F85\u53D1\u961F\u5217\uFF08", board.outbox.filter((o) => o.status !== "sent").length, "\uFF09"), /* @__PURE__ */ import_react7.default.createElement("div", { className: "tb-actions" }, /* @__PURE__ */ import_react7.default.createElement("button", { type: "button", className: "tb-btn tb-btn-sm", onClick: () => void board.flushOutbox() }, "\u7ACB\u5373\u63A8\u9001"), /* @__PURE__ */ import_react7.default.createElement("button", { type: "button", className: "tb-btn tb-btn-sm", onClick: () => void board.requeueOutbox() }, "\u91CD\u6392\u5931\u8D25\u9879"))), /* @__PURE__ */ import_react7.default.createElement("div", { className: "tb-setting-row" }, /* @__PURE__ */ import_react7.default.createElement("span", null, "\u5F85\u56DE\u6536\u5B64\u513F\u526F\u672C\uFF08", board.pendingCleanups.length, "\uFF09"), /* @__PURE__ */ import_react7.default.createElement("button", { type: "button", className: "tb-btn tb-btn-sm", onClick: () => void board.reclaimCleanups() }, "\u7ACB\u5373\u56DE\u6536"))), /* @__PURE__ */ import_react7.default.createElement("div", { className: "tb-modal-foot" }, /* @__PURE__ */ import_react7.default.createElement("button", { type: "button", className: "tb-btn tb-btn-primary", onClick: onClose }, "\u5B8C\u6210")));
+  )), /* @__PURE__ */ import_react10.default.createElement("div", { className: "tb-setting-row" }, /* @__PURE__ */ import_react10.default.createElement("span", null, "\u8BB0\u5FC6\u5E93\u5F85\u53D1\u961F\u5217\uFF08", board.outbox.filter((o) => o.status !== "sent").length, "\uFF09"), /* @__PURE__ */ import_react10.default.createElement("div", { className: "tb-actions" }, /* @__PURE__ */ import_react10.default.createElement("button", { type: "button", className: "tb-btn tb-btn-sm", onClick: () => void board.flushOutbox() }, "\u7ACB\u5373\u63A8\u9001"), /* @__PURE__ */ import_react10.default.createElement("button", { type: "button", className: "tb-btn tb-btn-sm", onClick: () => void board.requeueOutbox() }, "\u91CD\u6392\u5931\u8D25\u9879"))), /* @__PURE__ */ import_react10.default.createElement("div", { className: "tb-setting-row" }, /* @__PURE__ */ import_react10.default.createElement("span", null, "\u5F85\u56DE\u6536\u5B64\u513F\u526F\u672C\uFF08", board.pendingCleanups.length, "\uFF09"), /* @__PURE__ */ import_react10.default.createElement("button", { type: "button", className: "tb-btn tb-btn-sm", onClick: () => void board.reclaimCleanups() }, "\u7ACB\u5373\u56DE\u6536"))), /* @__PURE__ */ import_react10.default.createElement("div", { className: "tb-modal-foot" }, /* @__PURE__ */ import_react10.default.createElement("button", { type: "button", className: "tb-btn tb-btn-primary", onClick: onClose }, "\u5B8C\u6210")));
 }
 function SessionTimelineModal({
   runs,
@@ -3085,7 +3334,7 @@ function SessionTimelineModal({
   const ordered = focusSessionId ? [...runs].sort(
     (a, b) => a.sessionId === focusSessionId ? -1 : b.sessionId === focusSessionId ? 1 : a.createdAt - b.createdAt
   ) : runs;
-  return /* @__PURE__ */ import_react7.default.createElement(import_react7.default.Fragment, null, /* @__PURE__ */ import_react7.default.createElement("div", { className: "tb-modal-head" }, /* @__PURE__ */ import_react7.default.createElement("h3", { className: "tb-modal-title" }, "AI \u6267\u884C\u8FC7\u7A0B\u4E0E\u771F\u5B9E\u4F1A\u8BDD"), /* @__PURE__ */ import_react7.default.createElement("button", { type: "button", className: "tb-btn tb-btn-sm tb-btn-ghost", onClick: onClose }, /* @__PURE__ */ import_react7.default.createElement(IconClose, { size: 14 }))), /* @__PURE__ */ import_react7.default.createElement("div", { className: "tb-modal-body" }, ordered.length === 0 ? /* @__PURE__ */ import_react7.default.createElement("div", { className: "tb-notice" }, "\u5F53\u524D\u4EFB\u52A1\u5C1A\u672A\u8BB0\u5F55\u6267\u884C\u4F1A\u8BDD\u3002") : /* @__PURE__ */ import_react7.default.createElement("div", { className: "tb-sess-timeline" }, ordered.map((run) => /* @__PURE__ */ import_react7.default.createElement("div", { key: run.id, className: `tb-sess-step${run.status === "accepted" ? " is-ok" : ""}` }, /* @__PURE__ */ import_react7.default.createElement("div", { className: "tb-sess-step-head" }, /* @__PURE__ */ import_react7.default.createElement("span", null, nodesById[run.nodeId]?.displayName ?? run.nodeId, " \xB7 ", run.role, " (v", run.specVersion, ")"), /* @__PURE__ */ import_react7.default.createElement("span", { className: "tb-sess-step-tag" }, run.status, " \xB7 ", formatShortTime(run.createdAt))), /* @__PURE__ */ import_react7.default.createElement("div", { className: "tb-sess-meta-path tb-row-between" }, /* @__PURE__ */ import_react7.default.createElement("span", null, "\u4F1A\u8BDD ID\uFF1A", run.sessionId), onJumpToDshSession ? /* @__PURE__ */ import_react7.default.createElement(
+  return /* @__PURE__ */ import_react10.default.createElement(import_react10.default.Fragment, null, /* @__PURE__ */ import_react10.default.createElement("div", { className: "tb-modal-head" }, /* @__PURE__ */ import_react10.default.createElement("h3", { className: "tb-modal-title" }, "AI \u6267\u884C\u8FC7\u7A0B\u4E0E\u771F\u5B9E\u4F1A\u8BDD"), /* @__PURE__ */ import_react10.default.createElement("button", { type: "button", className: "tb-btn tb-btn-sm tb-btn-ghost", onClick: onClose }, /* @__PURE__ */ import_react10.default.createElement(IconClose, { size: 14 }))), /* @__PURE__ */ import_react10.default.createElement("div", { className: "tb-modal-body" }, ordered.length === 0 ? /* @__PURE__ */ import_react10.default.createElement("div", { className: "tb-notice" }, "\u5F53\u524D\u4EFB\u52A1\u5C1A\u672A\u8BB0\u5F55\u6267\u884C\u4F1A\u8BDD\u3002") : /* @__PURE__ */ import_react10.default.createElement("div", { className: "tb-sess-timeline" }, ordered.map((run) => /* @__PURE__ */ import_react10.default.createElement("div", { key: run.id, className: `tb-sess-step${run.status === "accepted" ? " is-ok" : ""}` }, /* @__PURE__ */ import_react10.default.createElement("div", { className: "tb-sess-step-head" }, /* @__PURE__ */ import_react10.default.createElement("span", null, nodesById[run.nodeId]?.displayName ?? run.nodeId, " \xB7 ", run.role, " (v", run.specVersion, ")"), /* @__PURE__ */ import_react10.default.createElement("span", { className: "tb-sess-step-tag" }, run.status, " \xB7 ", formatShortTime(run.createdAt))), /* @__PURE__ */ import_react10.default.createElement("div", { className: "tb-sess-meta-path tb-row-between" }, /* @__PURE__ */ import_react10.default.createElement("span", null, "\u4F1A\u8BDD ID\uFF1A", run.sessionId), onJumpToDshSession ? /* @__PURE__ */ import_react10.default.createElement(
     "button",
     {
       type: "button",
@@ -3095,7 +3344,7 @@ function SessionTimelineModal({
       }
     },
     "\u6253\u5F00\u771F\u5B9E DSH \u4F1A\u8BDD \u203A"
-  ) : null), run.summary ? /* @__PURE__ */ import_react7.default.createElement("div", { className: "tb-sess-step-txt" }, run.summary) : null, run.artifactHash ? /* @__PURE__ */ import_react7.default.createElement("pre", { className: "tb-sess-step-code" }, "\u4EA7\u7269\u6307\u7EB9\uFF1A", run.artifactHash) : null)))));
+  ) : null), run.summary ? /* @__PURE__ */ import_react10.default.createElement("div", { className: "tb-sess-step-txt" }, run.summary) : null, run.artifactHash ? /* @__PURE__ */ import_react10.default.createElement("pre", { className: "tb-sess-step-code" }, "\u4EA7\u7269\u6307\u7EB9\uFF1A", run.artifactHash) : null)))));
 }
 function ReassignModal({
   board,
@@ -3106,8 +3355,8 @@ function ReassignModal({
   const candidates = board.nodes.filter(
     (n) => (n.connState === "active_online" || n.connState === "standby_wakeable") && !forbidNodeIds.includes(n.id)
   );
-  const [picked, setPicked] = (0, import_react7.useState)(candidates[0]?.id ?? "");
-  return /* @__PURE__ */ import_react7.default.createElement(import_react7.default.Fragment, null, /* @__PURE__ */ import_react7.default.createElement("div", { className: "tb-modal-head" }, /* @__PURE__ */ import_react7.default.createElement("h3", { className: "tb-modal-title" }, "\u8282\u70B9\u79BB\u7EBF\u505C\u7EBF \xB7 \u5904\u7406\u65B9\u5F0F"), /* @__PURE__ */ import_react7.default.createElement("button", { type: "button", className: "tb-btn tb-btn-sm tb-btn-ghost", onClick: onClose }, /* @__PURE__ */ import_react7.default.createElement(IconClose, { size: 14 }))), /* @__PURE__ */ import_react7.default.createElement("div", { className: "tb-modal-body" }, /* @__PURE__ */ import_react7.default.createElement("div", { className: "tb-notice tb-notice-warn" }, "\u505C\u7EBF\u539F\u56E0\uFF1A", task.stoppedReason ?? "\u6240\u9700\u8282\u70B9\u4E0D\u53EF\u8FBE", "\u3002\u7CFB\u7EDF\u7981\u6B62\u9759\u9ED8\u964D\u7EA7\u66FF\u4EE3\uFF0C\u8BF7\u660E\u786E\u9009\u62E9\uFF1A"), candidates.length === 0 ? /* @__PURE__ */ import_react7.default.createElement("div", { className: "tb-notice" }, "\u5F53\u524D\u6682\u65E0\u5176\u4ED6\u7B26\u5408\u6761\u4EF6\u7684\u5728\u7EBF\u8282\u70B9\uFF08\u590D\u6838\u6B65\u5DF2\u6392\u9664\u5F00\u53D1\u540C\u8282\u70B9\uFF09\u3002") : candidates.map((n) => /* @__PURE__ */ import_react7.default.createElement(
+  const [picked, setPicked] = (0, import_react10.useState)(candidates[0]?.id ?? "");
+  return /* @__PURE__ */ import_react10.default.createElement(import_react10.default.Fragment, null, /* @__PURE__ */ import_react10.default.createElement("div", { className: "tb-modal-head" }, /* @__PURE__ */ import_react10.default.createElement("h3", { className: "tb-modal-title" }, "\u8282\u70B9\u79BB\u7EBF\u505C\u7EBF \xB7 \u5904\u7406\u65B9\u5F0F"), /* @__PURE__ */ import_react10.default.createElement("button", { type: "button", className: "tb-btn tb-btn-sm tb-btn-ghost", onClick: onClose }, /* @__PURE__ */ import_react10.default.createElement(IconClose, { size: 14 }))), /* @__PURE__ */ import_react10.default.createElement("div", { className: "tb-modal-body" }, /* @__PURE__ */ import_react10.default.createElement("div", { className: "tb-notice tb-notice-warn" }, "\u505C\u7EBF\u539F\u56E0\uFF1A", task.stoppedReason ?? "\u6240\u9700\u8282\u70B9\u4E0D\u53EF\u8FBE", "\u3002\u7CFB\u7EDF\u7981\u6B62\u9759\u9ED8\u964D\u7EA7\u66FF\u4EE3\uFF0C\u8BF7\u660E\u786E\u9009\u62E9\uFF1A"), candidates.length === 0 ? /* @__PURE__ */ import_react10.default.createElement("div", { className: "tb-notice" }, "\u5F53\u524D\u6682\u65E0\u5176\u4ED6\u7B26\u5408\u6761\u4EF6\u7684\u5728\u7EBF\u8282\u70B9\uFF08\u590D\u6838\u6B65\u5DF2\u6392\u9664\u5F00\u53D1\u540C\u8282\u70B9\uFF09\u3002") : candidates.map((n) => /* @__PURE__ */ import_react10.default.createElement(
     "button",
     {
       key: n.id,
@@ -3115,9 +3364,9 @@ function ReassignModal({
       className: `tb-approach${picked === n.id ? " picked" : ""}`,
       onClick: () => setPicked(n.id)
     },
-    /* @__PURE__ */ import_react7.default.createElement("strong", null, n.displayName),
-    /* @__PURE__ */ import_react7.default.createElement("span", { className: "tb-approach-desc" }, CONN_META[n.connState].label, " \xB7 \u5E76\u53D1\u4E0A\u9650 ", n.maxConcurrency)
-  ))), /* @__PURE__ */ import_react7.default.createElement("div", { className: "tb-modal-foot" }, /* @__PURE__ */ import_react7.default.createElement("button", { type: "button", className: "tb-btn", onClick: onClose }, "\u4FDD\u6301\u6682\u505C\uFF0C\u7B49\u5F85\u6062\u590D"), /* @__PURE__ */ import_react7.default.createElement(
+    /* @__PURE__ */ import_react10.default.createElement("strong", null, n.displayName),
+    /* @__PURE__ */ import_react10.default.createElement("span", { className: "tb-approach-desc" }, CONN_META[n.connState].label, " \xB7 \u5E76\u53D1\u4E0A\u9650 ", n.maxConcurrency)
+  ))), /* @__PURE__ */ import_react10.default.createElement("div", { className: "tb-modal-foot" }, /* @__PURE__ */ import_react10.default.createElement("button", { type: "button", className: "tb-btn", onClick: onClose }, "\u4FDD\u6301\u6682\u505C\uFF0C\u7B49\u5F85\u6062\u590D"), /* @__PURE__ */ import_react10.default.createElement(
     "button",
     {
       type: "button",
@@ -3138,13 +3387,13 @@ function PreflightModal({
   initialMode,
   onClose
 }) {
-  const [mode, setMode] = (0, import_react7.useState)(initialMode);
-  const [baseline, setBaseline] = (0, import_react7.useState)(void 0);
-  const [report, setReport] = (0, import_react7.useState)(null);
-  const [loading, setLoading] = (0, import_react7.useState)(false);
-  const showToastRef = (0, import_react7.useRef)(board.showToast);
+  const [mode, setMode] = (0, import_react10.useState)(initialMode);
+  const [baseline, setBaseline] = (0, import_react10.useState)(void 0);
+  const [report, setReport] = (0, import_react10.useState)(null);
+  const [loading, setLoading] = (0, import_react10.useState)(false);
+  const showToastRef = (0, import_react10.useRef)(board.showToast);
   showToastRef.current = board.showToast;
-  (0, import_react7.useEffect)(() => {
+  (0, import_react10.useEffect)(() => {
     let cancelled = false;
     setLoading(true);
     void board.api.runPreflight(task.id, { mode, chosenBaseline: baseline }).then((res) => {
@@ -3159,7 +3408,7 @@ function PreflightModal({
     };
   }, [baseline, board.api, mode, task.id]);
   const canProceed = report && (mode === "local_merge" ? report.canLocalAutoMerge : report.canOpenPr) && board.connectionState === "connected";
-  return /* @__PURE__ */ import_react7.default.createElement(import_react7.default.Fragment, null, /* @__PURE__ */ import_react7.default.createElement("div", { className: "tb-modal-head" }, /* @__PURE__ */ import_react7.default.createElement("h3", { className: "tb-modal-title" }, "\u6536\u5DE5\u524D 5 \u9879 Pre-flight \u5B89\u5168\u68C0\u67E5"), /* @__PURE__ */ import_react7.default.createElement("button", { type: "button", className: "tb-btn tb-btn-sm tb-btn-ghost", onClick: onClose }, /* @__PURE__ */ import_react7.default.createElement(IconClose, { size: 14 }))), /* @__PURE__ */ import_react7.default.createElement("div", { className: "tb-modal-body" }, /* @__PURE__ */ import_react7.default.createElement("div", { className: "tb-seg" }, /* @__PURE__ */ import_react7.default.createElement("button", { type: "button", className: mode === "pr_open" ? "active" : "", onClick: () => setMode("pr_open") }, "\u63A8\u5206\u652F\u5F00 PR"), /* @__PURE__ */ import_react7.default.createElement("button", { type: "button", className: mode === "local_merge" ? "active" : "", onClick: () => setMode("local_merge") }, "\u672C\u5730\u5408\u5E76\u5F52\u6863")), loading || !report ? /* @__PURE__ */ import_react7.default.createElement("div", { className: "tb-notice" }, "\u6B63\u5728\u6267\u884C 5 \u9879\u5B89\u5168\u9884\u68C0\u2026") : /* @__PURE__ */ import_react7.default.createElement("div", null, /* @__PURE__ */ import_react7.default.createElement("div", { className: "tb-preflight-row" }, /* @__PURE__ */ import_react7.default.createElement("span", null, "\u2460 \u4E3B\u5DE5\u4F5C\u533A\u672A\u63D0\u4EA4\u6539\u52A8"), /* @__PURE__ */ import_react7.default.createElement("span", { className: `tb-pill ${report.dirtyMainWorktree.ok ? "tb-pill-ok" : "tb-pill-warn"}` }, report.dirtyMainWorktree.dirtyCount, " \u9879")), /* @__PURE__ */ import_react7.default.createElement("div", { className: "tb-preflight-row" }, /* @__PURE__ */ import_react7.default.createElement("span", null, "\u2461 ahead / behind \u57FA\u7EBF"), /* @__PURE__ */ import_react7.default.createElement("span", { className: "tb-pill" }, "+", report.aheadBehind.ahead, " / -", report.aheadBehind.behind)), report.aheadBehind.requiresBaselineChoice ? /* @__PURE__ */ import_react7.default.createElement("div", { className: "tb-notice tb-notice-warn", style: { marginTop: 6 } }, /* @__PURE__ */ import_react7.default.createElement("div", { style: { marginBottom: 6 } }, "\u68C0\u6D4B\u5230\u672C\u5730\u5206\u652F\u4E0E\u8FDC\u7AEF\u57FA\u7EBF\u504F\u79BB\uFF0C\u8BF7\u660E\u786E\u9009\u62E9 PR \u57FA\u7EBF\uFF08\u4E25\u7981\u9759\u9ED8\u5939\u5E26\uFF09\uFF1A"), /* @__PURE__ */ import_react7.default.createElement("div", { className: "tb-actions" }, /* @__PURE__ */ import_react7.default.createElement(
+  return /* @__PURE__ */ import_react10.default.createElement(import_react10.default.Fragment, null, /* @__PURE__ */ import_react10.default.createElement("div", { className: "tb-modal-head" }, /* @__PURE__ */ import_react10.default.createElement("h3", { className: "tb-modal-title" }, "\u6536\u5DE5\u524D 5 \u9879 Pre-flight \u5B89\u5168\u68C0\u67E5"), /* @__PURE__ */ import_react10.default.createElement("button", { type: "button", className: "tb-btn tb-btn-sm tb-btn-ghost", onClick: onClose }, /* @__PURE__ */ import_react10.default.createElement(IconClose, { size: 14 }))), /* @__PURE__ */ import_react10.default.createElement("div", { className: "tb-modal-body" }, /* @__PURE__ */ import_react10.default.createElement("div", { className: "tb-seg" }, /* @__PURE__ */ import_react10.default.createElement("button", { type: "button", className: mode === "pr_open" ? "active" : "", onClick: () => setMode("pr_open") }, "\u63A8\u5206\u652F\u5F00 PR"), /* @__PURE__ */ import_react10.default.createElement("button", { type: "button", className: mode === "local_merge" ? "active" : "", onClick: () => setMode("local_merge") }, "\u672C\u5730\u5408\u5E76\u5F52\u6863")), loading || !report ? /* @__PURE__ */ import_react10.default.createElement("div", { className: "tb-notice" }, "\u6B63\u5728\u6267\u884C 5 \u9879\u5B89\u5168\u9884\u68C0\u2026") : /* @__PURE__ */ import_react10.default.createElement("div", null, /* @__PURE__ */ import_react10.default.createElement("div", { className: "tb-preflight-row" }, /* @__PURE__ */ import_react10.default.createElement("span", null, "\u2460 \u4E3B\u5DE5\u4F5C\u533A\u672A\u63D0\u4EA4\u6539\u52A8"), /* @__PURE__ */ import_react10.default.createElement("span", { className: `tb-pill ${report.dirtyMainWorktree.ok ? "tb-pill-ok" : "tb-pill-warn"}` }, report.dirtyMainWorktree.dirtyCount, " \u9879")), /* @__PURE__ */ import_react10.default.createElement("div", { className: "tb-preflight-row" }, /* @__PURE__ */ import_react10.default.createElement("span", null, "\u2461 ahead / behind \u57FA\u7EBF"), /* @__PURE__ */ import_react10.default.createElement("span", { className: "tb-pill" }, "+", report.aheadBehind.ahead, " / -", report.aheadBehind.behind)), report.aheadBehind.requiresBaselineChoice ? /* @__PURE__ */ import_react10.default.createElement("div", { className: "tb-notice tb-notice-warn", style: { marginTop: 6 } }, /* @__PURE__ */ import_react10.default.createElement("div", { style: { marginBottom: 6 } }, "\u68C0\u6D4B\u5230\u672C\u5730\u5206\u652F\u4E0E\u8FDC\u7AEF\u57FA\u7EBF\u504F\u79BB\uFF0C\u8BF7\u660E\u786E\u9009\u62E9 PR \u57FA\u7EBF\uFF08\u4E25\u7981\u9759\u9ED8\u5939\u5E26\uFF09\uFF1A"), /* @__PURE__ */ import_react10.default.createElement("div", { className: "tb-actions" }, /* @__PURE__ */ import_react10.default.createElement(
     "button",
     {
       type: "button",
@@ -3168,7 +3417,7 @@ function PreflightModal({
     },
     "origin/",
     report.aheadBehind.baseBranch ?? "main"
-  ), /* @__PURE__ */ import_react7.default.createElement(
+  ), /* @__PURE__ */ import_react10.default.createElement(
     "button",
     {
       type: "button",
@@ -3176,7 +3425,7 @@ function PreflightModal({
       onClick: () => setBaseline("local_head")
     },
     "\u672C\u5730 HEAD"
-  ))) : null, /* @__PURE__ */ import_react7.default.createElement("div", { className: "tb-preflight-row" }, /* @__PURE__ */ import_react7.default.createElement("span", null, "\u2462 merge-tree \u65E0\u75D5\u51B2\u7A81\u9884\u6F14"), /* @__PURE__ */ import_react7.default.createElement("span", { className: `tb-pill ${report.mergeTree.ok ? "tb-pill-ok" : "tb-pill-danger"}` }, report.mergeTree.hasConflicts ? "\u6709\u51B2\u7A81" : "\u65E0\u51B2\u7A81")), /* @__PURE__ */ import_react7.default.createElement("div", { className: "tb-preflight-row" }, /* @__PURE__ */ import_react7.default.createElement("span", null, "\u2463 \u4EA7\u7269\u6307\u7EB9\u4E0E\u8DEF\u5F84\u536B\u751F"), /* @__PURE__ */ import_react7.default.createElement("span", { className: `tb-pill ${report.artifactHygiene.ok ? "tb-pill-ok" : "tb-pill-danger"}` }, report.artifactHygiene.ok ? "\u4E00\u81F4" : "\u62E6\u622A")), /* @__PURE__ */ import_react7.default.createElement("div", { className: "tb-preflight-row" }, /* @__PURE__ */ import_react7.default.createElement("span", null, "\u2464 \u4ED3\u5E93\u5408\u5E76\u4E92\u65A5\u9501"), /* @__PURE__ */ import_react7.default.createElement("span", { className: `tb-pill ${report.mergeMutex.ok ? "tb-pill-ok" : "tb-pill-warn"}` }, report.mergeMutex.ok ? "\u7A7A\u95F2" : "\u5360\u7528\u4E2D")), report.blockers.map((b, idx) => /* @__PURE__ */ import_react7.default.createElement("div", { key: idx, className: "tb-notice tb-notice-danger", style: { marginTop: 6 } }, b.message)), report.rollbackTemplate ? /* @__PURE__ */ import_react7.default.createElement("pre", { className: "tb-mono", style: { marginTop: 8 } }, "\u56DE\u6EDA\u6307\u5F15\uFF1A", report.rollbackTemplate) : null)), /* @__PURE__ */ import_react7.default.createElement("div", { className: "tb-modal-foot" }, /* @__PURE__ */ import_react7.default.createElement("button", { type: "button", className: "tb-btn", onClick: onClose }, "\u8FD4\u56DE"), /* @__PURE__ */ import_react7.default.createElement(
+  ))) : null, /* @__PURE__ */ import_react10.default.createElement("div", { className: "tb-preflight-row" }, /* @__PURE__ */ import_react10.default.createElement("span", null, "\u2462 merge-tree \u65E0\u75D5\u51B2\u7A81\u9884\u6F14"), /* @__PURE__ */ import_react10.default.createElement("span", { className: `tb-pill ${report.mergeTree.ok ? "tb-pill-ok" : "tb-pill-danger"}` }, report.mergeTree.hasConflicts ? "\u6709\u51B2\u7A81" : "\u65E0\u51B2\u7A81")), /* @__PURE__ */ import_react10.default.createElement("div", { className: "tb-preflight-row" }, /* @__PURE__ */ import_react10.default.createElement("span", null, "\u2463 \u4EA7\u7269\u6307\u7EB9\u4E0E\u8DEF\u5F84\u536B\u751F"), /* @__PURE__ */ import_react10.default.createElement("span", { className: `tb-pill ${report.artifactHygiene.ok ? "tb-pill-ok" : "tb-pill-danger"}` }, report.artifactHygiene.ok ? "\u4E00\u81F4" : "\u62E6\u622A")), /* @__PURE__ */ import_react10.default.createElement("div", { className: "tb-preflight-row" }, /* @__PURE__ */ import_react10.default.createElement("span", null, "\u2464 \u4ED3\u5E93\u5408\u5E76\u4E92\u65A5\u9501"), /* @__PURE__ */ import_react10.default.createElement("span", { className: `tb-pill ${report.mergeMutex.ok ? "tb-pill-ok" : "tb-pill-warn"}` }, report.mergeMutex.ok ? "\u7A7A\u95F2" : "\u5360\u7528\u4E2D")), report.blockers.map((b, idx) => /* @__PURE__ */ import_react10.default.createElement("div", { key: idx, className: "tb-notice tb-notice-danger", style: { marginTop: 6 } }, b.message)), report.rollbackTemplate ? /* @__PURE__ */ import_react10.default.createElement("pre", { className: "tb-mono", style: { marginTop: 8 } }, "\u56DE\u6EDA\u6307\u5F15\uFF1A", report.rollbackTemplate) : null)), /* @__PURE__ */ import_react10.default.createElement("div", { className: "tb-modal-foot" }, /* @__PURE__ */ import_react10.default.createElement("button", { type: "button", className: "tb-btn", onClick: onClose }, "\u8FD4\u56DE"), /* @__PURE__ */ import_react10.default.createElement(
     "button",
     {
       type: "button",
@@ -3197,9 +3446,9 @@ function NodesPopover({
   board,
   onClose
 }) {
-  return /* @__PURE__ */ import_react8.default.createElement(TbPortal, { reducedMotion: board.prefs.reducedMotion }, /* @__PURE__ */ import_react8.default.createElement("div", { className: "tb-pop-backdrop", onClick: onClose }), /* @__PURE__ */ import_react8.default.createElement("div", { className: "tb-popover", role: "dialog", "aria-label": "AI \u52A9\u624B\u6C60\u4E0E\u5E76\u53D1\u4E0A\u9650" }, /* @__PURE__ */ import_react8.default.createElement("div", { className: "tb-row-between" }, /* @__PURE__ */ import_react8.default.createElement("strong", { style: { fontSize: 13.5 } }, "AI \u52A9\u624B\u6C60\u4E0E\u5E76\u53D1\u4E0A\u9650"), /* @__PURE__ */ import_react8.default.createElement("button", { type: "button", className: "tb-btn tb-btn-sm tb-btn-ghost", onClick: onClose }, /* @__PURE__ */ import_react8.default.createElement(IconClose, { size: 14 }))), board.nodes.length === 0 ? /* @__PURE__ */ import_react8.default.createElement("div", { className: "tb-notice" }, "\u5C1A\u672A\u767B\u8BB0\u534F\u4F5C\u8282\u70B9\uFF0C\u8BF7\u5148\u901A\u8FC7 MCP / API \u6CE8\u518C\u8282\u70B9\u3002") : board.nodes.map((node) => {
+  return /* @__PURE__ */ import_react11.default.createElement(TbPortal, { reducedMotion: board.prefs.reducedMotion }, /* @__PURE__ */ import_react11.default.createElement("div", { className: "tb-pop-backdrop", onClick: onClose }), /* @__PURE__ */ import_react11.default.createElement("div", { className: "tb-popover", role: "dialog", "aria-label": "AI \u52A9\u624B\u6C60\u4E0E\u5E76\u53D1\u4E0A\u9650" }, /* @__PURE__ */ import_react11.default.createElement("div", { className: "tb-row-between" }, /* @__PURE__ */ import_react11.default.createElement("strong", { style: { fontSize: 13.5 } }, "AI \u52A9\u624B\u6C60\u4E0E\u5E76\u53D1\u4E0A\u9650"), /* @__PURE__ */ import_react11.default.createElement("button", { type: "button", className: "tb-btn tb-btn-sm tb-btn-ghost", onClick: onClose }, /* @__PURE__ */ import_react11.default.createElement(IconClose, { size: 14 }))), board.nodes.length === 0 ? /* @__PURE__ */ import_react11.default.createElement("div", { className: "tb-notice" }, "\u5C1A\u672A\u767B\u8BB0\u534F\u4F5C\u8282\u70B9\uFF0C\u8BF7\u5148\u901A\u8FC7 MCP / API \u6CE8\u518C\u8282\u70B9\u3002") : board.nodes.map((node) => {
     const meta = CONN_META[node.connState];
-    return /* @__PURE__ */ import_react8.default.createElement("div", { key: node.id, className: "tb-node-item" }, /* @__PURE__ */ import_react8.default.createElement("div", { className: "tb-row-between" }, /* @__PURE__ */ import_react8.default.createElement("span", { className: "tb-node-name" }, /* @__PURE__ */ import_react8.default.createElement(NodeGlyph, { connState: node.connState }), /* @__PURE__ */ import_react8.default.createElement("span", null, node.displayName), /* @__PURE__ */ import_react8.default.createElement("span", { className: `tb-pill ${meta.pillCls}` }, meta.label)), /* @__PURE__ */ import_react8.default.createElement("span", { className: "tb-stepper" }, /* @__PURE__ */ import_react8.default.createElement(
+    return /* @__PURE__ */ import_react11.default.createElement("div", { key: node.id, className: "tb-node-item" }, /* @__PURE__ */ import_react11.default.createElement("div", { className: "tb-row-between" }, /* @__PURE__ */ import_react11.default.createElement("span", { className: "tb-node-name" }, /* @__PURE__ */ import_react11.default.createElement(NodeGlyph, { connState: node.connState }), /* @__PURE__ */ import_react11.default.createElement("span", null, node.displayName), /* @__PURE__ */ import_react11.default.createElement("span", { className: `tb-pill ${meta.pillCls}` }, meta.label)), /* @__PURE__ */ import_react11.default.createElement("span", { className: "tb-stepper" }, /* @__PURE__ */ import_react11.default.createElement(
       "button",
       {
         type: "button",
@@ -3207,7 +3456,7 @@ function NodesPopover({
         onClick: () => void board.setNodeConcurrency(node.id, node.maxConcurrency - 1)
       },
       "\u2212"
-    ), /* @__PURE__ */ import_react8.default.createElement("span", null, node.maxConcurrency), /* @__PURE__ */ import_react8.default.createElement(
+    ), /* @__PURE__ */ import_react11.default.createElement("span", null, node.maxConcurrency), /* @__PURE__ */ import_react11.default.createElement(
       "button",
       {
         type: "button",
@@ -3215,7 +3464,7 @@ function NodesPopover({
         onClick: () => void board.setNodeConcurrency(node.id, node.maxConcurrency + 1)
       },
       "+"
-    ))), node.errorReason ? /* @__PURE__ */ import_react8.default.createElement("div", { className: "tb-notice tb-notice-danger" }, node.errorReason) : null, /* @__PURE__ */ import_react8.default.createElement("div", { className: "tb-tags" }, node.verifiedCapabilities.map((c) => /* @__PURE__ */ import_react8.default.createElement("span", { key: `v_${c}`, className: "tb-pill tb-pill-ok" }, "\u2713 ", c)), node.declaredCapabilities.filter((c) => !node.verifiedCapabilities.includes(c)).map((c) => /* @__PURE__ */ import_react8.default.createElement("span", { key: `d_${c}`, className: "tb-pill" }, c))), /* @__PURE__ */ import_react8.default.createElement("div", { className: "tb-node-foot" }, /* @__PURE__ */ import_react8.default.createElement("span", null, node.loadState === "busy" ? "\u5FD9\u788C\u4E2D" : "\u7A7A\u95F2"), /* @__PURE__ */ import_react8.default.createElement(
+    ))), node.errorReason ? /* @__PURE__ */ import_react11.default.createElement("div", { className: "tb-notice tb-notice-danger" }, node.errorReason) : null, /* @__PURE__ */ import_react11.default.createElement("div", { className: "tb-tags" }, node.verifiedCapabilities.map((c) => /* @__PURE__ */ import_react11.default.createElement("span", { key: `v_${c}`, className: "tb-pill tb-pill-ok" }, "\u2713 ", c)), node.declaredCapabilities.filter((c) => !node.verifiedCapabilities.includes(c)).map((c) => /* @__PURE__ */ import_react11.default.createElement("span", { key: `d_${c}`, className: "tb-pill" }, c))), /* @__PURE__ */ import_react11.default.createElement("div", { className: "tb-node-foot" }, /* @__PURE__ */ import_react11.default.createElement("span", null, node.loadState === "busy" ? "\u5FD9\u788C\u4E2D" : "\u7A7A\u95F2"), /* @__PURE__ */ import_react11.default.createElement(
       "button",
       {
         type: "button",
@@ -3231,7 +3480,7 @@ function LegendPopover({
   reducedMotion,
   onClose
 }) {
-  return /* @__PURE__ */ import_react8.default.createElement(TbPortal, { reducedMotion }, /* @__PURE__ */ import_react8.default.createElement("div", { className: "tb-pop-backdrop", onClick: onClose }), /* @__PURE__ */ import_react8.default.createElement("div", { className: "tb-popover tb-legend-pop", role: "dialog", "aria-label": "\u56FE\u4F8B\u8BF4\u660E" }, /* @__PURE__ */ import_react8.default.createElement("div", { className: "tb-row-between" }, /* @__PURE__ */ import_react8.default.createElement("strong", { style: { fontSize: 13 } }, "\u56FE\u4F8B\u8BF4\u660E"), /* @__PURE__ */ import_react8.default.createElement("button", { type: "button", className: "tb-btn tb-btn-sm tb-btn-ghost", onClick: onClose }, /* @__PURE__ */ import_react8.default.createElement(IconClose, { size: 14 }))), /* @__PURE__ */ import_react8.default.createElement("div", { className: "tb-node-foot" }, /* @__PURE__ */ import_react8.default.createElement("span", { className: "tb-dot tb-dot-confirm" }), " \u7B49\u4F60\u786E\u8BA4\u9700\u6C42"), /* @__PURE__ */ import_react8.default.createElement("div", { className: "tb-node-foot" }, /* @__PURE__ */ import_react8.default.createElement("span", { className: "tb-dot tb-dot-dev" }), " AI \u6B63\u5728\u5B9E\u73B0\uFF08\u7A7A\u5FC3\u73AF = \u6392\u961F\uFF09"), /* @__PURE__ */ import_react8.default.createElement("div", { className: "tb-node-foot" }, /* @__PURE__ */ import_react8.default.createElement("span", { className: "tb-dot tb-dot-verify" }), " \u81EA\u52A8\u673A\u68B0\u68C0\u67E5\u4E0E\u76F2\u5BA1"), /* @__PURE__ */ import_react8.default.createElement("div", { className: "tb-node-foot" }, /* @__PURE__ */ import_react8.default.createElement("span", { className: "tb-dot tb-dot-test" }), " \u7B49\u4F60\u5B9E\u6D4B\u9A8C\u6536"), /* @__PURE__ */ import_react8.default.createElement("div", { className: "tb-node-foot" }, /* @__PURE__ */ import_react8.default.createElement("span", { className: "tb-dot tb-dot-warn" }), " \u8282\u70B9\u79BB\u7EBF\u5DF2\u505C\u7EBF"), /* @__PURE__ */ import_react8.default.createElement("div", { className: "tb-node-foot" }, /* @__PURE__ */ import_react8.default.createElement("span", { className: "tb-dot tb-dot-danger" }), " \u9632\u4F5C\u5F0A\u68C0\u67E5\u62E6\u622A")));
+  return /* @__PURE__ */ import_react11.default.createElement(TbPortal, { reducedMotion }, /* @__PURE__ */ import_react11.default.createElement("div", { className: "tb-pop-backdrop", onClick: onClose }), /* @__PURE__ */ import_react11.default.createElement("div", { className: "tb-popover tb-legend-pop", role: "dialog", "aria-label": "\u56FE\u4F8B\u8BF4\u660E" }, /* @__PURE__ */ import_react11.default.createElement("div", { className: "tb-row-between" }, /* @__PURE__ */ import_react11.default.createElement("strong", { style: { fontSize: 13 } }, "\u56FE\u4F8B\u8BF4\u660E"), /* @__PURE__ */ import_react11.default.createElement("button", { type: "button", className: "tb-btn tb-btn-sm tb-btn-ghost", onClick: onClose }, /* @__PURE__ */ import_react11.default.createElement(IconClose, { size: 14 }))), /* @__PURE__ */ import_react11.default.createElement("div", { className: "tb-node-foot" }, /* @__PURE__ */ import_react11.default.createElement("span", { className: "tb-dot tb-dot-confirm" }), " \u7B49\u4F60\u786E\u8BA4\u9700\u6C42"), /* @__PURE__ */ import_react11.default.createElement("div", { className: "tb-node-foot" }, /* @__PURE__ */ import_react11.default.createElement("span", { className: "tb-dot tb-dot-dev" }), " AI \u6B63\u5728\u5B9E\u73B0\uFF08\u7A7A\u5FC3\u73AF = \u6392\u961F\uFF09"), /* @__PURE__ */ import_react11.default.createElement("div", { className: "tb-node-foot" }, /* @__PURE__ */ import_react11.default.createElement("span", { className: "tb-dot tb-dot-verify" }), " \u81EA\u52A8\u673A\u68B0\u68C0\u67E5\u4E0E\u76F2\u5BA1"), /* @__PURE__ */ import_react11.default.createElement("div", { className: "tb-node-foot" }, /* @__PURE__ */ import_react11.default.createElement("span", { className: "tb-dot tb-dot-test" }), " \u7B49\u4F60\u5B9E\u6D4B\u9A8C\u6536"), /* @__PURE__ */ import_react11.default.createElement("div", { className: "tb-node-foot" }, /* @__PURE__ */ import_react11.default.createElement("span", { className: "tb-dot tb-dot-warn" }), " \u8282\u70B9\u79BB\u7EBF\u5DF2\u505C\u7EBF"), /* @__PURE__ */ import_react11.default.createElement("div", { className: "tb-node-foot" }, /* @__PURE__ */ import_react11.default.createElement("span", { className: "tb-dot tb-dot-danger" }), " \u9632\u4F5C\u5F0A\u68C0\u67E5\u62E6\u622A")));
 }
 function BoardModalHost({
   modal,
@@ -3240,7 +3489,7 @@ function BoardModalHost({
   onClose
 }) {
   if (!modal) return null;
-  return /* @__PURE__ */ import_react8.default.createElement(TbPortal, { reducedMotion: board.prefs.reducedMotion }, /* @__PURE__ */ import_react8.default.createElement("div", { className: "tb-modal-wrap", onClick: onClose }, /* @__PURE__ */ import_react8.default.createElement(
+  return /* @__PURE__ */ import_react11.default.createElement(TbPortal, { reducedMotion: board.prefs.reducedMotion }, /* @__PURE__ */ import_react11.default.createElement("div", { className: "tb-modal-wrap", onClick: onClose }, /* @__PURE__ */ import_react11.default.createElement(
     "div",
     {
       className: `tb-modal${modal.kind === "session" || modal.kind === "preflight" ? " tb-modal-lg" : ""}`,
@@ -3248,7 +3497,7 @@ function BoardModalHost({
       "aria-modal": true,
       onClick: (e) => e.stopPropagation()
     },
-    modal.kind === "create-task" ? /* @__PURE__ */ import_react8.default.createElement(
+    modal.kind === "create-task" ? /* @__PURE__ */ import_react11.default.createElement(
       CreateTaskModal,
       {
         board,
@@ -3257,7 +3506,7 @@ function BoardModalHost({
         prefillText: modal.prefillText,
         onClose
       }
-    ) : modal.kind === "add-project" ? /* @__PURE__ */ import_react8.default.createElement(AddProjectModal, { board, onClose }) : modal.kind === "remove-project" ? /* @__PURE__ */ import_react8.default.createElement(
+    ) : modal.kind === "add-project" ? /* @__PURE__ */ import_react11.default.createElement(AddProjectModal, { board, onClose }) : modal.kind === "remove-project" ? /* @__PURE__ */ import_react11.default.createElement(
       RemoveProjectModal,
       {
         board,
@@ -3265,7 +3514,7 @@ function BoardModalHost({
         activeCount: modal.activeCount,
         onClose
       }
-    ) : modal.kind === "cancel-task" ? /* @__PURE__ */ import_react8.default.createElement(CancelTaskModal, { board, task: modal.task, onClose }) : modal.kind === "settings" ? /* @__PURE__ */ import_react8.default.createElement(SettingsModal, { board, onClose }) : modal.kind === "session" ? /* @__PURE__ */ import_react8.default.createElement(
+    ) : modal.kind === "cancel-task" ? /* @__PURE__ */ import_react11.default.createElement(CancelTaskModal, { board, task: modal.task, onClose }) : modal.kind === "settings" ? /* @__PURE__ */ import_react11.default.createElement(SettingsModal, { board, onClose }) : modal.kind === "session" ? /* @__PURE__ */ import_react11.default.createElement(
       SessionTimelineModal,
       {
         runs: board.runsByTask[modal.taskId] ?? [],
@@ -3274,7 +3523,7 @@ function BoardModalHost({
         onJumpToDshSession: board.onJumpToDshSession,
         onClose
       }
-    ) : modal.kind === "reassign" ? /* @__PURE__ */ import_react8.default.createElement(
+    ) : modal.kind === "reassign" ? /* @__PURE__ */ import_react11.default.createElement(
       ReassignModal,
       {
         board,
@@ -3282,7 +3531,7 @@ function BoardModalHost({
         forbidNodeIds: modal.forbidNodeIds,
         onClose
       }
-    ) : modal.kind === "preflight" ? /* @__PURE__ */ import_react8.default.createElement(
+    ) : modal.kind === "preflight" ? /* @__PURE__ */ import_react11.default.createElement(
       PreflightModal,
       {
         board,
@@ -3300,11 +3549,12 @@ function CreateTaskModal({
   prefillText,
   onClose
 }) {
-  const [projectId, setProjectId] = (0, import_react8.useState)(defaultProjectId ?? projects[0]?.id ?? "");
-  const [title, setTitle] = (0, import_react8.useState)(prefillText ?? "");
-  const [summary, setSummary] = (0, import_react8.useState)("");
-  const [deviceTarget, setDeviceTarget] = (0, import_react8.useState)("both");
-  const [submitting, setSubmitting] = (0, import_react8.useState)(false);
+  const [projectId, setProjectId] = (0, import_react11.useState)(defaultProjectId ?? projects[0]?.id ?? "");
+  const [title, setTitle] = (0, import_react11.useState)(prefillText ?? "");
+  const [summary, setSummary] = (0, import_react11.useState)("");
+  const [deviceTarget, setDeviceTarget] = (0, import_react11.useState)("both");
+  const [pendingFiles, setPendingFiles] = (0, import_react11.useState)([]);
+  const [submitting, setSubmitting] = (0, import_react11.useState)(false);
   const submit = async () => {
     if (!projectId || !title.trim()) return;
     setSubmitting(true);
@@ -3314,10 +3564,15 @@ function CreateTaskModal({
       summary: summary.trim(),
       deviceTestTarget: deviceTarget
     });
+    if (created && pendingFiles.length > 0) {
+      for (const file of pendingFiles) {
+        await board.uploadTaskAttachment(created.id, file);
+      }
+    }
     setSubmitting(false);
     if (created) onClose();
   };
-  return /* @__PURE__ */ import_react8.default.createElement(import_react8.default.Fragment, null, /* @__PURE__ */ import_react8.default.createElement("div", { className: "tb-modal-head" }, /* @__PURE__ */ import_react8.default.createElement("h3", { className: "tb-modal-title" }, "\u63D0\u65B0\u9700\u6C42"), /* @__PURE__ */ import_react8.default.createElement("button", { type: "button", className: "tb-btn tb-btn-sm tb-btn-ghost", onClick: onClose }, /* @__PURE__ */ import_react8.default.createElement(IconClose, { size: 14 }))), /* @__PURE__ */ import_react8.default.createElement("div", { className: "tb-modal-body" }, /* @__PURE__ */ import_react8.default.createElement("div", null, /* @__PURE__ */ import_react8.default.createElement("label", { className: "tb-label" }, "\u6240\u5C5E\u9879\u76EE"), /* @__PURE__ */ import_react8.default.createElement("select", { className: "tb-select", value: projectId, onChange: (e) => setProjectId(e.target.value) }, projects.map((p) => /* @__PURE__ */ import_react8.default.createElement("option", { key: p.id, value: p.id }, p.name)))), /* @__PURE__ */ import_react8.default.createElement("div", null, /* @__PURE__ */ import_react8.default.createElement("label", { className: "tb-label" }, "\u4E00\u53E5\u8BDD\u60F3\u6CD5"), /* @__PURE__ */ import_react8.default.createElement(
+  return /* @__PURE__ */ import_react11.default.createElement(import_react11.default.Fragment, null, /* @__PURE__ */ import_react11.default.createElement("div", { className: "tb-modal-head" }, /* @__PURE__ */ import_react11.default.createElement("h3", { className: "tb-modal-title" }, "\u63D0\u65B0\u9700\u6C42"), /* @__PURE__ */ import_react11.default.createElement("button", { type: "button", className: "tb-btn tb-btn-sm tb-btn-ghost", onClick: onClose }, /* @__PURE__ */ import_react11.default.createElement(IconClose, { size: 14 }))), /* @__PURE__ */ import_react11.default.createElement("div", { className: "tb-modal-body" }, /* @__PURE__ */ import_react11.default.createElement("div", null, /* @__PURE__ */ import_react11.default.createElement("label", { className: "tb-label" }, "\u6240\u5C5E\u9879\u76EE"), /* @__PURE__ */ import_react11.default.createElement("select", { className: "tb-select", value: projectId, onChange: (e) => setProjectId(e.target.value) }, projects.map((p) => /* @__PURE__ */ import_react11.default.createElement("option", { key: p.id, value: p.id }, p.name)))), /* @__PURE__ */ import_react11.default.createElement("div", null, /* @__PURE__ */ import_react11.default.createElement("label", { className: "tb-label" }, "\u4E00\u53E5\u8BDD\u60F3\u6CD5"), /* @__PURE__ */ import_react11.default.createElement(
     "input",
     {
       className: "tb-input",
@@ -3325,7 +3580,7 @@ function CreateTaskModal({
       placeholder: "\u4F8B\u5982\uFF1A\u652F\u6301\u4EFB\u52A1\u5361\u7247\u5BFC\u51FA\u5F52\u6863\u62A5\u544A",
       onChange: (e) => setTitle(e.target.value)
     }
-  )), /* @__PURE__ */ import_react8.default.createElement("div", null, /* @__PURE__ */ import_react8.default.createElement("label", { className: "tb-label" }, "\u8865\u5145\u80CC\u666F\uFF08\u53EF\u9009\uFF09"), /* @__PURE__ */ import_react8.default.createElement(
+  )), /* @__PURE__ */ import_react11.default.createElement("div", null, /* @__PURE__ */ import_react11.default.createElement("label", { className: "tb-label" }, "\u8865\u5145\u80CC\u666F\uFF08\u53EF\u9009\uFF09"), /* @__PURE__ */ import_react11.default.createElement(
     "textarea",
     {
       className: "tb-textarea",
@@ -3333,17 +3588,25 @@ function CreateTaskModal({
       placeholder: "\u4E0D\u7528\u4E00\u6B21\u5199\u5168\uFF0CAI \u4F1A\u5148\u67E5\u73B0\u72B6\u518D\u7ED9\u51FA 2\u20133 \u79CD\u53EF\u884C\u505A\u6CD5",
       onChange: (e) => setSummary(e.target.value)
     }
-  )), /* @__PURE__ */ import_react8.default.createElement("div", null, /* @__PURE__ */ import_react8.default.createElement("label", { className: "tb-label" }, "\u5B9E\u6D4B\u8BBE\u5907\u8303\u56F4"), /* @__PURE__ */ import_react8.default.createElement(
+  )), /* @__PURE__ */ import_react11.default.createElement("div", null, /* @__PURE__ */ import_react11.default.createElement("label", { className: "tb-label" }, "\u5B9E\u6D4B\u8BBE\u5907\u8303\u56F4"), /* @__PURE__ */ import_react11.default.createElement(
     "select",
     {
       className: "tb-select",
       value: deviceTarget,
       onChange: (e) => setDeviceTarget(e.target.value)
     },
-    /* @__PURE__ */ import_react8.default.createElement("option", { value: "both" }, "\u7535\u8111\u4E0E\u624B\u673A\u5747\u53EF\u5B9E\u6D4B"),
-    /* @__PURE__ */ import_react8.default.createElement("option", { value: "pc_only" }, "\u4EC5\u9650\u7535\u8111\u5B9E\u6D4B"),
-    /* @__PURE__ */ import_react8.default.createElement("option", { value: "mobile_only" }, "\u4EC5\u9650\u624B\u673A\u5B9E\u6D4B")
-  ))), /* @__PURE__ */ import_react8.default.createElement("div", { className: "tb-modal-foot" }, /* @__PURE__ */ import_react8.default.createElement("button", { type: "button", className: "tb-btn", onClick: onClose }, "\u53D6\u6D88"), /* @__PURE__ */ import_react8.default.createElement(
+    /* @__PURE__ */ import_react11.default.createElement("option", { value: "both" }, "\u7535\u8111\u4E0E\u624B\u673A\u5747\u53EF\u5B9E\u6D4B"),
+    /* @__PURE__ */ import_react11.default.createElement("option", { value: "pc_only" }, "\u4EC5\u9650\u7535\u8111\u5B9E\u6D4B"),
+    /* @__PURE__ */ import_react11.default.createElement("option", { value: "mobile_only" }, "\u4EC5\u9650\u624B\u673A\u5B9E\u6D4B")
+  )), /* @__PURE__ */ import_react11.default.createElement("div", null, /* @__PURE__ */ import_react11.default.createElement("label", { className: "tb-label" }, "\u521D\u59CB\u53C2\u8003\u56FE/\u6587\u672C\u9644\u4EF6\uFF08\u53EF\u9009\uFF09"), /* @__PURE__ */ import_react11.default.createElement(
+    AttachmentUploader,
+    {
+      api: board.api,
+      pendingFiles,
+      disabled: submitting || board.connectionState !== "connected",
+      onPendingFilesChange: setPendingFiles
+    }
+  ))), /* @__PURE__ */ import_react11.default.createElement("div", { className: "tb-modal-foot" }, /* @__PURE__ */ import_react11.default.createElement("button", { type: "button", className: "tb-btn", onClick: onClose }, "\u53D6\u6D88"), /* @__PURE__ */ import_react11.default.createElement(
     "button",
     {
       type: "button",
@@ -3358,11 +3621,11 @@ function AddProjectModal({
   board,
   onClose
 }) {
-  const [name2, setName] = (0, import_react8.useState)("");
-  const [rootPath, setRootPath] = (0, import_react8.useState)("");
-  const [createIfMissing, setCreateIfMissing] = (0, import_react8.useState)(false);
-  const [probe, setProbe] = (0, import_react8.useState)(null);
-  const [probing, setProbing] = (0, import_react8.useState)(false);
+  const [name2, setName] = (0, import_react11.useState)("");
+  const [rootPath, setRootPath] = (0, import_react11.useState)("");
+  const [createIfMissing, setCreateIfMissing] = (0, import_react11.useState)(false);
+  const [probe, setProbe] = (0, import_react11.useState)(null);
+  const [probing, setProbing] = (0, import_react11.useState)(false);
   const doProbe = async () => {
     if (!rootPath.trim()) return;
     setProbing(true);
@@ -3384,7 +3647,7 @@ function AddProjectModal({
     });
     if (p) onClose();
   };
-  return /* @__PURE__ */ import_react8.default.createElement(import_react8.default.Fragment, null, /* @__PURE__ */ import_react8.default.createElement("div", { className: "tb-modal-head" }, /* @__PURE__ */ import_react8.default.createElement("h3", { className: "tb-modal-title" }, "\u7ED1\u5B9A\u72EC\u7ACB\u9879\u76EE\u6587\u4EF6\u5939"), /* @__PURE__ */ import_react8.default.createElement("button", { type: "button", className: "tb-btn tb-btn-sm tb-btn-ghost", onClick: onClose }, /* @__PURE__ */ import_react8.default.createElement(IconClose, { size: 14 }))), /* @__PURE__ */ import_react8.default.createElement("div", { className: "tb-modal-body" }, /* @__PURE__ */ import_react8.default.createElement("div", null, /* @__PURE__ */ import_react8.default.createElement("label", { className: "tb-label" }, "\u9879\u76EE\u540D\u79F0"), /* @__PURE__ */ import_react8.default.createElement("input", { className: "tb-input", value: name2, placeholder: "\u4F8B\u5982\uFF1A\u8BB0\u5FC6\u9879\u76EE", onChange: (e) => setName(e.target.value) })), /* @__PURE__ */ import_react8.default.createElement("div", null, /* @__PURE__ */ import_react8.default.createElement("label", { className: "tb-label" }, "\u672C\u5730\u76EE\u5F55\u7EDD\u5BF9\u8DEF\u5F84"), /* @__PURE__ */ import_react8.default.createElement("div", { className: "tb-actions" }, /* @__PURE__ */ import_react8.default.createElement(
+  return /* @__PURE__ */ import_react11.default.createElement(import_react11.default.Fragment, null, /* @__PURE__ */ import_react11.default.createElement("div", { className: "tb-modal-head" }, /* @__PURE__ */ import_react11.default.createElement("h3", { className: "tb-modal-title" }, "\u7ED1\u5B9A\u72EC\u7ACB\u9879\u76EE\u6587\u4EF6\u5939"), /* @__PURE__ */ import_react11.default.createElement("button", { type: "button", className: "tb-btn tb-btn-sm tb-btn-ghost", onClick: onClose }, /* @__PURE__ */ import_react11.default.createElement(IconClose, { size: 14 }))), /* @__PURE__ */ import_react11.default.createElement("div", { className: "tb-modal-body" }, /* @__PURE__ */ import_react11.default.createElement("div", null, /* @__PURE__ */ import_react11.default.createElement("label", { className: "tb-label" }, "\u9879\u76EE\u540D\u79F0"), /* @__PURE__ */ import_react11.default.createElement("input", { className: "tb-input", value: name2, placeholder: "\u4F8B\u5982\uFF1A\u8BB0\u5FC6\u9879\u76EE", onChange: (e) => setName(e.target.value) })), /* @__PURE__ */ import_react11.default.createElement("div", null, /* @__PURE__ */ import_react11.default.createElement("label", { className: "tb-label" }, "\u672C\u5730\u76EE\u5F55\u7EDD\u5BF9\u8DEF\u5F84"), /* @__PURE__ */ import_react11.default.createElement("div", { className: "tb-actions" }, /* @__PURE__ */ import_react11.default.createElement(
     "input",
     {
       className: "tb-input",
@@ -3393,14 +3656,14 @@ function AddProjectModal({
       placeholder: "D:\\\u9879\u76EE\u6587\u4EF6\\antigravity\\\u8BB0\u5FC6",
       onChange: (e) => setRootPath(e.target.value)
     }
-  ), /* @__PURE__ */ import_react8.default.createElement("button", { type: "button", className: "tb-btn", disabled: probing || !rootPath.trim(), onClick: () => void doProbe() }, probing ? "\u63A2\u6D4B\u4E2D" : "\u63A2\u6D4B"))), /* @__PURE__ */ import_react8.default.createElement("label", { className: "tb-node-foot", style: { cursor: "pointer" } }, /* @__PURE__ */ import_react8.default.createElement(
+  ), /* @__PURE__ */ import_react11.default.createElement("button", { type: "button", className: "tb-btn", disabled: probing || !rootPath.trim(), onClick: () => void doProbe() }, probing ? "\u63A2\u6D4B\u4E2D" : "\u63A2\u6D4B"))), /* @__PURE__ */ import_react11.default.createElement("label", { className: "tb-node-foot", style: { cursor: "pointer" } }, /* @__PURE__ */ import_react11.default.createElement(
     "input",
     {
       type: "checkbox",
       checked: createIfMissing,
       onChange: (e) => setCreateIfMissing(e.target.checked)
     }
-  ), /* @__PURE__ */ import_react8.default.createElement("span", null, "\u76EE\u5F55\u4E0D\u5B58\u5728\u65F6\u81EA\u52A8\u521B\u5EFA\u72EC\u7ACB\u6587\u4EF6\u5939")), probe ? /* @__PURE__ */ import_react8.default.createElement("div", { className: `tb-notice${probe.isGitRepo ? " tb-notice-info" : " tb-notice-warn"}` }, probe.isolationBanner, probe.dirtyCount > 0 ? ` \xB7 \u4E3B\u5DE5\u4F5C\u533A\u6709 ${probe.dirtyCount} \u4E2A\u672A\u63D0\u4EA4\u6539\u52A8` : "") : null), /* @__PURE__ */ import_react8.default.createElement("div", { className: "tb-modal-foot" }, /* @__PURE__ */ import_react8.default.createElement("button", { type: "button", className: "tb-btn", onClick: onClose }, "\u53D6\u6D88"), /* @__PURE__ */ import_react8.default.createElement(
+  ), /* @__PURE__ */ import_react11.default.createElement("span", null, "\u76EE\u5F55\u4E0D\u5B58\u5728\u65F6\u81EA\u52A8\u521B\u5EFA\u72EC\u7ACB\u6587\u4EF6\u5939")), probe ? /* @__PURE__ */ import_react11.default.createElement("div", { className: `tb-notice${probe.isGitRepo ? " tb-notice-info" : " tb-notice-warn"}` }, probe.isolationBanner, probe.dirtyCount > 0 ? ` \xB7 \u4E3B\u5DE5\u4F5C\u533A\u6709 ${probe.dirtyCount} \u4E2A\u672A\u63D0\u4EA4\u6539\u52A8` : "") : null), /* @__PURE__ */ import_react11.default.createElement("div", { className: "tb-modal-foot" }, /* @__PURE__ */ import_react11.default.createElement("button", { type: "button", className: "tb-btn", onClick: onClose }, "\u53D6\u6D88"), /* @__PURE__ */ import_react11.default.createElement(
     "button",
     {
       type: "button",
@@ -3417,19 +3680,19 @@ function RemoveProjectModal({
   activeCount,
   onClose
 }) {
-  const [confirmCascade, setConfirmCascade] = (0, import_react8.useState)(false);
+  const [confirmCascade, setConfirmCascade] = (0, import_react11.useState)(false);
   const submit = async () => {
     const ok = await board.removeProject(project.id, activeCount > 0 ? "cancel_active" : void 0);
     if (ok) onClose();
   };
-  return /* @__PURE__ */ import_react8.default.createElement(import_react8.default.Fragment, null, /* @__PURE__ */ import_react8.default.createElement("div", { className: "tb-modal-head" }, /* @__PURE__ */ import_react8.default.createElement("h3", { className: "tb-modal-title" }, "\u79FB\u9664\u9879\u76EE\u7ED1\u5B9A"), /* @__PURE__ */ import_react8.default.createElement("button", { type: "button", className: "tb-btn tb-btn-sm tb-btn-ghost", onClick: onClose }, /* @__PURE__ */ import_react8.default.createElement(IconClose, { size: 14 }))), /* @__PURE__ */ import_react8.default.createElement("div", { className: "tb-modal-body" }, /* @__PURE__ */ import_react8.default.createElement("div", { className: "tb-lead" }, "\u786E\u8BA4\u79FB\u9664\u300C", project.name, "\u300D\uFF08\u4E0D\u4F1A\u5220\u9664\u672C\u5730\u6587\u4EF6\u5939\uFF09\uFF1F"), activeCount > 0 ? /* @__PURE__ */ import_react8.default.createElement(import_react8.default.Fragment, null, /* @__PURE__ */ import_react8.default.createElement("div", { className: "tb-notice tb-notice-warn" }, "\u8BE5\u9879\u76EE\u4ECD\u6709 ", activeCount, " \u9879\u6D3B\u8DC3\u4EFB\u52A1\u3002\u4E3A\u9632\u6B62\u5B64\u513F\u4EFB\u52A1\u843D\u5165\u5176\u4ED6\u9879\u76EE\uFF0C\u5FC5\u987B\u786E\u8BA4\u8FDE\u5E26\u79FB\u5165\u300C\u5DF2\u53D6\u6D88\u300D\u540E\u624D\u53EF\u79FB\u9664\u3002"), /* @__PURE__ */ import_react8.default.createElement("label", { className: "tb-node-foot", style: { cursor: "pointer" } }, /* @__PURE__ */ import_react8.default.createElement(
+  return /* @__PURE__ */ import_react11.default.createElement(import_react11.default.Fragment, null, /* @__PURE__ */ import_react11.default.createElement("div", { className: "tb-modal-head" }, /* @__PURE__ */ import_react11.default.createElement("h3", { className: "tb-modal-title" }, "\u79FB\u9664\u9879\u76EE\u7ED1\u5B9A"), /* @__PURE__ */ import_react11.default.createElement("button", { type: "button", className: "tb-btn tb-btn-sm tb-btn-ghost", onClick: onClose }, /* @__PURE__ */ import_react11.default.createElement(IconClose, { size: 14 }))), /* @__PURE__ */ import_react11.default.createElement("div", { className: "tb-modal-body" }, /* @__PURE__ */ import_react11.default.createElement("div", { className: "tb-lead" }, "\u786E\u8BA4\u79FB\u9664\u300C", project.name, "\u300D\uFF08\u4E0D\u4F1A\u5220\u9664\u672C\u5730\u6587\u4EF6\u5939\uFF09\uFF1F"), activeCount > 0 ? /* @__PURE__ */ import_react11.default.createElement(import_react11.default.Fragment, null, /* @__PURE__ */ import_react11.default.createElement("div", { className: "tb-notice tb-notice-warn" }, "\u8BE5\u9879\u76EE\u4ECD\u6709 ", activeCount, " \u9879\u6D3B\u8DC3\u4EFB\u52A1\u3002\u4E3A\u9632\u6B62\u5B64\u513F\u4EFB\u52A1\u843D\u5165\u5176\u4ED6\u9879\u76EE\uFF0C\u5FC5\u987B\u786E\u8BA4\u8FDE\u5E26\u79FB\u5165\u300C\u5DF2\u53D6\u6D88\u300D\u540E\u624D\u53EF\u79FB\u9664\u3002"), /* @__PURE__ */ import_react11.default.createElement("label", { className: "tb-node-foot", style: { cursor: "pointer" } }, /* @__PURE__ */ import_react11.default.createElement(
     "input",
     {
       type: "checkbox",
       checked: confirmCascade,
       onChange: (e) => setConfirmCascade(e.target.checked)
     }
-  ), /* @__PURE__ */ import_react8.default.createElement("span", null, "\u6211\u786E\u8BA4\u5C06\u8FD9 ", activeCount, " \u9879\u6D3B\u8DC3\u4EFB\u52A1\u8FDE\u5E26\u79FB\u5165\u300C\u5DF2\u53D6\u6D88\u300D"))) : null), /* @__PURE__ */ import_react8.default.createElement("div", { className: "tb-modal-foot" }, /* @__PURE__ */ import_react8.default.createElement("button", { type: "button", className: "tb-btn", onClick: onClose }, "\u53D6\u6D88"), /* @__PURE__ */ import_react8.default.createElement(
+  ), /* @__PURE__ */ import_react11.default.createElement("span", null, "\u6211\u786E\u8BA4\u5C06\u8FD9 ", activeCount, " \u9879\u6D3B\u8DC3\u4EFB\u52A1\u8FDE\u5E26\u79FB\u5165\u300C\u5DF2\u53D6\u6D88\u300D"))) : null), /* @__PURE__ */ import_react11.default.createElement("div", { className: "tb-modal-foot" }, /* @__PURE__ */ import_react11.default.createElement("button", { type: "button", className: "tb-btn", onClick: onClose }, "\u53D6\u6D88"), /* @__PURE__ */ import_react11.default.createElement(
     "button",
     {
       type: "button",
@@ -3445,12 +3708,12 @@ function CancelTaskModal({
   task,
   onClose
 }) {
-  const [reason, setReason] = (0, import_react8.useState)("");
+  const [reason, setReason] = (0, import_react11.useState)("");
   const submit = async () => {
     const ok = await board.cancelTask(task.id, reason.trim() || void 0);
     if (ok) onClose();
   };
-  return /* @__PURE__ */ import_react8.default.createElement(import_react8.default.Fragment, null, /* @__PURE__ */ import_react8.default.createElement("div", { className: "tb-modal-head" }, /* @__PURE__ */ import_react8.default.createElement("h3", { className: "tb-modal-title" }, "\u53D6\u6D88\u5E76\u5F52\u6863\u4EFB\u52A1"), /* @__PURE__ */ import_react8.default.createElement("button", { type: "button", className: "tb-btn tb-btn-sm tb-btn-ghost", onClick: onClose }, /* @__PURE__ */ import_react8.default.createElement(IconClose, { size: 14 }))), /* @__PURE__ */ import_react8.default.createElement("div", { className: "tb-modal-body" }, /* @__PURE__ */ import_react8.default.createElement("div", { className: "tb-notice tb-notice-warn" }, "\u5C06\u300C", task.title, "\u300D\uFF08", getStageLabel(task.stage), "\uFF09\u79FB\u5165\u300C\u9879\u76EE \u2192 \u5DF2\u53D6\u6D88\u300D\u3002\u4E3B\u9879\u76EE\u76EE\u5F55\u4E0D\u4F1A\u88AB\u6539\u52A8\uFF0C\u540E\u7EED\u652F\u6301\u6309\u539F\u9700\u6C42\u91CD\u65B0\u53D1\u8D77\u3002"), /* @__PURE__ */ import_react8.default.createElement("div", null, /* @__PURE__ */ import_react8.default.createElement("label", { className: "tb-label" }, "\u53D6\u6D88\u539F\u56E0\uFF08\u53EF\u9009\uFF09"), /* @__PURE__ */ import_react8.default.createElement("input", { className: "tb-input", value: reason, placeholder: "\u4F8B\u5982\uFF1A\u9700\u6C42\u4F18\u5148\u7EA7\u8C03\u6574", onChange: (e) => setReason(e.target.value) }))), /* @__PURE__ */ import_react8.default.createElement("div", { className: "tb-modal-foot" }, /* @__PURE__ */ import_react8.default.createElement("button", { type: "button", className: "tb-btn", onClick: onClose }, "\u5148\u4E0D\u53D6\u6D88"), /* @__PURE__ */ import_react8.default.createElement(
+  return /* @__PURE__ */ import_react11.default.createElement(import_react11.default.Fragment, null, /* @__PURE__ */ import_react11.default.createElement("div", { className: "tb-modal-head" }, /* @__PURE__ */ import_react11.default.createElement("h3", { className: "tb-modal-title" }, "\u53D6\u6D88\u5E76\u5F52\u6863\u4EFB\u52A1"), /* @__PURE__ */ import_react11.default.createElement("button", { type: "button", className: "tb-btn tb-btn-sm tb-btn-ghost", onClick: onClose }, /* @__PURE__ */ import_react11.default.createElement(IconClose, { size: 14 }))), /* @__PURE__ */ import_react11.default.createElement("div", { className: "tb-modal-body" }, /* @__PURE__ */ import_react11.default.createElement("div", { className: "tb-notice tb-notice-warn" }, "\u5C06\u300C", task.title, "\u300D\uFF08", getStageLabel(task.stage), "\uFF09\u79FB\u5165\u300C\u9879\u76EE \u2192 \u5DF2\u53D6\u6D88\u300D\u3002\u4E3B\u9879\u76EE\u76EE\u5F55\u4E0D\u4F1A\u88AB\u6539\u52A8\uFF0C\u540E\u7EED\u652F\u6301\u6309\u539F\u9700\u6C42\u91CD\u65B0\u53D1\u8D77\u3002"), /* @__PURE__ */ import_react11.default.createElement("div", null, /* @__PURE__ */ import_react11.default.createElement("label", { className: "tb-label" }, "\u53D6\u6D88\u539F\u56E0\uFF08\u53EF\u9009\uFF09"), /* @__PURE__ */ import_react11.default.createElement("input", { className: "tb-input", value: reason, placeholder: "\u4F8B\u5982\uFF1A\u9700\u6C42\u4F18\u5148\u7EA7\u8C03\u6574", onChange: (e) => setReason(e.target.value) }))), /* @__PURE__ */ import_react11.default.createElement("div", { className: "tb-modal-foot" }, /* @__PURE__ */ import_react11.default.createElement("button", { type: "button", className: "tb-btn", onClick: onClose }, "\u5148\u4E0D\u53D6\u6D88"), /* @__PURE__ */ import_react11.default.createElement(
     "button",
     {
       type: "button",
@@ -3464,33 +3727,33 @@ function CancelTaskModal({
 
 // src/client/components/desktop-board.tsx
 function DesktopBoard({ board }) {
-  const [selectedProjectId, setSelectedProjectId] = (0, import_react9.useState)("all");
-  const [query, setQuery] = (0, import_react9.useState)("");
-  const [onlyWaitingHuman, setOnlyWaitingHuman] = (0, import_react9.useState)(false);
-  const [openTray, setOpenTray] = (0, import_react9.useState)(null);
-  const [selectedTaskId, setSelectedTaskId] = (0, import_react9.useState)(null);
-  const [nodesOpen, setNodesOpen] = (0, import_react9.useState)(false);
-  const [legendOpen, setLegendOpen] = (0, import_react9.useState)(false);
-  const [modal, setModal] = (0, import_react9.useState)(null);
-  const [drag, setDrag] = (0, import_react9.useState)(null);
-  const dragCleanupRef = (0, import_react9.useRef)(null);
-  const composingRef = (0, import_react9.useRef)(false);
-  const searchInputRef = (0, import_react9.useRef)(null);
-  const boardWrapRef = (0, import_react9.useRef)(null);
-  const rowRefs = (0, import_react9.useRef)({});
-  const dragMovedRef = (0, import_react9.useRef)(false);
-  const dragStartRef = (0, import_react9.useRef)(null);
-  (0, import_react9.useEffect)(() => {
+  const [selectedProjectId, setSelectedProjectId] = (0, import_react12.useState)("all");
+  const [query, setQuery] = (0, import_react12.useState)("");
+  const [onlyWaitingHuman, setOnlyWaitingHuman] = (0, import_react12.useState)(false);
+  const [openTray, setOpenTray] = (0, import_react12.useState)(null);
+  const [selectedTaskId, setSelectedTaskId] = (0, import_react12.useState)(null);
+  const [nodesOpen, setNodesOpen] = (0, import_react12.useState)(false);
+  const [legendOpen, setLegendOpen] = (0, import_react12.useState)(false);
+  const [modal, setModal] = (0, import_react12.useState)(null);
+  const [drag, setDrag] = (0, import_react12.useState)(null);
+  const dragCleanupRef = (0, import_react12.useRef)(null);
+  const composingRef = (0, import_react12.useRef)(false);
+  const searchInputRef = (0, import_react12.useRef)(null);
+  const boardWrapRef = (0, import_react12.useRef)(null);
+  const rowRefs = (0, import_react12.useRef)({});
+  const dragMovedRef = (0, import_react12.useRef)(false);
+  const dragStartRef = (0, import_react12.useRef)(null);
+  (0, import_react12.useEffect)(() => {
     return () => {
       dragCleanupRef.current?.();
     };
   }, []);
-  const activeProjects = (0, import_react9.useMemo)(
+  const activeProjects = (0, import_react12.useMemo)(
     () => board.projects.filter((p) => p.status === "active"),
     [board.projects]
   );
-  const pool = (0, import_react9.useMemo)(() => summarizePool(board.nodes), [board.nodes]);
-  (0, import_react9.useEffect)(() => {
+  const pool = (0, import_react12.useMemo)(() => summarizePool(board.nodes), [board.nodes]);
+  (0, import_react12.useEffect)(() => {
     const onKey = (e) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
@@ -3505,7 +3768,7 @@ function DesktopBoard({ board }) {
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [modal]);
-  const filteredTasks = (0, import_react9.useMemo)(() => {
+  const filteredTasks = (0, import_react12.useMemo)(() => {
     const base = filterTasksByProjectAndQuery(
       board.tasks,
       board.projectsById,
@@ -3514,11 +3777,11 @@ function DesktopBoard({ board }) {
     );
     return onlyWaitingHuman ? base.filter(isTaskWaitingHuman) : base;
   }, [board.projectsById, board.tasks, onlyWaitingHuman, query, selectedProjectId]);
-  const selectedTask = (0, import_react9.useMemo)(
+  const selectedTask = (0, import_react12.useMemo)(
     () => selectedTaskId ? board.tasks.find((t) => t.id === selectedTaskId) ?? null : null,
     [board.tasks, selectedTaskId]
   );
-  const trayTasks = (0, import_react9.useMemo)(
+  const trayTasks = (0, import_react12.useMemo)(
     () => openTray ? filteredTasks.filter((t) => t.stage === openTray) : [],
     [filteredTasks, openTray]
   );
@@ -3646,15 +3909,15 @@ function DesktopBoard({ board }) {
       `tb-stage-${rowKey === "verifying" ? "verify" : rowKey}`
     ].filter(Boolean).join(" ");
     const dotCls = isStopped ? "tb-dot tb-dot-warn" : gateBlocked ? "tb-dot tb-dot-danger" : isGhost ? "tb-dot tb-dot-dev tb-dot-hollow" : rowKey === "confirm" ? "tb-dot tb-dot-confirm tb-dot-pulse" : rowKey === "developing" ? "tb-dot tb-dot-dev" : rowKey === "verifying" ? "tb-dot tb-dot-verify" : "tb-dot tb-dot-test";
-    return /* @__PURE__ */ import_react9.default.createElement("div", { className: faceCls }, /* @__PURE__ */ import_react9.default.createElement("div", { className: "tb-card-band" }, /* @__PURE__ */ import_react9.default.createElement("span", { className: `tb-card-stage${isStopped ? " is-warn" : gateBlocked ? " is-danger" : ""}` }, /* @__PURE__ */ import_react9.default.createElement("span", { className: dotCls }), isStopped ? "\u8282\u70B9\u79BB\u7EBF\u505C\u7EBF" : gateBlocked ? "\u9632\u4F5C\u5F0A\u62E6\u622A" : task.paused ? "\u5DF2\u624B\u52A8\u6682\u505C" : getStageLabel(task.stage)), /* @__PURE__ */ import_react9.default.createElement("span", { className: "tb-card-id" }, "v", task.specVersion)), /* @__PURE__ */ import_react9.default.createElement("div", { className: "tb-card-body" }, /* @__PURE__ */ import_react9.default.createElement("div", { className: "tb-card-title" }, task.title), /* @__PURE__ */ import_react9.default.createElement("div", { className: "tb-card-sub" }, task.summary || (project ? project.name : ""))), /* @__PURE__ */ import_react9.default.createElement("div", { className: "tb-card-foot" }, /* @__PURE__ */ import_react9.default.createElement("span", null, project?.name ?? "", " \xB7 ", formatUpdatedLabel(task.updatedAt)), (task.stage === "developing" || task.stage === "verifying") && !task.paused && !isStopped ? /* @__PURE__ */ import_react9.default.createElement("span", { className: "tb-mini-bar" }, /* @__PURE__ */ import_react9.default.createElement("i", { style: { width: task.stage === "verifying" ? "76%" : "48%" } })) : task.deviceTestTarget === "pc_only" ? /* @__PURE__ */ import_react9.default.createElement("span", { className: "tb-pill" }, "\u4EC5\u7535\u8111") : null));
+    return /* @__PURE__ */ import_react12.default.createElement("div", { className: faceCls }, /* @__PURE__ */ import_react12.default.createElement("div", { className: "tb-card-band" }, /* @__PURE__ */ import_react12.default.createElement("span", { className: `tb-card-stage${isStopped ? " is-warn" : gateBlocked ? " is-danger" : ""}` }, /* @__PURE__ */ import_react12.default.createElement("span", { className: dotCls }), isStopped ? "\u8282\u70B9\u79BB\u7EBF\u505C\u7EBF" : gateBlocked ? "\u9632\u4F5C\u5F0A\u62E6\u622A" : task.paused ? "\u5DF2\u624B\u52A8\u6682\u505C" : getStageLabel(task.stage)), /* @__PURE__ */ import_react12.default.createElement("span", { className: "tb-card-id" }, "v", task.specVersion)), /* @__PURE__ */ import_react12.default.createElement("div", { className: "tb-card-body" }, /* @__PURE__ */ import_react12.default.createElement("div", { className: "tb-card-title" }, task.title), /* @__PURE__ */ import_react12.default.createElement("div", { className: "tb-card-sub" }, task.summary || (project ? project.name : ""))), /* @__PURE__ */ import_react12.default.createElement("div", { className: "tb-card-foot" }, /* @__PURE__ */ import_react12.default.createElement("span", null, project?.name ?? "", " \xB7 ", formatUpdatedLabel(task.updatedAt)), (task.stage === "developing" || task.stage === "verifying") && !task.paused && !isStopped ? /* @__PURE__ */ import_react12.default.createElement("span", { className: "tb-mini-bar" }, /* @__PURE__ */ import_react12.default.createElement("i", { style: { width: task.stage === "verifying" ? "76%" : "48%" } })) : task.deviceTestTarget === "pc_only" ? /* @__PURE__ */ import_react12.default.createElement("span", { className: "tb-pill" }, "\u4EC5\u7535\u8111") : null));
   };
-  return /* @__PURE__ */ import_react9.default.createElement("div", { className: "tb-desktop" }, /* @__PURE__ */ import_react9.default.createElement("header", { className: "tb-topbar" }, /* @__PURE__ */ import_react9.default.createElement("div", { className: "tb-brand" }, /* @__PURE__ */ import_react9.default.createElement("span", { className: "tb-brand-mark" }, /* @__PURE__ */ import_react9.default.createElement(IconBoard, { size: 14 })), /* @__PURE__ */ import_react9.default.createElement("span", { className: "tb-brand-title" }, "\u4EFB\u52A1\u770B\u677F"), /* @__PURE__ */ import_react9.default.createElement(
+  return /* @__PURE__ */ import_react12.default.createElement("div", { className: "tb-desktop" }, /* @__PURE__ */ import_react12.default.createElement("header", { className: "tb-topbar" }, /* @__PURE__ */ import_react12.default.createElement("div", { className: "tb-brand" }, /* @__PURE__ */ import_react12.default.createElement("span", { className: "tb-brand-mark" }, /* @__PURE__ */ import_react12.default.createElement(IconBoard, { size: 14 })), /* @__PURE__ */ import_react12.default.createElement("span", { className: "tb-brand-title" }, "\u4EFB\u52A1\u770B\u677F"), /* @__PURE__ */ import_react12.default.createElement(
     "span",
     {
       className: `tb-conn-dot${board.connectionState === "reconnecting" ? " is-reconnecting" : board.connectionState === "offline" ? " is-offline" : ""}`,
       title: board.connectionState === "connected" ? "\u5B9E\u65F6\u4E8B\u4EF6\u6D41\u5DF2\u8FDE\u63A5" : board.connectionState === "reconnecting" ? "\u6B63\u5728\u91CD\u8FDE\u2026" : "\u5F53\u524D\u79BB\u7EBF"
     }
-  )), /* @__PURE__ */ import_react9.default.createElement("div", { className: "tb-topbar-right" }, /* @__PURE__ */ import_react9.default.createElement(
+  )), /* @__PURE__ */ import_react12.default.createElement("div", { className: "tb-topbar-right" }, /* @__PURE__ */ import_react12.default.createElement(
     "button",
     {
       type: "button",
@@ -3667,16 +3930,16 @@ function DesktopBoard({ board }) {
     pool.total,
     " \u5728\u7EBF",
     pool.missingLabel
-  ), /* @__PURE__ */ import_react9.default.createElement(
+  ), /* @__PURE__ */ import_react12.default.createElement(
     "button",
     {
       type: "button",
       className: "tb-btn tb-btn-sm",
       onClick: () => setModal({ kind: "settings" })
     },
-    /* @__PURE__ */ import_react9.default.createElement(IconSettings, { size: 14 }),
+    /* @__PURE__ */ import_react12.default.createElement(IconSettings, { size: 14 }),
     "\u8BBE\u7F6E"
-  ))), /* @__PURE__ */ import_react9.default.createElement("div", { className: "tb-toolbar" }, /* @__PURE__ */ import_react9.default.createElement("div", { className: "tb-proj-tabs" }, /* @__PURE__ */ import_react9.default.createElement(
+  ))), /* @__PURE__ */ import_react12.default.createElement("div", { className: "tb-toolbar" }, /* @__PURE__ */ import_react12.default.createElement("div", { className: "tb-proj-tabs" }, /* @__PURE__ */ import_react12.default.createElement(
     "button",
     {
       type: "button",
@@ -3684,7 +3947,7 @@ function DesktopBoard({ board }) {
       onClick: () => setSelectedProjectId("all")
     },
     "\u5168\u90E8"
-  ), activeProjects.map((proj) => /* @__PURE__ */ import_react9.default.createElement(
+  ), activeProjects.map((proj) => /* @__PURE__ */ import_react12.default.createElement(
     "button",
     {
       key: proj.id,
@@ -3701,7 +3964,7 @@ function DesktopBoard({ board }) {
       title: `${proj.rootPath}\uFF08\u53F3\u952E\u79FB\u9664\u9879\u76EE\u7ED1\u5B9A\uFF09`
     },
     proj.name
-  )), /* @__PURE__ */ import_react9.default.createElement(
+  )), /* @__PURE__ */ import_react12.default.createElement(
     "button",
     {
       type: "button",
@@ -3709,9 +3972,9 @@ function DesktopBoard({ board }) {
       disabled: board.connectionState !== "connected",
       onClick: () => setModal({ kind: "add-project" })
     },
-    /* @__PURE__ */ import_react9.default.createElement(IconPlus, { size: 12 }),
+    /* @__PURE__ */ import_react12.default.createElement(IconPlus, { size: 12 }),
     " \u6DFB\u52A0\u9879\u76EE"
-  )), /* @__PURE__ */ import_react9.default.createElement("div", { className: "tb-toolbar-right" }, /* @__PURE__ */ import_react9.default.createElement(
+  )), /* @__PURE__ */ import_react12.default.createElement("div", { className: "tb-toolbar-right" }, /* @__PURE__ */ import_react12.default.createElement(
     "button",
     {
       type: "button",
@@ -3719,7 +3982,7 @@ function DesktopBoard({ board }) {
       onClick: () => setOnlyWaitingHuman((v) => !v)
     },
     "\u5F85\u4F60\u5904\u7406"
-  ), /* @__PURE__ */ import_react9.default.createElement("div", { className: "tb-search-wrap" }, /* @__PURE__ */ import_react9.default.createElement(
+  ), /* @__PURE__ */ import_react12.default.createElement("div", { className: "tb-search-wrap" }, /* @__PURE__ */ import_react12.default.createElement(
     "input",
     {
       ref: searchInputRef,
@@ -3735,7 +3998,7 @@ function DesktopBoard({ board }) {
         composingRef.current = false;
       }
     }
-  ), query ? /* @__PURE__ */ import_react9.default.createElement(
+  ), query ? /* @__PURE__ */ import_react12.default.createElement(
     "button",
     {
       type: "button",
@@ -3744,7 +4007,7 @@ function DesktopBoard({ board }) {
       onClick: () => setQuery("")
     },
     "\xD7"
-  ) : null), /* @__PURE__ */ import_react9.default.createElement("div", { className: "tb-seg" }, /* @__PURE__ */ import_react9.default.createElement(
+  ) : null), /* @__PURE__ */ import_react12.default.createElement("div", { className: "tb-seg" }, /* @__PURE__ */ import_react12.default.createElement(
     "button",
     {
       type: "button",
@@ -3752,7 +4015,7 @@ function DesktopBoard({ board }) {
       onClick: () => board.updatePrefs({ deckMode: "deck" })
     },
     "\u53E0\u653E"
-  ), /* @__PURE__ */ import_react9.default.createElement(
+  ), /* @__PURE__ */ import_react12.default.createElement(
     "button",
     {
       type: "button",
@@ -3760,7 +4023,7 @@ function DesktopBoard({ board }) {
       onClick: () => board.updatePrefs({ deckMode: "flat" })
     },
     "\u5E73\u94FA"
-  )), /* @__PURE__ */ import_react9.default.createElement(
+  )), /* @__PURE__ */ import_react12.default.createElement(
     "button",
     {
       type: "button",
@@ -3769,7 +4032,7 @@ function DesktopBoard({ board }) {
     },
     "\u7B49\u5F85\u5408\u5E76 ",
     countByStage("pr_open")
-  ), /* @__PURE__ */ import_react9.default.createElement(
+  ), /* @__PURE__ */ import_react12.default.createElement(
     "button",
     {
       type: "button",
@@ -3778,7 +4041,7 @@ function DesktopBoard({ board }) {
     },
     "\u5DF2\u5B8C\u6210 ",
     countByStage("done")
-  ), /* @__PURE__ */ import_react9.default.createElement(
+  ), /* @__PURE__ */ import_react12.default.createElement(
     "button",
     {
       type: "button",
@@ -3787,7 +4050,7 @@ function DesktopBoard({ board }) {
     },
     "\u5DF2\u53D6\u6D88 ",
     countByStage("cancelled")
-  ), /* @__PURE__ */ import_react9.default.createElement(
+  ), /* @__PURE__ */ import_react12.default.createElement(
     "button",
     {
       type: "button",
@@ -3797,7 +4060,7 @@ function DesktopBoard({ board }) {
       onClick: () => setLegendOpen((v) => !v)
     },
     "?"
-  ), /* @__PURE__ */ import_react9.default.createElement(
+  ), /* @__PURE__ */ import_react12.default.createElement(
     "button",
     {
       type: "button",
@@ -3808,15 +4071,15 @@ function DesktopBoard({ board }) {
         defaultProjectId: selectedProjectId === "all" ? activeProjects[0]?.id : selectedProjectId
       })
     },
-    /* @__PURE__ */ import_react9.default.createElement(IconPlus, { size: 13 }),
+    /* @__PURE__ */ import_react12.default.createElement(IconPlus, { size: 13 }),
     " \u63D0\u65B0\u9700\u6C42"
-  ))), board.connectionState !== "connected" ? /* @__PURE__ */ import_react9.default.createElement("div", { className: "tb-env-banner" }, /* @__PURE__ */ import_react9.default.createElement("span", null, board.connectionState === "offline" ? "\u5F53\u524D\u5904\u4E8E\u79BB\u7EBF\u6A21\u5F0F\uFF1A\u4EC5\u53EF\u6D4F\u89C8\u7F13\u5B58\u4E0E\u6682\u5B58\u7559\u8A00\uFF0C\u4FEE\u6539\u64CD\u4F5C\u5DF2\u7981\u7528\u3002" : "\u6B63\u5728\u91CD\u8FDE\u672C\u673A DSH \u63A7\u5236\u9762\u2026"), /* @__PURE__ */ import_react9.default.createElement("button", { type: "button", className: "tb-btn tb-btn-sm", onClick: () => void board.refreshAll() }, "\u91CD\u8BD5\u8FDE\u63A5")) : null, /* @__PURE__ */ import_react9.default.createElement(
+  ))), board.connectionState !== "connected" ? /* @__PURE__ */ import_react12.default.createElement("div", { className: "tb-env-banner" }, /* @__PURE__ */ import_react12.default.createElement("span", null, board.connectionState === "offline" ? "\u5F53\u524D\u5904\u4E8E\u79BB\u7EBF\u6A21\u5F0F\uFF1A\u4EC5\u53EF\u6D4F\u89C8\u7F13\u5B58\u4E0E\u6682\u5B58\u7559\u8A00\uFF0C\u4FEE\u6539\u64CD\u4F5C\u5DF2\u7981\u7528\u3002" : "\u6B63\u5728\u91CD\u8FDE\u672C\u673A DSH \u63A7\u5236\u9762\u2026"), /* @__PURE__ */ import_react12.default.createElement("button", { type: "button", className: "tb-btn tb-btn-sm", onClick: () => void board.refreshAll() }, "\u91CD\u8BD5\u8FDE\u63A5")) : null, /* @__PURE__ */ import_react12.default.createElement(
     "div",
     {
       ref: boardWrapRef,
       className: `tb-board-wrap${selectedTask ? " depth-back" : ""}`
     },
-    activeProjects.length === 0 && !board.loading ? /* @__PURE__ */ import_react9.default.createElement("section", { className: "tb-onboard" }, /* @__PURE__ */ import_react9.default.createElement("div", null, /* @__PURE__ */ import_react9.default.createElement("h1", null, "\u5F00\u59CB\u4F7F\u7528\u4EFB\u52A1\u770B\u677F"), /* @__PURE__ */ import_react9.default.createElement("p", null, "\u5148\u914D\u7F6E AI \u52A9\u624B\u6C60\u4E0E\u5E76\u53D1\u4E0A\u9650\uFF0C\u518D\u7ED1\u5B9A\u7B2C\u4E00\u4E2A\u72EC\u7ACB\u9879\u76EE\u6587\u4EF6\u5939\u3002")), /* @__PURE__ */ import_react9.default.createElement("div", { className: "tb-onboard-grid" }, /* @__PURE__ */ import_react9.default.createElement("div", { className: "tb-surface-card" }, /* @__PURE__ */ import_react9.default.createElement("span", { className: "tb-step-num" }, "1"), /* @__PURE__ */ import_react9.default.createElement("strong", null, "\u914D\u7F6E AI \u52A9\u624B\u4E0E\u540C\u65F6\u5E72\u6D3B\u6570"), /* @__PURE__ */ import_react9.default.createElement("span", { className: "tb-approach-desc" }, "\u5F53\u524D\u5DF2\u5C31\u7EEA ", pool.ready, "/", pool.total, " \u4E2A\u8282\u70B9\uFF1B\u70B9\u5F00\u53EF\u67E5\u770B 5 \u6001\u5E76\u81EA\u5B9A\u4E49\u5E76\u53D1\u4E0A\u9650\u3002"), /* @__PURE__ */ import_react9.default.createElement("button", { type: "button", className: "tb-btn", onClick: () => setNodesOpen(true) }, "\u6253\u5F00 AI \u52A9\u624B\u6C60")), /* @__PURE__ */ import_react9.default.createElement("div", { className: "tb-surface-card" }, /* @__PURE__ */ import_react9.default.createElement("span", { className: "tb-step-num" }, "2"), /* @__PURE__ */ import_react9.default.createElement("strong", null, "\u7ED1\u5B9A\u7B2C\u4E00\u4E2A\u72EC\u7ACB\u9879\u76EE\u6587\u4EF6\u5939"), /* @__PURE__ */ import_react9.default.createElement("span", { className: "tb-approach-desc" }, "\u4E0D\u5F3A\u5EFA\u603B\u76EE\u5F55\uFF1B\u6BCF\u4E2A\u9879\u76EE\u72EC\u7ACB\u7ED1\u5B9A\u8DEF\u5F84\u5E76\u81EA\u52A8\u63A2\u6D4B Git / \u810F\u6539\u52A8\u72B6\u6001\u3002"), /* @__PURE__ */ import_react9.default.createElement(
+    activeProjects.length === 0 && !board.loading ? /* @__PURE__ */ import_react12.default.createElement("section", { className: "tb-onboard" }, /* @__PURE__ */ import_react12.default.createElement("div", null, /* @__PURE__ */ import_react12.default.createElement("h1", null, "\u5F00\u59CB\u4F7F\u7528\u4EFB\u52A1\u770B\u677F"), /* @__PURE__ */ import_react12.default.createElement("p", null, "\u5148\u914D\u7F6E AI \u52A9\u624B\u6C60\u4E0E\u5E76\u53D1\u4E0A\u9650\uFF0C\u518D\u7ED1\u5B9A\u7B2C\u4E00\u4E2A\u72EC\u7ACB\u9879\u76EE\u6587\u4EF6\u5939\u3002")), /* @__PURE__ */ import_react12.default.createElement("div", { className: "tb-onboard-grid" }, /* @__PURE__ */ import_react12.default.createElement("div", { className: "tb-surface-card" }, /* @__PURE__ */ import_react12.default.createElement("span", { className: "tb-step-num" }, "1"), /* @__PURE__ */ import_react12.default.createElement("strong", null, "\u914D\u7F6E AI \u52A9\u624B\u4E0E\u540C\u65F6\u5E72\u6D3B\u6570"), /* @__PURE__ */ import_react12.default.createElement("span", { className: "tb-approach-desc" }, "\u5F53\u524D\u5DF2\u5C31\u7EEA ", pool.ready, "/", pool.total, " \u4E2A\u8282\u70B9\uFF1B\u70B9\u5F00\u53EF\u67E5\u770B 5 \u6001\u5E76\u81EA\u5B9A\u4E49\u5E76\u53D1\u4E0A\u9650\u3002"), /* @__PURE__ */ import_react12.default.createElement("button", { type: "button", className: "tb-btn", onClick: () => setNodesOpen(true) }, "\u6253\u5F00 AI \u52A9\u624B\u6C60")), /* @__PURE__ */ import_react12.default.createElement("div", { className: "tb-surface-card" }, /* @__PURE__ */ import_react12.default.createElement("span", { className: "tb-step-num" }, "2"), /* @__PURE__ */ import_react12.default.createElement("strong", null, "\u7ED1\u5B9A\u7B2C\u4E00\u4E2A\u72EC\u7ACB\u9879\u76EE\u6587\u4EF6\u5939"), /* @__PURE__ */ import_react12.default.createElement("span", { className: "tb-approach-desc" }, "\u4E0D\u5F3A\u5EFA\u603B\u76EE\u5F55\uFF1B\u6BCF\u4E2A\u9879\u76EE\u72EC\u7ACB\u7ED1\u5B9A\u8DEF\u5F84\u5E76\u81EA\u52A8\u63A2\u6D4B Git / \u810F\u6539\u52A8\u72B6\u6001\u3002"), /* @__PURE__ */ import_react12.default.createElement(
       "button",
       {
         type: "button",
@@ -3825,7 +4088,7 @@ function DesktopBoard({ board }) {
         onClick: () => setModal({ kind: "add-project" })
       },
       "\u6DFB\u52A0\u9879\u76EE\u6587\u4EF6\u5939"
-    )))) : /* @__PURE__ */ import_react9.default.createElement(import_react9.default.Fragment, null, openTray ? /* @__PURE__ */ import_react9.default.createElement("div", { className: "tb-tray-drawer" }, /* @__PURE__ */ import_react9.default.createElement("div", { className: "tb-row-between", style: { marginBottom: 8 } }, /* @__PURE__ */ import_react9.default.createElement("strong", { style: { fontSize: 12.5 } }, getStageLabel(openTray), "\uFF08", trayTasks.length, "\uFF09"), /* @__PURE__ */ import_react9.default.createElement("button", { type: "button", className: "tb-btn tb-btn-sm tb-btn-ghost", onClick: () => setOpenTray(null) }, "\u6536\u8D77")), trayTasks.length === 0 ? /* @__PURE__ */ import_react9.default.createElement("div", { className: "tb-acc-summary" }, "\u6682\u65E0\u4EFB\u52A1") : /* @__PURE__ */ import_react9.default.createElement("div", { className: "tb-tray-grid" }, trayTasks.map((t) => /* @__PURE__ */ import_react9.default.createElement(
+    )))) : /* @__PURE__ */ import_react12.default.createElement(import_react12.default.Fragment, null, openTray ? /* @__PURE__ */ import_react12.default.createElement("div", { className: "tb-tray-drawer" }, /* @__PURE__ */ import_react12.default.createElement("div", { className: "tb-row-between", style: { marginBottom: 8 } }, /* @__PURE__ */ import_react12.default.createElement("strong", { style: { fontSize: 12.5 } }, getStageLabel(openTray), "\uFF08", trayTasks.length, "\uFF09"), /* @__PURE__ */ import_react12.default.createElement("button", { type: "button", className: "tb-btn tb-btn-sm tb-btn-ghost", onClick: () => setOpenTray(null) }, "\u6536\u8D77")), trayTasks.length === 0 ? /* @__PURE__ */ import_react12.default.createElement("div", { className: "tb-acc-summary" }, "\u6682\u65E0\u4EFB\u52A1") : /* @__PURE__ */ import_react12.default.createElement("div", { className: "tb-tray-grid" }, trayTasks.map((t) => /* @__PURE__ */ import_react12.default.createElement(
       "button",
       {
         key: t.id,
@@ -3833,14 +4096,14 @@ function DesktopBoard({ board }) {
         className: "tb-tray-card",
         onClick: () => setSelectedTaskId(t.id)
       },
-      /* @__PURE__ */ import_react9.default.createElement("strong", { style: { fontSize: 13 } }, t.title),
-      /* @__PURE__ */ import_react9.default.createElement("span", { className: "tb-acc-summary" }, board.projectsById[t.projectId]?.name ?? "", " \xB7 ", formatUpdatedLabel(t.updatedAt))
-    )))) : null, /* @__PURE__ */ import_react9.default.createElement("div", { className: "tb-rows" }, BOARD_ROWS.map((rowMeta) => {
+      /* @__PURE__ */ import_react12.default.createElement("strong", { style: { fontSize: 13 } }, t.title),
+      /* @__PURE__ */ import_react12.default.createElement("span", { className: "tb-acc-summary" }, board.projectsById[t.projectId]?.name ?? "", " \xB7 ", formatUpdatedLabel(t.updatedAt))
+    )))) : null, /* @__PURE__ */ import_react12.default.createElement("div", { className: "tb-rows" }, BOARD_ROWS.map((rowMeta) => {
       const rowTasks = filteredTasks.filter((t) => getTaskRowKey(t) === rowMeta.key);
       const isHover = drag?.hoverRow === rowMeta.key && drag.fromRow !== rowMeta.key;
       const allowDrop = isHover && drag ? isDragTransitionAllowed(drag.task, drag.fromRow, rowMeta.key) : false;
       const blockReason = isHover && drag && !allowDrop ? getDragBlockReason(drag.task, drag.fromRow, rowMeta.key) : "";
-      return /* @__PURE__ */ import_react9.default.createElement(
+      return /* @__PURE__ */ import_react12.default.createElement(
         "section",
         {
           key: rowMeta.key,
@@ -3850,13 +4113,13 @@ function DesktopBoard({ board }) {
           "data-row-key": rowMeta.key,
           className: `tb-row${rowMeta.key === "developing" || rowMeta.key === "verifying" ? " is-ai" : ""}${isHover ? allowDrop ? " drop-allow" : " drop-blocked" : ""}`
         },
-        /* @__PURE__ */ import_react9.default.createElement("div", { className: "tb-row-head" }, /* @__PURE__ */ import_react9.default.createElement("span", { className: "tb-row-title-line" }, /* @__PURE__ */ import_react9.default.createElement("span", { className: `tb-dot ${rowMeta.dotCls}` }), /* @__PURE__ */ import_react9.default.createElement("span", { className: "tb-row-title" }, rowMeta.label), /* @__PURE__ */ import_react9.default.createElement("span", { className: "tb-row-count" }, rowTasks.length)), /* @__PURE__ */ import_react9.default.createElement("span", { className: "tb-row-cue" }, isHover ? allowDrop ? "\u677E\u5F00\u6D41\u8F6C\u81F3\u6B64\u9636\u6BB5" : blockReason : "")),
-        /* @__PURE__ */ import_react9.default.createElement(
+        /* @__PURE__ */ import_react12.default.createElement("div", { className: "tb-row-head" }, /* @__PURE__ */ import_react12.default.createElement("span", { className: "tb-row-title-line" }, /* @__PURE__ */ import_react12.default.createElement("span", { className: `tb-dot ${rowMeta.dotCls}` }), /* @__PURE__ */ import_react12.default.createElement("span", { className: "tb-row-title" }, rowMeta.label), /* @__PURE__ */ import_react12.default.createElement("span", { className: "tb-row-count" }, rowTasks.length)), /* @__PURE__ */ import_react12.default.createElement("span", { className: "tb-row-cue" }, isHover ? allowDrop ? "\u677E\u5F00\u6D41\u8F6C\u81F3\u6B64\u9636\u6BB5" : blockReason : "")),
+        /* @__PURE__ */ import_react12.default.createElement(
           "div",
           {
             className: `tb-deck-row${board.prefs.deckMode === "flat" ? " is-flat" : " is-deck"}${rowTasks.length === 0 ? " is-empty" : ""}${drag ? " is-dragging" : ""}`
           },
-          rowTasks.length === 0 ? /* @__PURE__ */ import_react9.default.createElement("div", { className: "tb-row-empty" }, rowMeta.emptyHint) : rowTasks.map((task, idx) => /* @__PURE__ */ import_react9.default.createElement(
+          rowTasks.length === 0 ? /* @__PURE__ */ import_react12.default.createElement("div", { className: "tb-row-empty" }, rowMeta.emptyHint) : rowTasks.map((task, idx) => /* @__PURE__ */ import_react12.default.createElement(
             "div",
             {
               key: task.id,
@@ -3881,7 +4144,7 @@ function DesktopBoard({ board }) {
         )
       );
     })))
-  ), drag ? /* @__PURE__ */ import_react9.default.createElement(TbPortal, { reducedMotion: board.prefs.reducedMotion }, /* @__PURE__ */ import_react9.default.createElement(
+  ), drag ? /* @__PURE__ */ import_react12.default.createElement(TbPortal, { reducedMotion: board.prefs.reducedMotion }, /* @__PURE__ */ import_react12.default.createElement(
     "div",
     {
       className: `tb-drag-clone${drag.hoverRow && drag.hoverRow !== drag.fromRow && !isDragTransitionAllowed(drag.task, drag.fromRow, drag.hoverRow) ? " is-blocked" : ""}${drag.returning ? " is-returning" : ""}`,
@@ -3893,7 +4156,7 @@ function DesktopBoard({ board }) {
       }
     },
     renderCardFace(drag.task, drag.fromRow, true)
-  )) : null, nodesOpen ? /* @__PURE__ */ import_react9.default.createElement(NodesPopover, { board, onClose: () => setNodesOpen(false) }) : null, legendOpen ? /* @__PURE__ */ import_react9.default.createElement(LegendPopover, { reducedMotion: board.prefs.reducedMotion, onClose: () => setLegendOpen(false) }) : null, selectedTask ? /* @__PURE__ */ import_react9.default.createElement(
+  )) : null, nodesOpen ? /* @__PURE__ */ import_react12.default.createElement(NodesPopover, { board, onClose: () => setNodesOpen(false) }) : null, legendOpen ? /* @__PURE__ */ import_react12.default.createElement(LegendPopover, { reducedMotion: board.prefs.reducedMotion, onClose: () => setLegendOpen(false) }) : null, selectedTask ? /* @__PURE__ */ import_react12.default.createElement(
     DesktopDrawer,
     {
       task: selectedTask,
@@ -3901,7 +4164,7 @@ function DesktopBoard({ board }) {
       onClose: () => setSelectedTaskId(null),
       onOpenModal: (nextModal) => setModal(nextModal)
     }
-  ) : null, /* @__PURE__ */ import_react9.default.createElement(
+  ) : null, /* @__PURE__ */ import_react12.default.createElement(
     BoardModalHost,
     {
       modal,
@@ -3913,10 +4176,10 @@ function DesktopBoard({ board }) {
 }
 
 // src/client/components/mobile-shell.tsx
-var import_react12 = __toESM(require("react"), 1);
+var import_react15 = __toESM(require("react"), 1);
 
 // src/client/components/mobile-settings.tsx
-var import_react10 = __toESM(require("react"), 1);
+var import_react13 = __toESM(require("react"), 1);
 function MobileSettingsRoot({
   board,
   onOpenSubpage
@@ -3927,7 +4190,7 @@ function MobileSettingsRoot({
   const activeProjCount = board.projects.filter((p) => p.status === "active").length;
   const pendingOutbox = board.outbox.filter((o) => o.status !== "sent").length;
   const activePreviews = board.previews.filter((p) => p.status === "active").length;
-  return /* @__PURE__ */ import_react10.default.createElement("div", { className: "tb-m-view anim-tab" }, /* @__PURE__ */ import_react10.default.createElement("header", { className: "tb-phone-head" }, /* @__PURE__ */ import_react10.default.createElement("div", { className: "tb-phone-head-left" }, /* @__PURE__ */ import_react10.default.createElement("span", { className: "tb-phone-title" }, "\u8BBE\u7F6E"))), /* @__PURE__ */ import_react10.default.createElement("div", { className: "tb-phone-body" }, /* @__PURE__ */ import_react10.default.createElement("div", { className: "tb-wx-label" }, /* @__PURE__ */ import_react10.default.createElement("span", null, "\u534F\u4F5C\u4E0E\u8FDE\u63A5")), /* @__PURE__ */ import_react10.default.createElement("div", { className: "tb-wx-list" }, /* @__PURE__ */ import_react10.default.createElement("button", { type: "button", className: "tb-wx-row", onClick: () => onOpenSubpage("nodes") }, /* @__PURE__ */ import_react10.default.createElement("span", { className: "tb-wx-main" }, /* @__PURE__ */ import_react10.default.createElement("span", { className: "tb-wx-name" }, "AI \u52A9\u624B\u4E0E\u5E76\u53D1")), /* @__PURE__ */ import_react10.default.createElement("span", { className: "tb-wx-right" }, /* @__PURE__ */ import_react10.default.createElement("span", { className: "tb-m-setting-val" }, readyCount, "/", board.nodes.length), /* @__PURE__ */ import_react10.default.createElement("span", { className: "tb-m-chev" }, /* @__PURE__ */ import_react10.default.createElement(IconChevronRight, { size: 14 })))), /* @__PURE__ */ import_react10.default.createElement("button", { type: "button", className: "tb-wx-row", onClick: () => onOpenSubpage("projects") }, /* @__PURE__ */ import_react10.default.createElement("span", { className: "tb-wx-main" }, /* @__PURE__ */ import_react10.default.createElement("span", { className: "tb-wx-name" }, "\u9879\u76EE\u7BA1\u7406")), /* @__PURE__ */ import_react10.default.createElement("span", { className: "tb-wx-right" }, /* @__PURE__ */ import_react10.default.createElement("span", { className: "tb-m-setting-val" }, activeProjCount, " \u4E2A"), /* @__PURE__ */ import_react10.default.createElement("span", { className: "tb-m-chev" }, /* @__PURE__ */ import_react10.default.createElement(IconChevronRight, { size: 14 })))), /* @__PURE__ */ import_react10.default.createElement("button", { type: "button", className: "tb-wx-row", onClick: () => onOpenSubpage("memory") }, /* @__PURE__ */ import_react10.default.createElement("span", { className: "tb-wx-main" }, /* @__PURE__ */ import_react10.default.createElement("span", { className: "tb-wx-name" }, "\u8FDE\u63A5\u4E0E\u8BB0\u5FC6\u5E93")), /* @__PURE__ */ import_react10.default.createElement("span", { className: "tb-wx-right" }, /* @__PURE__ */ import_react10.default.createElement("span", { className: `tb-m-setting-val${pendingOutbox > 0 ? " is-warn" : " is-ok"}` }, pendingOutbox > 0 ? `\u5F85\u53D1 ${pendingOutbox}` : "\u5DF2\u540C\u6B65"), /* @__PURE__ */ import_react10.default.createElement("span", { className: "tb-m-chev" }, /* @__PURE__ */ import_react10.default.createElement(IconChevronRight, { size: 14 })))), /* @__PURE__ */ import_react10.default.createElement("button", { type: "button", className: "tb-wx-row", onClick: () => onOpenSubpage("previews") }, /* @__PURE__ */ import_react10.default.createElement("span", { className: "tb-wx-main" }, /* @__PURE__ */ import_react10.default.createElement("span", { className: "tb-wx-name" }, "\u9884\u89C8\u7A97\u53E3\u7BA1\u7406")), /* @__PURE__ */ import_react10.default.createElement("span", { className: "tb-wx-right" }, /* @__PURE__ */ import_react10.default.createElement("span", { className: "tb-m-setting-val" }, activePreviews, " \u6D3B\u8DC3"), /* @__PURE__ */ import_react10.default.createElement("span", { className: "tb-m-chev" }, /* @__PURE__ */ import_react10.default.createElement(IconChevronRight, { size: 14 }))))), /* @__PURE__ */ import_react10.default.createElement("div", { className: "tb-wx-label" }, /* @__PURE__ */ import_react10.default.createElement("span", null, "\u504F\u597D\u8BBE\u7F6E")), /* @__PURE__ */ import_react10.default.createElement("div", { className: "tb-wx-list" }, /* @__PURE__ */ import_react10.default.createElement("button", { type: "button", className: "tb-wx-row", onClick: () => onOpenSubpage("appearance") }, /* @__PURE__ */ import_react10.default.createElement("span", { className: "tb-wx-main" }, /* @__PURE__ */ import_react10.default.createElement("span", { className: "tb-wx-name" }, "\u5916\u89C2")), /* @__PURE__ */ import_react10.default.createElement("span", { className: "tb-wx-right" }, /* @__PURE__ */ import_react10.default.createElement("span", { className: "tb-m-setting-val" }, board.prefs.theme === "dark" ? "\u6DF1\u8272" : board.prefs.theme === "light" ? "\u6D45\u8272" : "\u8DDF\u968F\u5BBF\u4E3B"), /* @__PURE__ */ import_react10.default.createElement("span", { className: "tb-m-chev" }, /* @__PURE__ */ import_react10.default.createElement(IconChevronRight, { size: 14 })))), /* @__PURE__ */ import_react10.default.createElement("div", { className: "tb-wx-row" }, /* @__PURE__ */ import_react10.default.createElement("span", { className: "tb-wx-main" }, /* @__PURE__ */ import_react10.default.createElement("span", { className: "tb-wx-name" }, "\u95F2\u7F6E\u65F6\u81EA\u52A8\u5524\u9192\u5916\u90E8\u52A9\u624B")), /* @__PURE__ */ import_react10.default.createElement(
+  return /* @__PURE__ */ import_react13.default.createElement("div", { className: "tb-m-view anim-tab" }, /* @__PURE__ */ import_react13.default.createElement("header", { className: "tb-phone-head" }, /* @__PURE__ */ import_react13.default.createElement("div", { className: "tb-phone-head-left" }, /* @__PURE__ */ import_react13.default.createElement("span", { className: "tb-phone-title" }, "\u8BBE\u7F6E"))), /* @__PURE__ */ import_react13.default.createElement("div", { className: "tb-phone-body" }, /* @__PURE__ */ import_react13.default.createElement("div", { className: "tb-wx-label" }, /* @__PURE__ */ import_react13.default.createElement("span", null, "\u534F\u4F5C\u4E0E\u8FDE\u63A5")), /* @__PURE__ */ import_react13.default.createElement("div", { className: "tb-wx-list" }, /* @__PURE__ */ import_react13.default.createElement("button", { type: "button", className: "tb-wx-row", onClick: () => onOpenSubpage("nodes") }, /* @__PURE__ */ import_react13.default.createElement("span", { className: "tb-wx-main" }, /* @__PURE__ */ import_react13.default.createElement("span", { className: "tb-wx-name" }, "AI \u52A9\u624B\u4E0E\u5E76\u53D1")), /* @__PURE__ */ import_react13.default.createElement("span", { className: "tb-wx-right" }, /* @__PURE__ */ import_react13.default.createElement("span", { className: "tb-m-setting-val" }, readyCount, "/", board.nodes.length), /* @__PURE__ */ import_react13.default.createElement("span", { className: "tb-m-chev" }, /* @__PURE__ */ import_react13.default.createElement(IconChevronRight, { size: 14 })))), /* @__PURE__ */ import_react13.default.createElement("button", { type: "button", className: "tb-wx-row", onClick: () => onOpenSubpage("projects") }, /* @__PURE__ */ import_react13.default.createElement("span", { className: "tb-wx-main" }, /* @__PURE__ */ import_react13.default.createElement("span", { className: "tb-wx-name" }, "\u9879\u76EE\u7BA1\u7406")), /* @__PURE__ */ import_react13.default.createElement("span", { className: "tb-wx-right" }, /* @__PURE__ */ import_react13.default.createElement("span", { className: "tb-m-setting-val" }, activeProjCount, " \u4E2A"), /* @__PURE__ */ import_react13.default.createElement("span", { className: "tb-m-chev" }, /* @__PURE__ */ import_react13.default.createElement(IconChevronRight, { size: 14 })))), /* @__PURE__ */ import_react13.default.createElement("button", { type: "button", className: "tb-wx-row", onClick: () => onOpenSubpage("memory") }, /* @__PURE__ */ import_react13.default.createElement("span", { className: "tb-wx-main" }, /* @__PURE__ */ import_react13.default.createElement("span", { className: "tb-wx-name" }, "\u8FDE\u63A5\u4E0E\u8BB0\u5FC6\u5E93")), /* @__PURE__ */ import_react13.default.createElement("span", { className: "tb-wx-right" }, /* @__PURE__ */ import_react13.default.createElement("span", { className: `tb-m-setting-val${pendingOutbox > 0 ? " is-warn" : " is-ok"}` }, pendingOutbox > 0 ? `\u5F85\u53D1 ${pendingOutbox}` : "\u5DF2\u540C\u6B65"), /* @__PURE__ */ import_react13.default.createElement("span", { className: "tb-m-chev" }, /* @__PURE__ */ import_react13.default.createElement(IconChevronRight, { size: 14 })))), /* @__PURE__ */ import_react13.default.createElement("button", { type: "button", className: "tb-wx-row", onClick: () => onOpenSubpage("previews") }, /* @__PURE__ */ import_react13.default.createElement("span", { className: "tb-wx-main" }, /* @__PURE__ */ import_react13.default.createElement("span", { className: "tb-wx-name" }, "\u9884\u89C8\u7A97\u53E3\u7BA1\u7406")), /* @__PURE__ */ import_react13.default.createElement("span", { className: "tb-wx-right" }, /* @__PURE__ */ import_react13.default.createElement("span", { className: "tb-m-setting-val" }, activePreviews, " \u6D3B\u8DC3"), /* @__PURE__ */ import_react13.default.createElement("span", { className: "tb-m-chev" }, /* @__PURE__ */ import_react13.default.createElement(IconChevronRight, { size: 14 }))))), /* @__PURE__ */ import_react13.default.createElement("div", { className: "tb-wx-label" }, /* @__PURE__ */ import_react13.default.createElement("span", null, "\u504F\u597D\u8BBE\u7F6E")), /* @__PURE__ */ import_react13.default.createElement("div", { className: "tb-wx-list" }, /* @__PURE__ */ import_react13.default.createElement("button", { type: "button", className: "tb-wx-row", onClick: () => onOpenSubpage("appearance") }, /* @__PURE__ */ import_react13.default.createElement("span", { className: "tb-wx-main" }, /* @__PURE__ */ import_react13.default.createElement("span", { className: "tb-wx-name" }, "\u5916\u89C2")), /* @__PURE__ */ import_react13.default.createElement("span", { className: "tb-wx-right" }, /* @__PURE__ */ import_react13.default.createElement("span", { className: "tb-m-setting-val" }, board.prefs.theme === "dark" ? "\u6DF1\u8272" : board.prefs.theme === "light" ? "\u6D45\u8272" : "\u8DDF\u968F\u5BBF\u4E3B"), /* @__PURE__ */ import_react13.default.createElement("span", { className: "tb-m-chev" }, /* @__PURE__ */ import_react13.default.createElement(IconChevronRight, { size: 14 })))), /* @__PURE__ */ import_react13.default.createElement("div", { className: "tb-wx-row" }, /* @__PURE__ */ import_react13.default.createElement("span", { className: "tb-wx-main" }, /* @__PURE__ */ import_react13.default.createElement("span", { className: "tb-wx-name" }, "\u95F2\u7F6E\u65F6\u81EA\u52A8\u5524\u9192\u5916\u90E8\u52A9\u624B")), /* @__PURE__ */ import_react13.default.createElement(
     "button",
     {
       type: "button",
@@ -3936,7 +4199,7 @@ function MobileSettingsRoot({
       className: `tb-switch${board.prefs.wakeExternalIdle ? " on" : ""}`,
       onClick: () => board.updatePrefs({ wakeExternalIdle: !board.prefs.wakeExternalIdle })
     }
-  )), /* @__PURE__ */ import_react10.default.createElement("div", { className: "tb-wx-row" }, /* @__PURE__ */ import_react10.default.createElement("span", { className: "tb-wx-main" }, /* @__PURE__ */ import_react10.default.createElement("span", { className: "tb-wx-name" }, "\u9ED8\u8BA4\u5B8C\u6210\u65B9\u5F0F")), /* @__PURE__ */ import_react10.default.createElement(
+  )), /* @__PURE__ */ import_react13.default.createElement("div", { className: "tb-wx-row" }, /* @__PURE__ */ import_react13.default.createElement("span", { className: "tb-wx-main" }, /* @__PURE__ */ import_react13.default.createElement("span", { className: "tb-wx-name" }, "\u9ED8\u8BA4\u5B8C\u6210\u65B9\u5F0F")), /* @__PURE__ */ import_react13.default.createElement(
     "select",
     {
       className: "tb-select",
@@ -3946,9 +4209,9 @@ function MobileSettingsRoot({
         defaultFinishMode: e.target.value
       })
     },
-    /* @__PURE__ */ import_react10.default.createElement("option", { value: "pr_open" }, "\u5F00 PR"),
-    /* @__PURE__ */ import_react10.default.createElement("option", { value: "local_merge" }, "\u672C\u5730\u5408\u5E76")
-  )), /* @__PURE__ */ import_react10.default.createElement("button", { type: "button", className: "tb-wx-row", onClick: () => onOpenSubpage("advanced") }, /* @__PURE__ */ import_react10.default.createElement("span", { className: "tb-wx-main" }, /* @__PURE__ */ import_react10.default.createElement("span", { className: "tb-wx-name" }, "\u66F4\u591A\u9AD8\u7EA7\u4E0E\u52A8\u6548")), /* @__PURE__ */ import_react10.default.createElement("span", { className: "tb-m-chev" }, /* @__PURE__ */ import_react10.default.createElement(IconChevronRight, { size: 14 }))))));
+    /* @__PURE__ */ import_react13.default.createElement("option", { value: "pr_open" }, "\u5F00 PR"),
+    /* @__PURE__ */ import_react13.default.createElement("option", { value: "local_merge" }, "\u672C\u5730\u5408\u5E76")
+  )), /* @__PURE__ */ import_react13.default.createElement("button", { type: "button", className: "tb-wx-row", onClick: () => onOpenSubpage("advanced") }, /* @__PURE__ */ import_react13.default.createElement("span", { className: "tb-wx-main" }, /* @__PURE__ */ import_react13.default.createElement("span", { className: "tb-wx-name" }, "\u66F4\u591A\u9AD8\u7EA7\u4E0E\u52A8\u6548")), /* @__PURE__ */ import_react13.default.createElement("span", { className: "tb-m-chev" }, /* @__PURE__ */ import_react13.default.createElement(IconChevronRight, { size: 14 }))))));
 }
 function MobileSettingsSubpage({
   page,
@@ -3965,7 +4228,7 @@ function MobileSettingsSubpage({
     appearance: "\u5916\u89C2",
     advanced: "\u66F4\u591A\u9AD8\u7EA7\u4E0E\u52A8\u6548"
   };
-  return /* @__PURE__ */ import_react10.default.createElement("div", { className: "tb-m-view anim-push" }, /* @__PURE__ */ import_react10.default.createElement("header", { className: "tb-phone-head" }, /* @__PURE__ */ import_react10.default.createElement("div", { className: "tb-phone-head-left" }, /* @__PURE__ */ import_react10.default.createElement("button", { type: "button", className: "tb-phone-back", onClick: onBack }, /* @__PURE__ */ import_react10.default.createElement(IconChevronLeft, { size: 16 }), "\u8FD4\u56DE"), /* @__PURE__ */ import_react10.default.createElement("span", { className: "tb-phone-title is-sub" }, titleMap[page]))), /* @__PURE__ */ import_react10.default.createElement("div", { className: "tb-phone-body", style: { paddingTop: 12 } }, page === "nodes" ? /* @__PURE__ */ import_react10.default.createElement("div", { className: "tb-wx-list" }, board.nodes.length === 0 ? /* @__PURE__ */ import_react10.default.createElement("div", { className: "tb-wx-row" }, /* @__PURE__ */ import_react10.default.createElement("span", { className: "tb-m-setting-val" }, "\u6682\u65E0\u5DF2\u767B\u8BB0\u8282\u70B9")) : board.nodes.map((node) => /* @__PURE__ */ import_react10.default.createElement("div", { key: node.id, className: "tb-m-node-wrap" }, /* @__PURE__ */ import_react10.default.createElement("div", { className: "tb-m-node-row" }, /* @__PURE__ */ import_react10.default.createElement("div", { className: "tb-m-node-trigger" }, /* @__PURE__ */ import_react10.default.createElement(NodeGlyph, { connState: node.connState }), /* @__PURE__ */ import_react10.default.createElement("div", { className: "tb-wx-main" }, /* @__PURE__ */ import_react10.default.createElement("div", { className: "tb-wx-name" }, node.displayName), /* @__PURE__ */ import_react10.default.createElement("div", { className: "tb-wx-desc" }, CONN_META[node.connState].label, " \xB7 ", node.loadState === "busy" ? "\u5FD9\u788C" : "\u7A7A\u95F2"))), /* @__PURE__ */ import_react10.default.createElement("span", { className: "tb-stepper" }, /* @__PURE__ */ import_react10.default.createElement(
+  return /* @__PURE__ */ import_react13.default.createElement("div", { className: "tb-m-view anim-push" }, /* @__PURE__ */ import_react13.default.createElement("header", { className: "tb-phone-head" }, /* @__PURE__ */ import_react13.default.createElement("div", { className: "tb-phone-head-left" }, /* @__PURE__ */ import_react13.default.createElement("button", { type: "button", className: "tb-phone-back", onClick: onBack }, /* @__PURE__ */ import_react13.default.createElement(IconChevronLeft, { size: 16 }), "\u8FD4\u56DE"), /* @__PURE__ */ import_react13.default.createElement("span", { className: "tb-phone-title is-sub" }, titleMap[page]))), /* @__PURE__ */ import_react13.default.createElement("div", { className: "tb-phone-body", style: { paddingTop: 12 } }, page === "nodes" ? /* @__PURE__ */ import_react13.default.createElement("div", { className: "tb-wx-list" }, board.nodes.length === 0 ? /* @__PURE__ */ import_react13.default.createElement("div", { className: "tb-wx-row" }, /* @__PURE__ */ import_react13.default.createElement("span", { className: "tb-m-setting-val" }, "\u6682\u65E0\u5DF2\u767B\u8BB0\u8282\u70B9")) : board.nodes.map((node) => /* @__PURE__ */ import_react13.default.createElement("div", { key: node.id, className: "tb-m-node-wrap" }, /* @__PURE__ */ import_react13.default.createElement("div", { className: "tb-m-node-row" }, /* @__PURE__ */ import_react13.default.createElement("div", { className: "tb-m-node-trigger" }, /* @__PURE__ */ import_react13.default.createElement(NodeGlyph, { connState: node.connState }), /* @__PURE__ */ import_react13.default.createElement("div", { className: "tb-wx-main" }, /* @__PURE__ */ import_react13.default.createElement("div", { className: "tb-wx-name" }, node.displayName), /* @__PURE__ */ import_react13.default.createElement("div", { className: "tb-wx-desc" }, CONN_META[node.connState].label, " \xB7 ", node.loadState === "busy" ? "\u5FD9\u788C" : "\u7A7A\u95F2"))), /* @__PURE__ */ import_react13.default.createElement("span", { className: "tb-stepper" }, /* @__PURE__ */ import_react13.default.createElement(
     "button",
     {
       type: "button",
@@ -3973,7 +4236,7 @@ function MobileSettingsSubpage({
       onClick: () => void board.setNodeConcurrency(node.id, node.maxConcurrency - 1)
     },
     "\u2212"
-  ), /* @__PURE__ */ import_react10.default.createElement("span", null, node.maxConcurrency), /* @__PURE__ */ import_react10.default.createElement(
+  ), /* @__PURE__ */ import_react13.default.createElement("span", null, node.maxConcurrency), /* @__PURE__ */ import_react13.default.createElement(
     "button",
     {
       type: "button",
@@ -3981,11 +4244,11 @@ function MobileSettingsSubpage({
       onClick: () => void board.setNodeConcurrency(node.id, node.maxConcurrency + 1)
     },
     "+"
-  ))), node.errorReason ? /* @__PURE__ */ import_react10.default.createElement("div", { className: "tb-m-node-extra" }, /* @__PURE__ */ import_react10.default.createElement("div", { className: "tb-notice tb-notice-danger" }, node.errorReason)) : null))) : page === "projects" ? /* @__PURE__ */ import_react10.default.createElement("div", { className: "tb-m-card-stack" }, board.projects.filter((p) => p.status === "active").map((proj) => {
+  ))), node.errorReason ? /* @__PURE__ */ import_react13.default.createElement("div", { className: "tb-m-node-extra" }, /* @__PURE__ */ import_react13.default.createElement("div", { className: "tb-notice tb-notice-danger" }, node.errorReason)) : null))) : page === "projects" ? /* @__PURE__ */ import_react13.default.createElement("div", { className: "tb-m-card-stack" }, board.projects.filter((p) => p.status === "active").map((proj) => {
     const activeCount = board.tasks.filter(
       (t) => t.projectId === proj.id && t.stage !== "done" && t.stage !== "cancelled"
     ).length;
-    return /* @__PURE__ */ import_react10.default.createElement("div", { key: proj.id, className: "tb-m-mini-card" }, /* @__PURE__ */ import_react10.default.createElement("div", { className: "tb-row-between" }, /* @__PURE__ */ import_react10.default.createElement("strong", { className: "tb-m-mini-title" }, proj.name), /* @__PURE__ */ import_react10.default.createElement(
+    return /* @__PURE__ */ import_react13.default.createElement("div", { key: proj.id, className: "tb-m-mini-card" }, /* @__PURE__ */ import_react13.default.createElement("div", { className: "tb-row-between" }, /* @__PURE__ */ import_react13.default.createElement("strong", { className: "tb-m-mini-title" }, proj.name), /* @__PURE__ */ import_react13.default.createElement(
       "button",
       {
         type: "button",
@@ -3994,8 +4257,8 @@ function MobileSettingsSubpage({
         onClick: () => onOpenModal({ kind: "remove-project", project: proj, activeCount })
       },
       "\u79FB\u9664"
-    )), /* @__PURE__ */ import_react10.default.createElement("div", { className: "tb-sess-meta-path" }, proj.rootPath), /* @__PURE__ */ import_react10.default.createElement("div", { className: "tb-m-mini-sub" }, /* @__PURE__ */ import_react10.default.createElement("span", null, proj.isGitRepo ? "Git \u9694\u79BB" : "\u666E\u901A\u6587\u4EF6\u5939", " \xB7 \u6D3B\u8DC3 ", activeCount, " \u9879")));
-  }), /* @__PURE__ */ import_react10.default.createElement(
+    )), /* @__PURE__ */ import_react13.default.createElement("div", { className: "tb-sess-meta-path" }, proj.rootPath), /* @__PURE__ */ import_react13.default.createElement("div", { className: "tb-m-mini-sub" }, /* @__PURE__ */ import_react13.default.createElement("span", null, proj.isGitRepo ? "Git \u9694\u79BB" : "\u666E\u901A\u6587\u4EF6\u5939", " \xB7 \u6D3B\u8DC3 ", activeCount, " \u9879")));
+  }), /* @__PURE__ */ import_react13.default.createElement(
     "button",
     {
       type: "button",
@@ -4004,7 +4267,7 @@ function MobileSettingsSubpage({
       onClick: () => onOpenModal({ kind: "add-project" })
     },
     "\u6DFB\u52A0\u72EC\u7ACB\u9879\u76EE\u6587\u4EF6\u5939"
-  )) : page === "memory" ? /* @__PURE__ */ import_react10.default.createElement("div", { className: "tb-m-card-stack" }, /* @__PURE__ */ import_react10.default.createElement("div", { className: "tb-m-mini-card" }, /* @__PURE__ */ import_react10.default.createElement("div", { className: "tb-row-between" }, /* @__PURE__ */ import_react10.default.createElement("strong", null, "\u5B9E\u65F6\u8FDE\u63A5\u72B6\u6001"), /* @__PURE__ */ import_react10.default.createElement("span", { className: "tb-pill" }, board.connectionState)), /* @__PURE__ */ import_react10.default.createElement("div", { className: "tb-m-mini-sub" }, "\u6700\u65B0\u4E8B\u4EF6\u6E38\u6807 #", board.latestEventId)), /* @__PURE__ */ import_react10.default.createElement("div", { className: "tb-m-mini-card" }, /* @__PURE__ */ import_react10.default.createElement("div", { className: "tb-row-between" }, /* @__PURE__ */ import_react10.default.createElement("strong", null, "\u8BB0\u5FC6\u5E93\u5F85\u53D1 Outbox"), /* @__PURE__ */ import_react10.default.createElement("span", null, board.outbox.filter((o) => o.status !== "sent").length, " \u6761")), /* @__PURE__ */ import_react10.default.createElement("div", { className: "tb-actions" }, /* @__PURE__ */ import_react10.default.createElement("button", { type: "button", className: "tb-btn tb-btn-sm tb-btn-primary", disabled: offline, onClick: () => void board.flushOutbox() }, "\u7ACB\u5373\u63A8\u9001"), /* @__PURE__ */ import_react10.default.createElement("button", { type: "button", className: "tb-btn tb-btn-sm", disabled: offline, onClick: () => void board.requeueOutbox() }, "\u91CD\u6392\u5931\u8D25\u9879")))) : page === "previews" ? /* @__PURE__ */ import_react10.default.createElement("div", { className: "tb-m-card-stack" }, board.previews.length === 0 ? /* @__PURE__ */ import_react10.default.createElement("div", { className: "tb-m-mini-card is-static" }, "\u6682\u65E0\u767B\u8BB0\u7684\u9884\u89C8\u7A97\u53E3") : board.previews.map((pv) => /* @__PURE__ */ import_react10.default.createElement("div", { key: pv.id, className: "tb-m-mini-card" }, /* @__PURE__ */ import_react10.default.createElement("div", { className: "tb-row-between" }, /* @__PURE__ */ import_react10.default.createElement("strong", null, pv.kind, " \xB7 v", pv.round), /* @__PURE__ */ import_react10.default.createElement("span", { className: "tb-pill" }, pv.status)), /* @__PURE__ */ import_react10.default.createElement("div", { className: "tb-actions" }, /* @__PURE__ */ import_react10.default.createElement(
+  )) : page === "memory" ? /* @__PURE__ */ import_react13.default.createElement("div", { className: "tb-m-card-stack" }, /* @__PURE__ */ import_react13.default.createElement("div", { className: "tb-m-mini-card" }, /* @__PURE__ */ import_react13.default.createElement("div", { className: "tb-row-between" }, /* @__PURE__ */ import_react13.default.createElement("strong", null, "\u5B9E\u65F6\u8FDE\u63A5\u72B6\u6001"), /* @__PURE__ */ import_react13.default.createElement("span", { className: "tb-pill" }, board.connectionState)), /* @__PURE__ */ import_react13.default.createElement("div", { className: "tb-m-mini-sub" }, "\u6700\u65B0\u4E8B\u4EF6\u6E38\u6807 #", board.latestEventId)), /* @__PURE__ */ import_react13.default.createElement("div", { className: "tb-m-mini-card" }, /* @__PURE__ */ import_react13.default.createElement("div", { className: "tb-row-between" }, /* @__PURE__ */ import_react13.default.createElement("strong", null, "\u8BB0\u5FC6\u5E93\u5F85\u53D1 Outbox"), /* @__PURE__ */ import_react13.default.createElement("span", null, board.outbox.filter((o) => o.status !== "sent").length, " \u6761")), /* @__PURE__ */ import_react13.default.createElement("div", { className: "tb-actions" }, /* @__PURE__ */ import_react13.default.createElement("button", { type: "button", className: "tb-btn tb-btn-sm tb-btn-primary", disabled: offline, onClick: () => void board.flushOutbox() }, "\u7ACB\u5373\u63A8\u9001"), /* @__PURE__ */ import_react13.default.createElement("button", { type: "button", className: "tb-btn tb-btn-sm", disabled: offline, onClick: () => void board.requeueOutbox() }, "\u91CD\u6392\u5931\u8D25\u9879")))) : page === "previews" ? /* @__PURE__ */ import_react13.default.createElement("div", { className: "tb-m-card-stack" }, board.previews.length === 0 ? /* @__PURE__ */ import_react13.default.createElement("div", { className: "tb-m-mini-card is-static" }, "\u6682\u65E0\u767B\u8BB0\u7684\u9884\u89C8\u7A97\u53E3") : board.previews.map((pv) => /* @__PURE__ */ import_react13.default.createElement("div", { key: pv.id, className: "tb-m-mini-card" }, /* @__PURE__ */ import_react13.default.createElement("div", { className: "tb-row-between" }, /* @__PURE__ */ import_react13.default.createElement("strong", null, pv.kind, " \xB7 v", pv.round), /* @__PURE__ */ import_react13.default.createElement("span", { className: "tb-pill" }, pv.status)), /* @__PURE__ */ import_react13.default.createElement("div", { className: "tb-actions" }, /* @__PURE__ */ import_react13.default.createElement(
     "button",
     {
       type: "button",
@@ -4013,7 +4276,7 @@ function MobileSettingsSubpage({
       onClick: () => void board.togglePreviewSleepOrStop(pv.id, "sleep")
     },
     "\u4F11\u7720"
-  ), /* @__PURE__ */ import_react10.default.createElement(
+  ), /* @__PURE__ */ import_react13.default.createElement(
     "button",
     {
       type: "button",
@@ -4022,7 +4285,7 @@ function MobileSettingsSubpage({
       onClick: () => void board.togglePreviewSleepOrStop(pv.id, "stop")
     },
     "\u505C\u6B62"
-  ))))) : page === "appearance" ? /* @__PURE__ */ import_react10.default.createElement("div", { className: "tb-m-card-stack" }, ["auto", "light", "dark"].map((t) => /* @__PURE__ */ import_react10.default.createElement(
+  ))))) : page === "appearance" ? /* @__PURE__ */ import_react13.default.createElement("div", { className: "tb-m-card-stack" }, ["auto", "light", "dark"].map((t) => /* @__PURE__ */ import_react13.default.createElement(
     "button",
     {
       key: t,
@@ -4030,9 +4293,9 @@ function MobileSettingsSubpage({
       className: `tb-m-pref-row${board.prefs.theme === t ? " picked" : ""}`,
       onClick: () => board.updatePrefs({ theme: t })
     },
-    /* @__PURE__ */ import_react10.default.createElement("span", null, t === "auto" ? "\u8DDF\u968F\u5BBF\u4E3B\u4E3B\u9898" : t === "light" ? "\u6D45\u8272\u6A21\u5F0F" : "\u6DF1\u8272\u6A21\u5F0F"),
-    board.prefs.theme === t ? /* @__PURE__ */ import_react10.default.createElement("span", { className: "tb-m-pref-check" }, "\u2713") : null
-  ))) : /* @__PURE__ */ import_react10.default.createElement("div", { className: "tb-wx-list" }, /* @__PURE__ */ import_react10.default.createElement("div", { className: "tb-wx-row" }, /* @__PURE__ */ import_react10.default.createElement("span", { className: "tb-wx-main" }, /* @__PURE__ */ import_react10.default.createElement("span", { className: "tb-wx-name" }, "\u51CF\u5F31\u754C\u9762\u52A8\u6548")), /* @__PURE__ */ import_react10.default.createElement(
+    /* @__PURE__ */ import_react13.default.createElement("span", null, t === "auto" ? "\u8DDF\u968F\u5BBF\u4E3B\u4E3B\u9898" : t === "light" ? "\u6D45\u8272\u6A21\u5F0F" : "\u6DF1\u8272\u6A21\u5F0F"),
+    board.prefs.theme === t ? /* @__PURE__ */ import_react13.default.createElement("span", { className: "tb-m-pref-check" }, "\u2713") : null
+  ))) : /* @__PURE__ */ import_react13.default.createElement("div", { className: "tb-wx-list" }, /* @__PURE__ */ import_react13.default.createElement("div", { className: "tb-wx-row" }, /* @__PURE__ */ import_react13.default.createElement("span", { className: "tb-wx-main" }, /* @__PURE__ */ import_react13.default.createElement("span", { className: "tb-wx-name" }, "\u51CF\u5F31\u754C\u9762\u52A8\u6548")), /* @__PURE__ */ import_react13.default.createElement(
     "button",
     {
       type: "button",
@@ -4041,7 +4304,7 @@ function MobileSettingsSubpage({
       className: `tb-switch${board.prefs.reducedMotion ? " on" : ""}`,
       onClick: () => board.updatePrefs({ reducedMotion: !board.prefs.reducedMotion })
     }
-  )), /* @__PURE__ */ import_react10.default.createElement("div", { className: "tb-wx-row" }, /* @__PURE__ */ import_react10.default.createElement("span", { className: "tb-wx-main" }, /* @__PURE__ */ import_react10.default.createElement("span", { className: "tb-wx-name" }, "\u9884\u89C8\u73AF\u5883\u5F00\u542F\u5B9E\u65F6\u6A21\u578B\u8C03\u7528")), /* @__PURE__ */ import_react10.default.createElement(
+  )), /* @__PURE__ */ import_react13.default.createElement("div", { className: "tb-wx-row" }, /* @__PURE__ */ import_react13.default.createElement("span", { className: "tb-wx-main" }, /* @__PURE__ */ import_react13.default.createElement("span", { className: "tb-wx-name" }, "\u9884\u89C8\u73AF\u5883\u5F00\u542F\u5B9E\u65F6\u6A21\u578B\u8C03\u7528")), /* @__PURE__ */ import_react13.default.createElement(
     "button",
     {
       type: "button",
@@ -4054,7 +4317,7 @@ function MobileSettingsSubpage({
 }
 
 // src/client/components/mobile-task-page.tsx
-var import_react11 = __toESM(require("react"), 1);
+var import_react14 = __toESM(require("react"), 1);
 function MobileTaskPage({
   task,
   board,
@@ -4067,30 +4330,21 @@ function MobileTaskPage({
   onCloseSession,
   onOpenModal
 }) {
-  const [moreOpen, setMoreOpen] = (0, import_react11.useState)(false);
-  const [specDraft, setSpecDraft] = (0, import_react11.useState)(task.lockedSpecText ?? task.summary ?? task.title);
-  const [items, setItems] = (0, import_react11.useState)(task.acceptanceItems);
-  const [reworkNote, setReworkNote] = (0, import_react11.useState)("");
-  const [attachments, setAttachments] = (0, import_react11.useState)([]);
-  (0, import_react11.useEffect)(() => {
+  const [moreOpen, setMoreOpen] = (0, import_react14.useState)(false);
+  const [specDraft, setSpecDraft] = (0, import_react14.useState)(task.lockedSpecText ?? task.summary ?? task.title);
+  (0, import_react14.useEffect)(() => {
     setSpecDraft(task.lockedSpecText ?? task.summary ?? task.title);
-    setItems(task.acceptanceItems);
-    setReworkNote("");
-    setAttachments([]);
     void board.loadTaskDetail(task.id);
   }, [task.id, task.specVersion]);
-  (0, import_react11.useEffect)(() => {
-    setItems(task.acceptanceItems);
-  }, [task.acceptanceItems]);
   const offline = isMutationBlockedOffline(board.connectionState);
   const messages = board.messagesByTask[task.id] ?? [];
+  const taskAttachments = board.attachmentsByTask[task.id] ?? [];
   const runs = board.runsByTask[task.id] ?? [];
   const offlineMsgs = board.offlineQueue.filter((q) => q.taskId === task.id);
   const specPrompts = board.specPromptsByTask[task.id] ?? [];
   const gateBlocked = isTaskGateBlocked(task, board.gatesByTask);
   const previews = board.previews.filter((p) => p.taskId === task.id && p.status !== "stopped");
   const isTerminal = task.stage === "done" || task.stage === "cancelled";
-  const hasIssueItem = items.some((i) => i.status === "issue");
   const implNodeIds = runs.filter((r) => r.role === "implement").map((r) => r.nodeId);
   const activeRun = [...runs].reverse().find((r) => r.status === "running");
   const openRealPreview = async (previewId) => {
@@ -4114,30 +4368,26 @@ function MobileTaskPage({
     const ordered = sessionFocusId ? [...runs].sort(
       (a, b) => a.sessionId === sessionFocusId ? -1 : b.sessionId === sessionFocusId ? 1 : a.createdAt - b.createdAt
     ) : runs;
-    return /* @__PURE__ */ import_react11.default.createElement("div", { className: "tb-m-view anim-push" }, /* @__PURE__ */ import_react11.default.createElement("header", { className: "tb-phone-head" }, /* @__PURE__ */ import_react11.default.createElement("div", { className: "tb-phone-head-left" }, /* @__PURE__ */ import_react11.default.createElement("button", { type: "button", className: "tb-phone-back", onClick: onCloseSession }, /* @__PURE__ */ import_react11.default.createElement(IconChevronLeft, { size: 16 }), "\u8FD4\u56DE"), /* @__PURE__ */ import_react11.default.createElement("span", { className: "tb-phone-title is-sub" }, "AI \u6267\u884C\u8FC7\u7A0B"))), /* @__PURE__ */ import_react11.default.createElement("div", { className: "tb-phone-body" }, /* @__PURE__ */ import_react11.default.createElement("div", { className: "tb-sess-page" }, ordered.length === 0 ? /* @__PURE__ */ import_react11.default.createElement("div", { className: "tb-m-mini-card is-static" }, "\u6682\u65E0\u771F\u5B9E\u4F1A\u8BDD\u8BB0\u5F55") : /* @__PURE__ */ import_react11.default.createElement("div", { className: "tb-sess-timeline" }, ordered.map((run) => /* @__PURE__ */ import_react11.default.createElement("div", { key: run.id, className: `tb-sess-step${run.status === "accepted" ? " is-ok" : ""}` }, /* @__PURE__ */ import_react11.default.createElement("div", { className: "tb-sess-step-head" }, /* @__PURE__ */ import_react11.default.createElement("span", null, board.nodesById[run.nodeId]?.displayName ?? run.nodeId, " \xB7 ", run.role), /* @__PURE__ */ import_react11.default.createElement("span", { className: "tb-sess-step-tag" }, formatShortTime(run.createdAt))), /* @__PURE__ */ import_react11.default.createElement("div", { className: "tb-sess-meta-path tb-row-between" }, /* @__PURE__ */ import_react11.default.createElement("span", null, "\u4F1A\u8BDD\uFF1A", run.sessionId), board.onJumpToDshSession ? /* @__PURE__ */ import_react11.default.createElement(
-      "button",
+    return /* @__PURE__ */ import_react14.default.createElement("div", { className: "tb-m-view anim-push" }, /* @__PURE__ */ import_react14.default.createElement("header", { className: "tb-phone-head" }, /* @__PURE__ */ import_react14.default.createElement("div", { className: "tb-phone-head-left" }, /* @__PURE__ */ import_react14.default.createElement("button", { type: "button", className: "tb-phone-back", onClick: onCloseSession }, /* @__PURE__ */ import_react14.default.createElement(IconChevronLeft, { size: 16 }), "\u8FD4\u56DE"), /* @__PURE__ */ import_react14.default.createElement("span", { className: "tb-phone-title is-sub" }, "AI \u6267\u884C\u8FC7\u7A0B"))), /* @__PURE__ */ import_react14.default.createElement("div", { className: "tb-phone-body" }, /* @__PURE__ */ import_react14.default.createElement("div", { className: "tb-sess-page" }, ordered.length === 0 ? /* @__PURE__ */ import_react14.default.createElement("div", { className: "tb-m-mini-card is-static" }, "\u6682\u65E0\u771F\u5B9E\u4F1A\u8BDD\u8BB0\u5F55") : /* @__PURE__ */ import_react14.default.createElement("div", { className: "tb-sess-timeline" }, ordered.map((run) => /* @__PURE__ */ import_react14.default.createElement(
+      "div",
       {
-        type: "button",
-        className: "tb-btn tb-btn-sm tb-btn-ghost",
-        onClick: () => board.onJumpToDshSession?.(run.sessionId)
+        key: run.id,
+        className: `tb-sess-step${run.status === "accepted" ? " is-ok" : ""}`
       },
-      "\u6253\u5F00\u771F\u5B9E DSH \u4F1A\u8BDD \u203A"
-    ) : null), run.summary ? /* @__PURE__ */ import_react11.default.createElement("div", { className: "tb-sess-step-txt" }, run.summary) : null))))));
+      /* @__PURE__ */ import_react14.default.createElement("div", { className: "tb-sess-step-head" }, /* @__PURE__ */ import_react14.default.createElement("span", null, board.nodesById[run.nodeId]?.displayName ?? run.nodeId, " \xB7 ", run.role), /* @__PURE__ */ import_react14.default.createElement("span", { className: "tb-sess-step-tag" }, formatShortTime(run.createdAt))),
+      /* @__PURE__ */ import_react14.default.createElement("div", { className: "tb-sess-meta-path tb-row-between" }, /* @__PURE__ */ import_react14.default.createElement("span", null, "\u4F1A\u8BDD\uFF1A", run.sessionId), board.onJumpToDshSession ? /* @__PURE__ */ import_react14.default.createElement(
+        "button",
+        {
+          type: "button",
+          className: "tb-btn tb-btn-sm tb-btn-ghost",
+          onClick: () => board.onJumpToDshSession?.(run.sessionId)
+        },
+        "\u6253\u5F00\u771F\u5B9E DSH \u4F1A\u8BDD \u203A"
+      ) : null),
+      run.summary ? /* @__PURE__ */ import_react14.default.createElement("div", { className: "tb-sess-step-txt" }, run.summary) : null
+    ))))));
   }
-  const handleVerdict = async (verdict) => {
-    const ok = await board.submitTestingVerdict({
-      task,
-      verdict,
-      items,
-      note: reworkNote.trim() || void 0,
-      attachments
-    });
-    if (ok) {
-      setReworkNote("");
-      setAttachments([]);
-    }
-  };
-  return /* @__PURE__ */ import_react11.default.createElement("div", { className: "tb-m-view anim-push", style: { position: "relative" } }, /* @__PURE__ */ import_react11.default.createElement("header", { className: "tb-phone-head" }, /* @__PURE__ */ import_react11.default.createElement("div", { className: "tb-phone-head-left" }, /* @__PURE__ */ import_react11.default.createElement("button", { type: "button", className: "tb-phone-back", onClick: onBack }, /* @__PURE__ */ import_react11.default.createElement(IconChevronLeft, { size: 16 }), "\u8FD4\u56DE"), /* @__PURE__ */ import_react11.default.createElement("span", { className: "tb-phone-title is-sub" }, task.title)), /* @__PURE__ */ import_react11.default.createElement("div", { className: "tb-phone-head-actions" }, /* @__PURE__ */ import_react11.default.createElement(
+  return /* @__PURE__ */ import_react14.default.createElement("div", { className: "tb-m-view anim-push", style: { position: "relative" } }, /* @__PURE__ */ import_react14.default.createElement("header", { className: "tb-phone-head" }, /* @__PURE__ */ import_react14.default.createElement("div", { className: "tb-phone-head-left" }, /* @__PURE__ */ import_react14.default.createElement("button", { type: "button", className: "tb-phone-back", onClick: onBack }, /* @__PURE__ */ import_react14.default.createElement(IconChevronLeft, { size: 16 }), "\u8FD4\u56DE"), /* @__PURE__ */ import_react14.default.createElement("span", { className: "tb-phone-title is-sub" }, task.title)), /* @__PURE__ */ import_react14.default.createElement("div", { className: "tb-phone-head-actions" }, /* @__PURE__ */ import_react14.default.createElement(
     "button",
     {
       type: "button",
@@ -4145,8 +4395,8 @@ function MobileTaskPage({
       "aria-label": "\u66F4\u591A\u64CD\u4F5C",
       onClick: () => setMoreOpen((v) => !v)
     },
-    /* @__PURE__ */ import_react11.default.createElement(IconMore, { size: 18 })
-  ))), moreOpen ? /* @__PURE__ */ import_react11.default.createElement(import_react11.default.Fragment, null, /* @__PURE__ */ import_react11.default.createElement("div", { className: "tb-plus-backdrop", onClick: () => setMoreOpen(false) }), /* @__PURE__ */ import_react11.default.createElement("div", { className: "tb-plus-menu" }, canResumeTask(task) ? /* @__PURE__ */ import_react11.default.createElement(
+    /* @__PURE__ */ import_react14.default.createElement(IconMore, { size: 18 })
+  ))), moreOpen ? /* @__PURE__ */ import_react14.default.createElement(import_react14.default.Fragment, null, /* @__PURE__ */ import_react14.default.createElement("div", { className: "tb-plus-backdrop", onClick: () => setMoreOpen(false) }), /* @__PURE__ */ import_react14.default.createElement("div", { className: "tb-plus-menu" }, canResumeTask(task) ? /* @__PURE__ */ import_react14.default.createElement(
     "button",
     {
       type: "button",
@@ -4158,7 +4408,7 @@ function MobileTaskPage({
       }
     },
     "\u7EE7\u7EED\u6267\u884C"
-  ) : canPauseTask(task) ? /* @__PURE__ */ import_react11.default.createElement(
+  ) : canPauseTask(task) ? /* @__PURE__ */ import_react14.default.createElement(
     "button",
     {
       type: "button",
@@ -4170,7 +4420,7 @@ function MobileTaskPage({
       }
     },
     "\u6682\u505C\u4EFB\u52A1"
-  ) : null, /* @__PURE__ */ import_react11.default.createElement(
+  ) : null, /* @__PURE__ */ import_react14.default.createElement(
     "button",
     {
       type: "button",
@@ -4181,7 +4431,7 @@ function MobileTaskPage({
       }
     },
     "\u67E5\u770B AI \u6267\u884C\u8FC7\u7A0B"
-  ), !isTerminal ? /* @__PURE__ */ import_react11.default.createElement(
+  ), !isTerminal ? /* @__PURE__ */ import_react14.default.createElement(
     "button",
     {
       type: "button",
@@ -4194,7 +4444,7 @@ function MobileTaskPage({
       }
     },
     "\u53D6\u6D88/\u7EC8\u6B62\u4EFB\u52A1"
-  ) : null)) : null, /* @__PURE__ */ import_react11.default.createElement("div", { className: "tb-m-task-seg-wrap" }, /* @__PURE__ */ import_react11.default.createElement("div", { className: "tb-m-task-seg" }, /* @__PURE__ */ import_react11.default.createElement(
+  ) : null)) : null, /* @__PURE__ */ import_react14.default.createElement("div", { className: "tb-m-task-seg-wrap" }, /* @__PURE__ */ import_react14.default.createElement("div", { className: "tb-m-task-seg" }, /* @__PURE__ */ import_react14.default.createElement(
     "button",
     {
       type: "button",
@@ -4202,8 +4452,8 @@ function MobileTaskPage({
       onClick: () => onChangeTab("chat")
     },
     "\u534F\u4F5C\u5BF9\u8BDD",
-    /* @__PURE__ */ import_react11.default.createElement("span", { className: "tb-m-seg-cnt" }, messages.length + offlineMsgs.length)
-  ), /* @__PURE__ */ import_react11.default.createElement(
+    /* @__PURE__ */ import_react14.default.createElement("span", { className: "tb-m-seg-cnt" }, messages.length + offlineMsgs.length)
+  ), /* @__PURE__ */ import_react14.default.createElement(
     "button",
     {
       type: "button",
@@ -4211,23 +4461,27 @@ function MobileTaskPage({
       onClick: () => onChangeTab("work")
     },
     "\u5F53\u524D\u5904\u7406"
-  ))), activeTab === "chat" ? /* @__PURE__ */ import_react11.default.createElement(
+  ))), activeTab === "chat" ? /* @__PURE__ */ import_react14.default.createElement(
     ChatStream,
     {
       task,
+      api: board.api,
       messages,
+      attachments: taskAttachments,
       offlineMessages: offlineMsgs,
       specPrompts,
       nodes: board.nodes,
       nodesById: board.nodesById,
       connectionState: board.connectionState,
+      onUploadAttachment: (file) => board.uploadTaskAttachment(task.id, file),
+      onDeleteAttachment: (attId) => board.deleteTaskAttachment(task.id, attId),
       onSend: (content, opts) => board.sendTaskMessage(task, content, opts),
       onResolveSpecPrompt: (localId, action) => board.resolveSpecPrompt(task.id, localId, action),
       onOpenSession,
       onCreateTaskFromText: (text) => onOpenModal({ kind: "create-task", defaultProjectId: task.projectId, prefillText: text }),
       onToast: board.showToast
     }
-  ) : /* @__PURE__ */ import_react11.default.createElement("div", { className: "tb-m-work-body" }, task.stoppedReason ? /* @__PURE__ */ import_react11.default.createElement("div", { className: "tb-m-work-card is-warn" }, /* @__PURE__ */ import_react11.default.createElement("strong", null, "\u8282\u70B9\u79BB\u7EBF\u5DF2\u505C\u7EBF"), /* @__PURE__ */ import_react11.default.createElement("span", { className: "tb-m-card-sub" }, task.stoppedReason), /* @__PURE__ */ import_react11.default.createElement(
+  ) : /* @__PURE__ */ import_react14.default.createElement("div", { className: "tb-m-work-body" }, task.stoppedReason ? /* @__PURE__ */ import_react14.default.createElement("div", { className: "tb-m-work-card is-warn" }, /* @__PURE__ */ import_react14.default.createElement("strong", null, "\u8282\u70B9\u79BB\u7EBF\u5DF2\u505C\u7EBF"), /* @__PURE__ */ import_react14.default.createElement("span", { className: "tb-m-card-sub" }, task.stoppedReason), /* @__PURE__ */ import_react14.default.createElement(
     "button",
     {
       type: "button",
@@ -4240,7 +4494,7 @@ function MobileTaskPage({
       })
     },
     "\u624B\u52A8\u6539\u6D3E\u5728\u7EBF\u8282\u70B9"
-  )) : null, task.paused ? /* @__PURE__ */ import_react11.default.createElement("div", { className: "tb-m-work-card" }, /* @__PURE__ */ import_react11.default.createElement("strong", null, "\u5DF2\u624B\u52A8\u6682\u505C\uFF08", getStageLabel(task.stage), "\uFF09"), /* @__PURE__ */ import_react11.default.createElement(
+  )) : null, task.paused ? /* @__PURE__ */ import_react14.default.createElement("div", { className: "tb-m-work-card" }, /* @__PURE__ */ import_react14.default.createElement("strong", null, "\u5DF2\u624B\u52A8\u6682\u505C\uFF08", getStageLabel(task.stage), "\uFF09"), /* @__PURE__ */ import_react14.default.createElement(
     "button",
     {
       type: "button",
@@ -4249,7 +4503,7 @@ function MobileTaskPage({
       onClick: () => void board.resumeTask(task.id)
     },
     "\u7EE7\u7EED\u6267\u884C"
-  )) : null, gateBlocked ? /* @__PURE__ */ import_react11.default.createElement("div", { className: "tb-m-work-card is-danger" }, /* @__PURE__ */ import_react11.default.createElement("strong", null, "\u9632\u4F5C\u5F0A/\u673A\u68B0\u68C0\u67E5\u62E6\u622A"), /* @__PURE__ */ import_react11.default.createElement("span", { className: "tb-m-card-sub" }, task.circuitBreakerReason ?? "\u5B58\u5728\u8FDD\u89C4\u9879"), /* @__PURE__ */ import_react11.default.createElement(
+  )) : null, gateBlocked ? /* @__PURE__ */ import_react14.default.createElement("div", { className: "tb-m-work-card is-danger" }, /* @__PURE__ */ import_react14.default.createElement("strong", null, "\u9632\u4F5C\u5F0A/\u673A\u68B0\u68C0\u67E5\u62E6\u622A"), /* @__PURE__ */ import_react14.default.createElement("span", { className: "tb-m-card-sub" }, task.circuitBreakerReason ?? "\u5B58\u5728\u8FDD\u89C4\u9879"), /* @__PURE__ */ import_react14.default.createElement(
     "button",
     {
       type: "button",
@@ -4258,7 +4512,13 @@ function MobileTaskPage({
       onClick: () => void board.transitionStage(task.id, "developing", "gate_rejected_rework")
     },
     "\u9000\u56DE\u91CD\u65B0\u4FEE\u6539"
-  )) : null, activeRun ? /* @__PURE__ */ import_react11.default.createElement("div", { className: "tb-m-work-card" }, /* @__PURE__ */ import_react11.default.createElement("div", { className: "tb-m-work-head" }, /* @__PURE__ */ import_react11.default.createElement("span", null, /* @__PURE__ */ import_react11.default.createElement("span", { className: "tb-dot is-pulse", style: { background: "var(--tb-c-doing)", marginRight: 6 } }), "AI \u6B63\u5728\u6267\u884C\uFF08", activeRun.role === "research" ? "\u6478\u5E95\u5206\u6790" : activeRun.role === "implement" ? "\u5F00\u53D1\u5B9E\u73B0" : "\u72EC\u7ACB\u76F2\u5BA1", "\u4E2D\uFF09\u2026"), /* @__PURE__ */ import_react11.default.createElement(
+  )) : null, activeRun ? /* @__PURE__ */ import_react14.default.createElement("div", { className: "tb-m-work-card" }, /* @__PURE__ */ import_react14.default.createElement("div", { className: "tb-m-work-head" }, /* @__PURE__ */ import_react14.default.createElement("span", null, /* @__PURE__ */ import_react14.default.createElement(
+    "span",
+    {
+      className: "tb-dot is-pulse",
+      style: { background: "var(--tb-c-doing)", marginRight: 6 }
+    }
+  ), "AI \u6B63\u5728\u6267\u884C\uFF08", activeRun.role === "research" ? "\u6478\u5E95\u5206\u6790" : activeRun.role === "implement" ? "\u5F00\u53D1\u5B9E\u73B0" : "\u72EC\u7ACB\u76F2\u5BA1", "\u4E2D\uFF09\u2026"), /* @__PURE__ */ import_react14.default.createElement(
     "button",
     {
       type: "button",
@@ -4266,7 +4526,15 @@ function MobileTaskPage({
       onClick: () => onOpenSession(activeRun.sessionId)
     },
     "\u56F4\u89C2\u4F1A\u8BDD \u203A"
-  ))) : null, /* @__PURE__ */ import_react11.default.createElement("div", { className: "tb-m-work-card" }, /* @__PURE__ */ import_react11.default.createElement("div", { className: "tb-m-work-head" }, /* @__PURE__ */ import_react11.default.createElement("strong", null, getStageLabel(task.stage)), /* @__PURE__ */ import_react11.default.createElement("span", { className: "tb-pill" }, "v", task.specVersion)), task.deviceTestTarget === "pc_only" ? /* @__PURE__ */ import_react11.default.createElement("div", { className: "tb-notice tb-notice-info" }, "\u6B64\u6210\u54C1\u4E3A\u7535\u8111\u7AEF\u4E13\u5C5E\u5DE5\u5177/\u811A\u672C\uFF0C\u624B\u673A\u7AEF\u4EC5\u5C55\u793A\u6458\u8981\u4E0E\u6838\u5BF9\u8981\u70B9\uFF0C\u4E0D\u63D0\u4F9B\u8BD5\u8DD1\u8868\u5355\u3002", /* @__PURE__ */ import_react11.default.createElement("div", { className: "tb-actions", style: { marginTop: 8 } }, /* @__PURE__ */ import_react11.default.createElement("button", { type: "button", className: "tb-btn tb-btn-sm", onClick: () => onChangeTab("chat") }, "\u53BB\u5BF9\u8BDD\u7559\u8A00"), /* @__PURE__ */ import_react11.default.createElement(
+  ))) : null, /* @__PURE__ */ import_react14.default.createElement("div", { className: "tb-m-work-card" }, /* @__PURE__ */ import_react14.default.createElement("div", { className: "tb-m-work-head" }, /* @__PURE__ */ import_react14.default.createElement("strong", null, getStageLabel(task.stage)), /* @__PURE__ */ import_react14.default.createElement("span", { className: "tb-pill" }, "v", task.specVersion)), task.deviceTestTarget === "pc_only" ? /* @__PURE__ */ import_react14.default.createElement("div", { className: "tb-notice tb-notice-info" }, "\u6B64\u6210\u54C1\u4E3A\u7535\u8111\u7AEF\u4E13\u5C5E\u5DE5\u5177/\u811A\u672C\uFF0C\u624B\u673A\u7AEF\u4EC5\u5C55\u793A\u6458\u8981\u4E0E\u6838\u5BF9\u8981\u70B9\uFF0C\u4E0D\u63D0\u4F9B\u8BD5\u8DD1\u8868\u5355\u3002", /* @__PURE__ */ import_react14.default.createElement("div", { className: "tb-actions", style: { marginTop: 8 } }, /* @__PURE__ */ import_react14.default.createElement(
+    "button",
+    {
+      type: "button",
+      className: "tb-btn tb-btn-sm",
+      onClick: () => onChangeTab("chat")
+    },
+    "\u53BB\u5BF9\u8BDD\u7559\u8A00"
+  ), /* @__PURE__ */ import_react14.default.createElement(
     "button",
     {
       type: "button",
@@ -4276,7 +4544,7 @@ function MobileTaskPage({
     "\u7559\u5F85\u56DE\u7535\u8111\u5B9E\u6D4B"
   ))) : previews.length > 0 ? previews.map((pv) => {
     const access = board.api.resolvePreviewAccessUrl(pv);
-    return /* @__PURE__ */ import_react11.default.createElement("div", { key: pv.id, className: "tb-deliv-card" }, /* @__PURE__ */ import_react11.default.createElement("span", { className: "tb-pill" }, access.banner), pv.kind !== "cli_or_api" ? /* @__PURE__ */ import_react11.default.createElement(
+    return /* @__PURE__ */ import_react14.default.createElement("div", { key: pv.id, className: "tb-deliv-card" }, /* @__PURE__ */ import_react14.default.createElement("span", { className: "tb-pill" }, access.banner), pv.kind !== "cli_or_api" ? /* @__PURE__ */ import_react14.default.createElement(
       "button",
       {
         type: "button",
@@ -4286,14 +4554,14 @@ function MobileTaskPage({
       },
       "\u6253\u5F00\u624B\u673A\u5B89\u5168\u9884\u89C8"
     ) : null);
-  }) : /* @__PURE__ */ import_react11.default.createElement("span", { className: "tb-m-card-sub" }, task.summary || "\u6682\u65E0\u989D\u5916\u4EA4\u4ED8\u8BF4\u660E")), task.stage === "confirm" ? /* @__PURE__ */ import_react11.default.createElement("div", { className: "tb-m-work-card" }, /* @__PURE__ */ import_react11.default.createElement("div", { className: "tb-sec-label" }, "\u9700\u6C42\u786E\u8BA4\u5355"), /* @__PURE__ */ import_react11.default.createElement(
+  }) : /* @__PURE__ */ import_react14.default.createElement("span", { className: "tb-m-card-sub" }, task.summary || "\u6682\u65E0\u989D\u5916\u4EA4\u4ED8\u8BF4\u660E")), task.stage === "confirm" ? /* @__PURE__ */ import_react14.default.createElement("div", { className: "tb-m-work-card" }, /* @__PURE__ */ import_react14.default.createElement("div", { className: "tb-sec-label" }, "\u9700\u6C42\u786E\u8BA4\u5355"), /* @__PURE__ */ import_react14.default.createElement(
     "textarea",
     {
       className: "tb-textarea",
       value: specDraft,
       onChange: (e) => setSpecDraft(e.target.value)
     }
-  ), /* @__PURE__ */ import_react11.default.createElement(
+  ), /* @__PURE__ */ import_react14.default.createElement(
     "button",
     {
       type: "button",
@@ -4302,80 +4570,26 @@ function MobileTaskPage({
       onClick: () => void board.lockSpec(task.id, specDraft.trim(), true)
     },
     "\u786E\u8BA4\u9700\u6C42\u5E76\u5F00\u5DE5"
-  )) : null, task.stage === "testing" ? /* @__PURE__ */ import_react11.default.createElement("div", { className: "tb-m-work-card" }, /* @__PURE__ */ import_react11.default.createElement("div", { className: "tb-sec-label" }, "\u5BF9\u7167\u4F60\u63D0\u7684\u8981\u6C42\uFF08\u53D1\u73B0\u4E0D\u5BF9\u518D\u6807\u51FA\u6765\uFF09"), /* @__PURE__ */ import_react11.default.createElement("div", { className: "tb-checks" }, items.map((item, idx) => /* @__PURE__ */ import_react11.default.createElement("div", { key: item.id, className: "tb-check-row" }, /* @__PURE__ */ import_react11.default.createElement("div", { className: "tb-check-top" }, /* @__PURE__ */ import_react11.default.createElement("span", { className: "tb-check-text" }, item.label), /* @__PURE__ */ import_react11.default.createElement("div", { className: "tb-check-btns" }, /* @__PURE__ */ import_react11.default.createElement(
-    "button",
+  )) : null, task.stage === "testing" ? /* @__PURE__ */ import_react14.default.createElement(
+    TestingVerdictPanel,
     {
-      type: "button",
-      className: `tb-seg-btn${item.status === "passed" ? " is-pass" : ""}`,
-      onClick: () => setItems(
-        (prev) => prev.map(
-          (it, i) => i === idx ? { ...it, status: it.status === "passed" ? "pending" : "passed" } : it
-        )
-      )
-    },
-    /* @__PURE__ */ import_react11.default.createElement(CheckSvg, { animate: item.status === "passed" })
-  ), /* @__PURE__ */ import_react11.default.createElement(
-    "button",
-    {
-      type: "button",
-      className: `tb-seg-btn${item.status === "issue" ? " is-fail" : ""}`,
-      onClick: () => setItems(
-        (prev) => prev.map(
-          (it, i) => i === idx ? { ...it, status: it.status === "issue" ? "pending" : "issue" } : it
-        )
-      )
-    },
-    "\u4E0D\u5BF9"
-  ))), item.status === "issue" ? /* @__PURE__ */ import_react11.default.createElement(
-    "input",
-    {
-      className: "tb-input",
-      value: item.note ?? "",
-      placeholder: "\u5907\u6CE8\u95EE\u9898\u7EC6\u8282\u2026",
-      onChange: (e) => setItems(
-        (prev) => prev.map((it, i) => i === idx ? { ...it, note: e.target.value } : it)
-      )
+      task,
+      board,
+      offline,
+      variant: "mobile",
+      onApprovePreflight: () => onOpenModal({ kind: "preflight", task, mode: board.prefs.defaultFinishMode })
     }
-  ) : null))), /* @__PURE__ */ import_react11.default.createElement(
-    "textarea",
+  ) : null, task.stage !== "testing" ? /* @__PURE__ */ import_react14.default.createElement("div", { className: "tb-m-work-card" }, /* @__PURE__ */ import_react14.default.createElement("div", { className: "tb-sec-label" }, "\u4EFB\u52A1\u9644\u4EF6\uFF08", taskAttachments.length, "\uFF09"), /* @__PURE__ */ import_react14.default.createElement(
+    AttachmentUploader,
     {
-      className: "tb-textarea",
-      value: reworkNote,
-      placeholder: "\u8865\u5145\u6587\u5B57\uFF08\u9000\u56DE\u65F6\u5168\u91CF\u5E26\u5165\u5BF9\u8BDD\u6D41\uFF09",
-      onChange: (e) => setReworkNote(e.target.value)
+      api: board.api,
+      taskId: task.id,
+      attachments: taskAttachments,
+      disabled: offline || task.stage === "cancelled",
+      onUploadFile: (file) => board.uploadTaskAttachment(task.id, file),
+      onRemoveAttachment: (attId) => board.deleteTaskAttachment(task.id, attId)
     }
-  ), /* @__PURE__ */ import_react11.default.createElement("div", { className: "tb-actions" }, /* @__PURE__ */ import_react11.default.createElement("label", { className: "tb-btn tb-btn-sm tb-btn-file" }, "\u6DFB\u52A0\u622A\u56FE", /* @__PURE__ */ import_react11.default.createElement(
-    "input",
-    {
-      type: "file",
-      accept: "image/*",
-      multiple: true,
-      onChange: (e) => {
-        const files = e.target.files;
-        if (!files) return;
-        const names = Array.from(files).map((f) => f.name);
-        setAttachments((prev) => Array.from(/* @__PURE__ */ new Set([...prev, ...names])));
-      }
-    }
-  )), attachments.map((n) => /* @__PURE__ */ import_react11.default.createElement("span", { key: n, className: "tb-attach" }, n))), /* @__PURE__ */ import_react11.default.createElement(
-    "button",
-    {
-      type: "button",
-      className: "tb-btn tb-btn-primary tb-btn-block",
-      disabled: offline || hasIssueItem,
-      onClick: () => onOpenModal({ kind: "preflight", task, mode: board.prefs.defaultFinishMode })
-    },
-    "\u6EE1\u610F\uFF0C\u5B8C\u6210"
-  ), /* @__PURE__ */ import_react11.default.createElement(
-    "button",
-    {
-      type: "button",
-      className: "tb-btn tb-btn-block",
-      disabled: offline,
-      onClick: () => void handleVerdict("reject_impl")
-    },
-    "\u9000\u56DE\u91CD\u65B0\u4FEE\u6539"
-  )) : null, task.stage === "cancelled" ? /* @__PURE__ */ import_react11.default.createElement(
+  )) : null, task.stage === "cancelled" ? /* @__PURE__ */ import_react14.default.createElement(
     "button",
     {
       type: "button",
@@ -4393,7 +4607,7 @@ function MobileTaskPage({
       }
     },
     "\u6309\u539F\u9700\u6C42\u91CD\u65B0\u53D1\u8D77"
-  ) : null, /* @__PURE__ */ import_react11.default.createElement("button", { type: "button", className: "tb-m-proc-row", onClick: () => onOpenSession(null) }, /* @__PURE__ */ import_react11.default.createElement("span", { className: "tb-m-proc-l" }, /* @__PURE__ */ import_react11.default.createElement("span", { className: "tb-m-proc-title" }, "\u67E5\u770B AI \u6267\u884C\u8FC7\u7A0B"), /* @__PURE__ */ import_react11.default.createElement("span", { className: "tb-m-proc-sub" }, runs.length, " \u6B21\u771F\u5B9E\u4F1A\u8BDD\u8BB0\u5F55")), /* @__PURE__ */ import_react11.default.createElement(IconChevronRight, { size: 14 }))));
+  ) : null, /* @__PURE__ */ import_react14.default.createElement("button", { type: "button", className: "tb-m-proc-row", onClick: () => onOpenSession(null) }, /* @__PURE__ */ import_react14.default.createElement("span", { className: "tb-m-proc-l" }, /* @__PURE__ */ import_react14.default.createElement("span", { className: "tb-m-proc-title" }, "\u67E5\u770B AI \u6267\u884C\u8FC7\u7A0B"), /* @__PURE__ */ import_react14.default.createElement("span", { className: "tb-m-proc-sub" }, runs.length, " \u6B21\u771F\u5B9E\u4F1A\u8BDD\u8BB0\u5F55")), /* @__PURE__ */ import_react14.default.createElement(IconChevronRight, { size: 14 }))));
 }
 
 // src/client/components/mobile-shell.tsx
@@ -4401,7 +4615,7 @@ function MobileShell({
   board,
   fullBleed
 }) {
-  const [route, setRoute] = (0, import_react12.useState)({
+  const [route, setRoute] = (0, import_react15.useState)({
     tab: "projects",
     projectId: null,
     taskId: null,
@@ -4410,36 +4624,36 @@ function MobileShell({
     sessionFocusId: null,
     settingsPage: null
   });
-  const [plusMenuOpen, setPlusMenuOpen] = (0, import_react12.useState)(false);
-  const [modal, setModal] = (0, import_react12.useState)(null);
-  const [folded, setFolded] = (0, import_react12.useState)({
+  const [plusMenuOpen, setPlusMenuOpen] = (0, import_react15.useState)(false);
+  const [modal, setModal] = (0, import_react15.useState)(null);
+  const [folded, setFolded] = (0, import_react15.useState)({
     pr_open: true,
     done: true,
     cancelled: true
   });
-  const [drag, setDrag] = (0, import_react12.useState)(null);
-  const secRefs = (0, import_react12.useRef)({});
-  const activeProjects = (0, import_react12.useMemo)(
+  const [drag, setDrag] = (0, import_react15.useState)(null);
+  const secRefs = (0, import_react15.useRef)({});
+  const activeProjects = (0, import_react15.useMemo)(
     () => board.projects.filter((p) => p.status === "active"),
     [board.projects]
   );
-  const validTasks = (0, import_react12.useMemo)(
+  const validTasks = (0, import_react15.useMemo)(
     // §5.4 Rule 4: Exclude orphan tasks whose project was removed/missing
     () => board.tasks.filter((t) => board.projectsById[t.projectId]?.status === "active"),
     [board.projectsById, board.tasks]
   );
   const offline = isMutationBlockedOffline(board.connectionState);
-  const todoAbnormal = (0, import_react12.useMemo)(
+  const todoAbnormal = (0, import_react15.useMemo)(
     () => validTasks.filter(
       (t) => t.stage !== "done" && t.stage !== "cancelled" && isTaskAbnormal(t, board.gatesByTask)
     ),
     [board.gatesByTask, validTasks]
   );
-  const todoTesting = (0, import_react12.useMemo)(
+  const todoTesting = (0, import_react15.useMemo)(
     () => validTasks.filter((t) => t.stage === "testing" && !isTaskAbnormal(t, board.gatesByTask)),
     [board.gatesByTask, validTasks]
   );
-  const todoConfirm = (0, import_react12.useMemo)(
+  const todoConfirm = (0, import_react15.useMemo)(
     () => validTasks.filter((t) => t.stage === "confirm" && !isTaskAbnormal(t, board.gatesByTask)),
     [board.gatesByTask, validTasks]
   );
@@ -4524,7 +4738,7 @@ function MobileShell({
     const isWarn = Boolean(task.stoppedReason);
     const isDanger = isTaskGateBlocked(task, board.gatesByTask);
     const projName = board.projectsById[task.projectId]?.name ?? "";
-    return /* @__PURE__ */ import_react12.default.createElement(
+    return /* @__PURE__ */ import_react15.default.createElement(
       "button",
       {
         key: task.id,
@@ -4532,15 +4746,15 @@ function MobileShell({
         className: `tb-m-mini-card${isWarn ? " is-warn" : ""}${isDanger ? " is-danger" : ""}`,
         onClick: () => openTask(task, targetTab)
       },
-      /* @__PURE__ */ import_react12.default.createElement("div", { className: "tb-m-mini-top" }, /* @__PURE__ */ import_react12.default.createElement("span", { className: "tb-m-mini-meta" }, /* @__PURE__ */ import_react12.default.createElement("span", { className: `tb-dot${isWarn ? " tb-dot-warn" : isDanger ? " tb-dot-danger" : ""}` }), isWarn ? "\u505C\u7EBF" : isDanger ? "\u62E6\u622A" : getStageLabel(task.stage), " \xB7 ", projName), /* @__PURE__ */ import_react12.default.createElement("span", { className: "tb-m-mini-right" }, task.deviceTestTarget === "pc_only" ? /* @__PURE__ */ import_react12.default.createElement("span", { className: "tb-pill" }, /* @__PURE__ */ import_react12.default.createElement(IconMonitor, { size: 11 }), " \u56DE\u7535\u8111\u8BD5") : null, /* @__PURE__ */ import_react12.default.createElement("span", { className: "tb-m-mini-meta" }, formatUpdatedLabel(task.updatedAt)))),
-      /* @__PURE__ */ import_react12.default.createElement("div", { className: "tb-m-mini-title" }, task.title)
+      /* @__PURE__ */ import_react15.default.createElement("div", { className: "tb-m-mini-top" }, /* @__PURE__ */ import_react15.default.createElement("span", { className: "tb-m-mini-meta" }, /* @__PURE__ */ import_react15.default.createElement("span", { className: `tb-dot${isWarn ? " tb-dot-warn" : isDanger ? " tb-dot-danger" : ""}` }), isWarn ? "\u505C\u7EBF" : isDanger ? "\u62E6\u622A" : getStageLabel(task.stage), " \xB7 ", projName), /* @__PURE__ */ import_react15.default.createElement("span", { className: "tb-m-mini-right" }, task.deviceTestTarget === "pc_only" ? /* @__PURE__ */ import_react15.default.createElement("span", { className: "tb-pill" }, /* @__PURE__ */ import_react15.default.createElement(IconMonitor, { size: 11 }), " \u56DE\u7535\u8111\u8BD5") : null, /* @__PURE__ */ import_react15.default.createElement("span", { className: "tb-m-mini-meta" }, formatUpdatedLabel(task.updatedAt)))),
+      /* @__PURE__ */ import_react15.default.createElement("div", { className: "tb-m-mini-title" }, task.title)
     );
   };
   const renderProjectStageSection = (key, title, list, dragRowKey) => {
     const isFolded = Boolean(folded[key]);
     const isDropTarget = drag && dragRowKey && drag.hoverRow === dragRowKey && drag.fromRow !== dragRowKey;
     const allow = isDropTarget && drag && dragRowKey ? isDragTransitionAllowed(drag.task, drag.fromRow, dragRowKey) : false;
-    return /* @__PURE__ */ import_react12.default.createElement(
+    return /* @__PURE__ */ import_react15.default.createElement(
       "div",
       {
         key,
@@ -4549,20 +4763,20 @@ function MobileShell({
         },
         className: `tb-m-sec${isDropTarget ? allow ? " m-drop-allow" : " m-drop-blocked" : ""}`
       },
-      list.length === 0 ? /* @__PURE__ */ import_react12.default.createElement("div", { className: "tb-m-sec-head is-static" }, /* @__PURE__ */ import_react12.default.createElement("span", { className: "tb-m-sec-l" }, title), /* @__PURE__ */ import_react12.default.createElement("span", { className: "tb-m-sec-r" }, "0")) : /* @__PURE__ */ import_react12.default.createElement("button", { type: "button", className: "tb-m-sec-head", onClick: () => toggleFold(key) }, /* @__PURE__ */ import_react12.default.createElement("span", { className: "tb-m-sec-l" }, /* @__PURE__ */ import_react12.default.createElement("span", { className: "tb-m-sec-chev" }, /* @__PURE__ */ import_react12.default.createElement(IconChevronDown, { folded: isFolded })), title), /* @__PURE__ */ import_react12.default.createElement("span", { className: "tb-m-sec-r" }, list.length)),
-      list.length > 0 && !isFolded ? /* @__PURE__ */ import_react12.default.createElement("div", { className: "tb-m-sec-body is-cards" }, list.map((task) => {
+      list.length === 0 ? /* @__PURE__ */ import_react15.default.createElement("div", { className: "tb-m-sec-head is-static" }, /* @__PURE__ */ import_react15.default.createElement("span", { className: "tb-m-sec-l" }, title), /* @__PURE__ */ import_react15.default.createElement("span", { className: "tb-m-sec-r" }, "0")) : /* @__PURE__ */ import_react15.default.createElement("button", { type: "button", className: "tb-m-sec-head", onClick: () => toggleFold(key) }, /* @__PURE__ */ import_react15.default.createElement("span", { className: "tb-m-sec-l" }, /* @__PURE__ */ import_react15.default.createElement("span", { className: "tb-m-sec-chev" }, /* @__PURE__ */ import_react15.default.createElement(IconChevronDown, { folded: isFolded })), title), /* @__PURE__ */ import_react15.default.createElement("span", { className: "tb-m-sec-r" }, list.length)),
+      list.length > 0 && !isFolded ? /* @__PURE__ */ import_react15.default.createElement("div", { className: "tb-m-sec-body is-cards" }, list.map((task) => {
         const rowKey = getTaskRowKey(task);
         const isGhost = task.stage === "queued";
         const isWarn = Boolean(task.stoppedReason);
         const isDanger = isTaskGateBlocked(task, board.gatesByTask);
-        return /* @__PURE__ */ import_react12.default.createElement(
+        return /* @__PURE__ */ import_react15.default.createElement(
           "div",
           {
             key: task.id,
             className: `tb-m-task-card${isGhost ? " is-ghost" : ""}${isWarn ? " is-stopped" : ""}${isDanger ? " is-danger" : ""}${drag?.task.id === task.id ? " is-origin" : ""}`,
             "data-task-id": task.id
           },
-          /* @__PURE__ */ import_react12.default.createElement("div", { className: "tb-m-card-main", role: "button", tabIndex: 0, onClick: () => openTask(task, "work") }, /* @__PURE__ */ import_react12.default.createElement("div", { className: "tb-m-card-top" }, /* @__PURE__ */ import_react12.default.createElement("span", { className: `tb-m-card-stage${isWarn ? " is-warn" : isDanger ? " is-danger" : ""}` }, isWarn ? "\u505C\u7EBF\u63D0\u9192" : isDanger ? "\u9632\u4F5C\u5F0A\u62E6\u622A" : task.paused ? "\u5DF2\u6682\u505C" : getStageLabel(task.stage)), /* @__PURE__ */ import_react12.default.createElement("span", { className: "tb-m-mini-right" }, /* @__PURE__ */ import_react12.default.createElement("span", null, formatUpdatedLabel(task.updatedAt)), rowKey ? /* @__PURE__ */ import_react12.default.createElement(
+          /* @__PURE__ */ import_react15.default.createElement("div", { className: "tb-m-card-main", role: "button", tabIndex: 0, onClick: () => openTask(task, "work") }, /* @__PURE__ */ import_react15.default.createElement("div", { className: "tb-m-card-top" }, /* @__PURE__ */ import_react15.default.createElement("span", { className: `tb-m-card-stage${isWarn ? " is-warn" : isDanger ? " is-danger" : ""}` }, isWarn ? "\u505C\u7EBF\u63D0\u9192" : isDanger ? "\u9632\u4F5C\u5F0A\u62E6\u622A" : task.paused ? "\u5DF2\u6682\u505C" : getStageLabel(task.stage)), /* @__PURE__ */ import_react15.default.createElement("span", { className: "tb-m-mini-right" }, /* @__PURE__ */ import_react15.default.createElement("span", null, formatUpdatedLabel(task.updatedAt)), rowKey ? /* @__PURE__ */ import_react15.default.createElement(
             "button",
             {
               type: "button",
@@ -4571,18 +4785,18 @@ function MobileShell({
               onClick: (e) => e.stopPropagation(),
               onPointerDown: (e) => startMobileDrag(e, task, rowKey)
             },
-            /* @__PURE__ */ import_react12.default.createElement(IconGrip, { size: 13 })
-          ) : null)), /* @__PURE__ */ import_react12.default.createElement("div", { className: "tb-m-card-title" }, task.title), task.summary ? /* @__PURE__ */ import_react12.default.createElement("div", { className: "tb-m-card-sub" }, task.summary) : null)
+            /* @__PURE__ */ import_react15.default.createElement(IconGrip, { size: 13 })
+          ) : null)), /* @__PURE__ */ import_react15.default.createElement("div", { className: "tb-m-card-title" }, task.title), task.summary ? /* @__PURE__ */ import_react15.default.createElement("div", { className: "tb-m-card-sub" }, task.summary) : null)
         );
       })) : null
     );
   };
-  return /* @__PURE__ */ import_react12.default.createElement("div", { className: fullBleed ? "tb-m-mobile-full" : "", style: { height: "100%" } }, /* @__PURE__ */ import_react12.default.createElement("div", { className: "tb-mobile-stage" }, /* @__PURE__ */ import_react12.default.createElement("div", { className: "tb-phone" }, /* @__PURE__ */ import_react12.default.createElement("div", { className: `tb-phone-screen${modal ? " is-depth-back" : ""}` }, board.connectionState !== "connected" ? /* @__PURE__ */ import_react12.default.createElement("div", { className: "tb-iroh-bar" }, /* @__PURE__ */ import_react12.default.createElement("span", { className: "tb-iroh-bar-msg" }, /* @__PURE__ */ import_react12.default.createElement(
+  return /* @__PURE__ */ import_react15.default.createElement("div", { className: fullBleed ? "tb-m-mobile-full" : "", style: { height: "100%" } }, /* @__PURE__ */ import_react15.default.createElement("div", { className: "tb-mobile-stage" }, /* @__PURE__ */ import_react15.default.createElement("div", { className: "tb-phone" }, /* @__PURE__ */ import_react15.default.createElement("div", { className: `tb-phone-screen${modal ? " is-depth-back" : ""}` }, board.connectionState !== "connected" ? /* @__PURE__ */ import_react15.default.createElement("div", { className: "tb-iroh-bar" }, /* @__PURE__ */ import_react15.default.createElement("span", { className: "tb-iroh-bar-msg" }, /* @__PURE__ */ import_react15.default.createElement(
     "span",
     {
       className: `tb-conn-dot${board.connectionState === "reconnecting" ? " is-reconnecting" : " is-offline"}`
     }
-  ), board.connectionState === "offline" ? "\u5DF2\u65AD\u7F51\uFF1A\u53EF\u770B\u7F13\u5B58\u4E0E\u6682\u5B58\u7559\u8A00\uFF0C\u5199\u64CD\u4F5C\u5DF2\u7981\u7528" : "\u6B63\u5728\u91CD\u8FDE\u7535\u8111\u2026"), /* @__PURE__ */ import_react12.default.createElement("button", { type: "button", className: "tb-btn tb-btn-sm", onClick: () => void board.refreshAll() }, "\u91CD\u8FDE")) : null, currentTask ? /* @__PURE__ */ import_react12.default.createElement(
+  ), board.connectionState === "offline" ? "\u5DF2\u65AD\u7F51\uFF1A\u53EF\u770B\u7F13\u5B58\u4E0E\u6682\u5B58\u7559\u8A00\uFF0C\u5199\u64CD\u4F5C\u5DF2\u7981\u7528" : "\u6B63\u5728\u91CD\u8FDE\u7535\u8111\u2026"), /* @__PURE__ */ import_react15.default.createElement("button", { type: "button", className: "tb-btn tb-btn-sm", onClick: () => void board.refreshAll() }, "\u91CD\u8FDE")) : null, currentTask ? /* @__PURE__ */ import_react15.default.createElement(
     MobileTaskPage,
     {
       task: currentTask,
@@ -4596,7 +4810,7 @@ function MobileShell({
       onCloseSession: () => setRoute((r) => ({ ...r, sessionOpen: false })),
       onOpenModal: setModal
     }
-  ) : route.settingsPage ? /* @__PURE__ */ import_react12.default.createElement(
+  ) : route.settingsPage ? /* @__PURE__ */ import_react15.default.createElement(
     MobileSettingsSubpage,
     {
       page: route.settingsPage,
@@ -4606,16 +4820,16 @@ function MobileShell({
     }
   ) : currentProject ? (
     /* Level 2: Project Tasks List (NO bottom tabbar) */
-    /* @__PURE__ */ import_react12.default.createElement("div", { className: "tb-m-view anim-push" }, /* @__PURE__ */ import_react12.default.createElement("header", { className: "tb-phone-head" }, /* @__PURE__ */ import_react12.default.createElement("div", { className: "tb-phone-head-left" }, /* @__PURE__ */ import_react12.default.createElement(
+    /* @__PURE__ */ import_react15.default.createElement("div", { className: "tb-m-view anim-push" }, /* @__PURE__ */ import_react15.default.createElement("header", { className: "tb-phone-head" }, /* @__PURE__ */ import_react15.default.createElement("div", { className: "tb-phone-head-left" }, /* @__PURE__ */ import_react15.default.createElement(
       "button",
       {
         type: "button",
         className: "tb-phone-back",
         onClick: () => setRoute((r) => ({ ...r, projectId: null }))
       },
-      /* @__PURE__ */ import_react12.default.createElement(IconChevronLeft, { size: 16 }),
+      /* @__PURE__ */ import_react15.default.createElement(IconChevronLeft, { size: 16 }),
       "\u9879\u76EE"
-    ), /* @__PURE__ */ import_react12.default.createElement("span", { className: "tb-phone-title is-sub" }, currentProject.name)), /* @__PURE__ */ import_react12.default.createElement("div", { className: "tb-phone-head-actions" }, /* @__PURE__ */ import_react12.default.createElement(
+    ), /* @__PURE__ */ import_react15.default.createElement("span", { className: "tb-phone-title is-sub" }, currentProject.name)), /* @__PURE__ */ import_react15.default.createElement("div", { className: "tb-phone-head-actions" }, /* @__PURE__ */ import_react15.default.createElement(
       "button",
       {
         type: "button",
@@ -4624,13 +4838,13 @@ function MobileShell({
         disabled: offline,
         onClick: () => setModal({ kind: "create-task", defaultProjectId: currentProject.id })
       },
-      /* @__PURE__ */ import_react12.default.createElement(IconPlus, { size: 19 })
-    ))), /* @__PURE__ */ import_react12.default.createElement("div", { className: "tb-phone-body" }, (() => {
+      /* @__PURE__ */ import_react15.default.createElement(IconPlus, { size: 19 })
+    ))), /* @__PURE__ */ import_react15.default.createElement("div", { className: "tb-phone-body" }, (() => {
       const pTasks = validTasks.filter((t) => t.projectId === currentProject.id);
       const abn = pTasks.filter(
         (t) => t.stage !== "done" && t.stage !== "cancelled" && isTaskAbnormal(t, board.gatesByTask)
       );
-      return /* @__PURE__ */ import_react12.default.createElement(import_react12.default.Fragment, null, abn.length > 0 ? renderProjectStageSection("abn", "\u5F02\u5E38\u4E0E\u6682\u505C", abn) : null, renderProjectStageSection(
+      return /* @__PURE__ */ import_react15.default.createElement(import_react15.default.Fragment, null, abn.length > 0 ? renderProjectStageSection("abn", "\u5F02\u5E38\u4E0E\u6682\u505C", abn) : null, renderProjectStageSection(
         "confirm",
         "\u7B49\u4F60\u786E\u8BA4",
         pTasks.filter((t) => t.stage === "confirm" && !isTaskAbnormal(t, board.gatesByTask)),
@@ -4656,7 +4870,7 @@ function MobileShell({
     })()))
   ) : route.tab === "projects" ? (
     /* Level 1: Projects Home */
-    /* @__PURE__ */ import_react12.default.createElement("div", { className: "tb-m-view anim-tab", style: { position: "relative" } }, /* @__PURE__ */ import_react12.default.createElement("header", { className: "tb-phone-head" }, /* @__PURE__ */ import_react12.default.createElement("div", { className: "tb-phone-head-left" }, /* @__PURE__ */ import_react12.default.createElement("span", { className: "tb-phone-title" }, "\u9879\u76EE")), /* @__PURE__ */ import_react12.default.createElement("div", { className: "tb-phone-head-actions" }, /* @__PURE__ */ import_react12.default.createElement(
+    /* @__PURE__ */ import_react15.default.createElement("div", { className: "tb-m-view anim-tab", style: { position: "relative" } }, /* @__PURE__ */ import_react15.default.createElement("header", { className: "tb-phone-head" }, /* @__PURE__ */ import_react15.default.createElement("div", { className: "tb-phone-head-left" }, /* @__PURE__ */ import_react15.default.createElement("span", { className: "tb-phone-title" }, "\u9879\u76EE")), /* @__PURE__ */ import_react15.default.createElement("div", { className: "tb-phone-head-actions" }, /* @__PURE__ */ import_react15.default.createElement(
       "button",
       {
         type: "button",
@@ -4664,8 +4878,8 @@ function MobileShell({
         "aria-label": "\u6DFB\u52A0\u6216\u63D0\u9700\u6C42",
         onClick: () => setPlusMenuOpen((v) => !v)
       },
-      /* @__PURE__ */ import_react12.default.createElement(IconPlus, { size: 20 })
-    ))), plusMenuOpen ? /* @__PURE__ */ import_react12.default.createElement(import_react12.default.Fragment, null, /* @__PURE__ */ import_react12.default.createElement("div", { className: "tb-plus-backdrop", onClick: () => setPlusMenuOpen(false) }), /* @__PURE__ */ import_react12.default.createElement("div", { className: "tb-plus-menu" }, /* @__PURE__ */ import_react12.default.createElement(
+      /* @__PURE__ */ import_react15.default.createElement(IconPlus, { size: 20 })
+    ))), plusMenuOpen ? /* @__PURE__ */ import_react15.default.createElement(import_react15.default.Fragment, null, /* @__PURE__ */ import_react15.default.createElement("div", { className: "tb-plus-backdrop", onClick: () => setPlusMenuOpen(false) }), /* @__PURE__ */ import_react15.default.createElement("div", { className: "tb-plus-menu" }, /* @__PURE__ */ import_react15.default.createElement(
       "button",
       {
         type: "button",
@@ -4677,7 +4891,7 @@ function MobileShell({
         }
       },
       "\u63D0\u65B0\u9700\u6C42"
-    ), /* @__PURE__ */ import_react12.default.createElement(
+    ), /* @__PURE__ */ import_react15.default.createElement(
       "button",
       {
         type: "button",
@@ -4689,12 +4903,12 @@ function MobileShell({
         }
       },
       "\u6DFB\u52A0\u9879\u76EE\u6587\u4EF6\u5939"
-    ))) : null, /* @__PURE__ */ import_react12.default.createElement("div", { className: "tb-phone-body" }, /* @__PURE__ */ import_react12.default.createElement("div", { className: "tb-wx-label" }, /* @__PURE__ */ import_react12.default.createElement("span", null, "\u6211\u7684\u9879\u76EE")), /* @__PURE__ */ import_react12.default.createElement("div", { className: "tb-m-card-stack" }, activeProjects.length === 0 ? /* @__PURE__ */ import_react12.default.createElement("div", { className: "tb-m-mini-card is-static" }, "\u70B9\u51FB\u53F3\u4E0A\u89D2 + \u6DFB\u52A0\u7B2C\u4E00\u4E2A\u9879\u76EE") : activeProjects.map((proj) => {
+    ))) : null, /* @__PURE__ */ import_react15.default.createElement("div", { className: "tb-phone-body" }, /* @__PURE__ */ import_react15.default.createElement("div", { className: "tb-wx-label" }, /* @__PURE__ */ import_react15.default.createElement("span", null, "\u6211\u7684\u9879\u76EE")), /* @__PURE__ */ import_react15.default.createElement("div", { className: "tb-m-card-stack" }, activeProjects.length === 0 ? /* @__PURE__ */ import_react15.default.createElement("div", { className: "tb-m-mini-card is-static" }, "\u70B9\u51FB\u53F3\u4E0A\u89D2 + \u6DFB\u52A0\u7B2C\u4E00\u4E2A\u9879\u76EE") : activeProjects.map((proj) => {
       const pTasks = validTasks.filter(
         (t) => t.projectId === proj.id && t.stage !== "done" && t.stage !== "cancelled"
       );
       const hasHuman = pTasks.some(isTaskWaitingHuman);
-      return /* @__PURE__ */ import_react12.default.createElement(
+      return /* @__PURE__ */ import_react15.default.createElement(
         "button",
         {
           key: proj.id,
@@ -4702,18 +4916,18 @@ function MobileShell({
           className: "tb-m-proj-card",
           onClick: () => setRoute((r) => ({ ...r, projectId: proj.id }))
         },
-        /* @__PURE__ */ import_react12.default.createElement("span", { className: `tb-m-proj-ico${hasHuman ? " is-live" : ""}` }, /* @__PURE__ */ import_react12.default.createElement(IconFolder, { size: 18 }), pTasks.some((t) => t.stage === "developing") ? /* @__PURE__ */ import_react12.default.createElement("span", { className: "tb-wx-av-live" }) : null),
-        /* @__PURE__ */ import_react12.default.createElement("span", { className: "tb-wx-main" }, /* @__PURE__ */ import_react12.default.createElement("span", { className: "tb-wx-l1" }, /* @__PURE__ */ import_react12.default.createElement("span", { className: "tb-wx-name" }, proj.name), /* @__PURE__ */ import_react12.default.createElement("span", { className: "tb-m-mini-meta" }, formatUpdatedLabel(proj.updatedAt))), /* @__PURE__ */ import_react12.default.createElement("span", { className: "tb-wx-desc" }, "\u8FDB\u884C\u4E2D ", pTasks.length, " \xB7 ", proj.isGitRepo ? "Git \u9694\u79BB" : "\u666E\u901A\u76EE\u5F55")),
-        /* @__PURE__ */ import_react12.default.createElement("span", { className: "tb-m-chev" }, /* @__PURE__ */ import_react12.default.createElement(IconChevronRight, { size: 14 }))
+        /* @__PURE__ */ import_react15.default.createElement("span", { className: `tb-m-proj-ico${hasHuman ? " is-live" : ""}` }, /* @__PURE__ */ import_react15.default.createElement(IconFolder, { size: 18 }), pTasks.some((t) => t.stage === "developing") ? /* @__PURE__ */ import_react15.default.createElement("span", { className: "tb-wx-av-live" }) : null),
+        /* @__PURE__ */ import_react15.default.createElement("span", { className: "tb-wx-main" }, /* @__PURE__ */ import_react15.default.createElement("span", { className: "tb-wx-l1" }, /* @__PURE__ */ import_react15.default.createElement("span", { className: "tb-wx-name" }, proj.name), /* @__PURE__ */ import_react15.default.createElement("span", { className: "tb-m-mini-meta" }, formatUpdatedLabel(proj.updatedAt))), /* @__PURE__ */ import_react15.default.createElement("span", { className: "tb-wx-desc" }, "\u8FDB\u884C\u4E2D ", pTasks.length, " \xB7 ", proj.isGitRepo ? "Git \u9694\u79BB" : "\u666E\u901A\u76EE\u5F55")),
+        /* @__PURE__ */ import_react15.default.createElement("span", { className: "tb-m-chev" }, /* @__PURE__ */ import_react15.default.createElement(IconChevronRight, { size: 14 }))
       );
     })), ["pr_open", "done", "cancelled"].map((st) => {
       const list = validTasks.filter((t) => t.stage === st);
       const isFolded = Boolean(folded[st]);
-      return /* @__PURE__ */ import_react12.default.createElement("div", { key: st, className: "tb-m-sec" }, /* @__PURE__ */ import_react12.default.createElement("button", { type: "button", className: "tb-m-sec-head", onClick: () => toggleFold(st) }, /* @__PURE__ */ import_react12.default.createElement("span", { className: "tb-m-sec-l" }, /* @__PURE__ */ import_react12.default.createElement("span", { className: "tb-m-sec-chev" }, /* @__PURE__ */ import_react12.default.createElement(IconChevronDown, { folded: isFolded })), getStageLabel(st)), /* @__PURE__ */ import_react12.default.createElement("span", { className: "tb-m-sec-r" }, list.length)), !isFolded ? /* @__PURE__ */ import_react12.default.createElement("div", { className: "tb-m-card-stack" }, list.length === 0 ? /* @__PURE__ */ import_react12.default.createElement("div", { className: "tb-m-mini-card is-static" }, "\u6682\u65E0\u4EFB\u52A1") : list.map((t) => renderMiniTaskCard(t, "work"))) : null);
+      return /* @__PURE__ */ import_react15.default.createElement("div", { key: st, className: "tb-m-sec" }, /* @__PURE__ */ import_react15.default.createElement("button", { type: "button", className: "tb-m-sec-head", onClick: () => toggleFold(st) }, /* @__PURE__ */ import_react15.default.createElement("span", { className: "tb-m-sec-l" }, /* @__PURE__ */ import_react15.default.createElement("span", { className: "tb-m-sec-chev" }, /* @__PURE__ */ import_react15.default.createElement(IconChevronDown, { folded: isFolded })), getStageLabel(st)), /* @__PURE__ */ import_react15.default.createElement("span", { className: "tb-m-sec-r" }, list.length)), !isFolded ? /* @__PURE__ */ import_react15.default.createElement("div", { className: "tb-m-card-stack" }, list.length === 0 ? /* @__PURE__ */ import_react15.default.createElement("div", { className: "tb-m-mini-card is-static" }, "\u6682\u65E0\u4EFB\u52A1") : list.map((t) => renderMiniTaskCard(t, "work"))) : null);
     })))
   ) : route.tab === "todo" ? (
     /* Level 1: Todo Tab (pure task list, zero directory) */
-    /* @__PURE__ */ import_react12.default.createElement("div", { className: "tb-m-view anim-tab" }, /* @__PURE__ */ import_react12.default.createElement("header", { className: "tb-phone-head" }, /* @__PURE__ */ import_react12.default.createElement("div", { className: "tb-phone-head-left" }, /* @__PURE__ */ import_react12.default.createElement("span", { className: "tb-phone-title" }, "\u5F85\u529E")), /* @__PURE__ */ import_react12.default.createElement("div", { className: "tb-phone-head-actions" }, /* @__PURE__ */ import_react12.default.createElement(
+    /* @__PURE__ */ import_react15.default.createElement("div", { className: "tb-m-view anim-tab" }, /* @__PURE__ */ import_react15.default.createElement("header", { className: "tb-phone-head" }, /* @__PURE__ */ import_react15.default.createElement("div", { className: "tb-phone-head-left" }, /* @__PURE__ */ import_react15.default.createElement("span", { className: "tb-phone-title" }, "\u5F85\u529E")), /* @__PURE__ */ import_react15.default.createElement("div", { className: "tb-phone-head-actions" }, /* @__PURE__ */ import_react15.default.createElement(
       "button",
       {
         type: "button",
@@ -4722,43 +4936,43 @@ function MobileShell({
         disabled: offline || activeProjects.length === 0,
         onClick: () => setModal({ kind: "create-task", defaultProjectId: activeProjects[0]?.id })
       },
-      /* @__PURE__ */ import_react12.default.createElement(IconPlus, { size: 20 })
-    ))), /* @__PURE__ */ import_react12.default.createElement("div", { className: "tb-phone-body" }, todoBadgeCount === 0 ? /* @__PURE__ */ import_react12.default.createElement("div", { className: "tb-m-empty-card", style: { marginTop: 14 } }, /* @__PURE__ */ import_react12.default.createElement("span", null, "\u5F53\u524D\u6CA1\u6709\u9700\u8981\u4F60\u5904\u7406\u7684\u4EFB\u52A1")) : /* @__PURE__ */ import_react12.default.createElement(import_react12.default.Fragment, null, todoAbnormal.length > 0 ? /* @__PURE__ */ import_react12.default.createElement(import_react12.default.Fragment, null, /* @__PURE__ */ import_react12.default.createElement("div", { className: "tb-wx-label" }, /* @__PURE__ */ import_react12.default.createElement("span", null, "\u5F02\u5E38\u4E0E\u6682\u505C \xB7 ", todoAbnormal.length)), /* @__PURE__ */ import_react12.default.createElement("div", { className: "tb-m-card-stack" }, todoAbnormal.map((t) => renderMiniTaskCard(t, "work")))) : null, todoTesting.length > 0 ? /* @__PURE__ */ import_react12.default.createElement(import_react12.default.Fragment, null, /* @__PURE__ */ import_react12.default.createElement("div", { className: "tb-wx-label" }, /* @__PURE__ */ import_react12.default.createElement("span", null, "\u7B49\u4F60\u8BD5\u7528 \xB7 ", todoTesting.length)), /* @__PURE__ */ import_react12.default.createElement("div", { className: "tb-m-card-stack" }, todoTesting.map((t) => renderMiniTaskCard(t, "work")))) : null, todoConfirm.length > 0 ? /* @__PURE__ */ import_react12.default.createElement(import_react12.default.Fragment, null, /* @__PURE__ */ import_react12.default.createElement("div", { className: "tb-wx-label" }, /* @__PURE__ */ import_react12.default.createElement("span", null, "\u7B49\u4F60\u786E\u8BA4 \xB7 ", todoConfirm.length)), /* @__PURE__ */ import_react12.default.createElement("div", { className: "tb-m-card-stack" }, todoConfirm.map((t) => renderMiniTaskCard(t, "work")))) : null)))
-  ) : /* @__PURE__ */ import_react12.default.createElement(
+      /* @__PURE__ */ import_react15.default.createElement(IconPlus, { size: 20 })
+    ))), /* @__PURE__ */ import_react15.default.createElement("div", { className: "tb-phone-body" }, todoBadgeCount === 0 ? /* @__PURE__ */ import_react15.default.createElement("div", { className: "tb-m-empty-card", style: { marginTop: 14 } }, /* @__PURE__ */ import_react15.default.createElement("span", null, "\u5F53\u524D\u6CA1\u6709\u9700\u8981\u4F60\u5904\u7406\u7684\u4EFB\u52A1")) : /* @__PURE__ */ import_react15.default.createElement(import_react15.default.Fragment, null, todoAbnormal.length > 0 ? /* @__PURE__ */ import_react15.default.createElement(import_react15.default.Fragment, null, /* @__PURE__ */ import_react15.default.createElement("div", { className: "tb-wx-label" }, /* @__PURE__ */ import_react15.default.createElement("span", null, "\u5F02\u5E38\u4E0E\u6682\u505C \xB7 ", todoAbnormal.length)), /* @__PURE__ */ import_react15.default.createElement("div", { className: "tb-m-card-stack" }, todoAbnormal.map((t) => renderMiniTaskCard(t, "work")))) : null, todoTesting.length > 0 ? /* @__PURE__ */ import_react15.default.createElement(import_react15.default.Fragment, null, /* @__PURE__ */ import_react15.default.createElement("div", { className: "tb-wx-label" }, /* @__PURE__ */ import_react15.default.createElement("span", null, "\u7B49\u4F60\u8BD5\u7528 \xB7 ", todoTesting.length)), /* @__PURE__ */ import_react15.default.createElement("div", { className: "tb-m-card-stack" }, todoTesting.map((t) => renderMiniTaskCard(t, "work")))) : null, todoConfirm.length > 0 ? /* @__PURE__ */ import_react15.default.createElement(import_react15.default.Fragment, null, /* @__PURE__ */ import_react15.default.createElement("div", { className: "tb-wx-label" }, /* @__PURE__ */ import_react15.default.createElement("span", null, "\u7B49\u4F60\u786E\u8BA4 \xB7 ", todoConfirm.length)), /* @__PURE__ */ import_react15.default.createElement("div", { className: "tb-m-card-stack" }, todoConfirm.map((t) => renderMiniTaskCard(t, "work")))) : null)))
+  ) : /* @__PURE__ */ import_react15.default.createElement(
     MobileSettingsRoot,
     {
       board,
       onOpenSubpage: (page) => setRoute((r) => ({ ...r, settingsPage: page }))
     }
-  )), isPrimaryTab ? /* @__PURE__ */ import_react12.default.createElement("nav", { className: "tb-phone-tabbar", "aria-label": "\u4E3B\u5BFC\u822A" }, /* @__PURE__ */ import_react12.default.createElement(
+  )), isPrimaryTab ? /* @__PURE__ */ import_react15.default.createElement("nav", { className: "tb-phone-tabbar", "aria-label": "\u4E3B\u5BFC\u822A" }, /* @__PURE__ */ import_react15.default.createElement(
     "button",
     {
       type: "button",
       className: `tb-ptab${route.tab === "projects" ? " active" : ""}`,
       onClick: () => setRoute((r) => ({ ...r, tab: "projects" }))
     },
-    /* @__PURE__ */ import_react12.default.createElement("span", { className: "tb-ptab-ico" }, /* @__PURE__ */ import_react12.default.createElement(IconFolder, { size: 17 })),
-    /* @__PURE__ */ import_react12.default.createElement("span", null, "\u9879\u76EE")
-  ), /* @__PURE__ */ import_react12.default.createElement(
+    /* @__PURE__ */ import_react15.default.createElement("span", { className: "tb-ptab-ico" }, /* @__PURE__ */ import_react15.default.createElement(IconFolder, { size: 17 })),
+    /* @__PURE__ */ import_react15.default.createElement("span", null, "\u9879\u76EE")
+  ), /* @__PURE__ */ import_react15.default.createElement(
     "button",
     {
       type: "button",
       className: `tb-ptab${route.tab === "todo" ? " active" : ""}`,
       onClick: () => setRoute((r) => ({ ...r, tab: "todo" }))
     },
-    todoBadgeCount > 0 ? /* @__PURE__ */ import_react12.default.createElement("span", { className: "tb-pbadge" }, todoBadgeCount) : null,
-    /* @__PURE__ */ import_react12.default.createElement("span", { className: "tb-ptab-ico" }, /* @__PURE__ */ import_react12.default.createElement(IconTodo, { size: 17 })),
-    /* @__PURE__ */ import_react12.default.createElement("span", null, "\u5F85\u529E")
-  ), /* @__PURE__ */ import_react12.default.createElement(
+    todoBadgeCount > 0 ? /* @__PURE__ */ import_react15.default.createElement("span", { className: "tb-pbadge" }, todoBadgeCount) : null,
+    /* @__PURE__ */ import_react15.default.createElement("span", { className: "tb-ptab-ico" }, /* @__PURE__ */ import_react15.default.createElement(IconTodo, { size: 17 })),
+    /* @__PURE__ */ import_react15.default.createElement("span", null, "\u5F85\u529E")
+  ), /* @__PURE__ */ import_react15.default.createElement(
     "button",
     {
       type: "button",
       className: `tb-ptab${route.tab === "settings" ? " active" : ""}`,
       onClick: () => setRoute((r) => ({ ...r, tab: "settings" }))
     },
-    /* @__PURE__ */ import_react12.default.createElement("span", { className: "tb-ptab-ico" }, /* @__PURE__ */ import_react12.default.createElement(IconSettings, { size: 17 })),
-    /* @__PURE__ */ import_react12.default.createElement("span", null, "\u8BBE\u7F6E")
-  )) : null)), drag ? /* @__PURE__ */ import_react12.default.createElement(TbPortal, { reducedMotion: board.prefs.reducedMotion }, /* @__PURE__ */ import_react12.default.createElement(
+    /* @__PURE__ */ import_react15.default.createElement("span", { className: "tb-ptab-ico" }, /* @__PURE__ */ import_react15.default.createElement(IconSettings, { size: 17 })),
+    /* @__PURE__ */ import_react15.default.createElement("span", null, "\u8BBE\u7F6E")
+  )) : null)), drag ? /* @__PURE__ */ import_react15.default.createElement(TbPortal, { reducedMotion: board.prefs.reducedMotion }, /* @__PURE__ */ import_react15.default.createElement(
     "div",
     {
       className: "tb-m-drag-clone tb-m-task-card",
@@ -4770,8 +4984,8 @@ function MobileShell({
         transform: `translate3d(${drag.x - drag.width / 2}px, ${drag.y - 32}px, 0) scale(1.02)`
       }
     },
-    /* @__PURE__ */ import_react12.default.createElement("div", { className: "tb-m-card-title" }, drag.task.title)
-  )) : null, /* @__PURE__ */ import_react12.default.createElement(
+    /* @__PURE__ */ import_react15.default.createElement("div", { className: "tb-m-card-title" }, drag.task.title)
+  )) : null, /* @__PURE__ */ import_react15.default.createElement(
     BoardModalHost,
     {
       modal,
@@ -4798,11 +5012,11 @@ function TaskBoardApp({
   onJumpToDshSession
 }) {
   const board = useTaskBoard(apiPrefix, onJumpToDshSession);
-  const [isNarrow, setIsNarrow] = (0, import_react13.useState)(
+  const [isNarrow, setIsNarrow] = (0, import_react16.useState)(
     typeof window !== "undefined" ? window.innerWidth <= 768 : false
   );
-  const [showCelebrate, setShowCelebrate] = (0, import_react13.useState)(false);
-  (0, import_react13.useEffect)(() => {
+  const [showCelebrate, setShowCelebrate] = (0, import_react16.useState)(false);
+  (0, import_react16.useEffect)(() => {
     if (typeof window === "undefined" || !window.matchMedia) return;
     const mq = window.matchMedia("(max-width: 768px)");
     const sync = () => setIsNarrow(mq.matches);
@@ -4810,7 +5024,7 @@ function TaskBoardApp({
     mq.addEventListener?.("change", sync);
     return () => mq.removeEventListener?.("change", sync);
   }, []);
-  (0, import_react13.useEffect)(() => {
+  (0, import_react16.useEffect)(() => {
     if (typeof document === "undefined") return;
     if (board.prefs.theme === "dark") {
       document.documentElement.setAttribute("data-theme", "dark");
@@ -4820,7 +5034,7 @@ function TaskBoardApp({
       document.documentElement.removeAttribute("data-theme");
     }
   }, [board.prefs.theme]);
-  (0, import_react13.useEffect)(() => {
+  (0, import_react16.useEffect)(() => {
     if (board.celebrateKey === 0) return;
     setShowCelebrate(true);
     const timer = window.setTimeout(() => setShowCelebrate(false), 620);
@@ -4832,14 +5046,14 @@ function TaskBoardApp({
     board.prefs.reducedMotion ? "reduced-motion" : "",
     board.pageHidden ? "page-hidden" : ""
   ].filter(Boolean).join(" ");
-  return /* @__PURE__ */ import_react13.default.createElement("div", { className: rootCls }, useMobile ? /* @__PURE__ */ import_react13.default.createElement(MobileShell, { board, fullBleed: isNarrow }) : /* @__PURE__ */ import_react13.default.createElement(DesktopBoard, { board }), showCelebrate ? /* @__PURE__ */ import_react13.default.createElement(TbPortal, { reducedMotion: board.prefs.reducedMotion }, /* @__PURE__ */ import_react13.default.createElement("div", { className: "tb-celebrate", "aria-hidden": "true" }, /* @__PURE__ */ import_react13.default.createElement("div", { className: "tb-celebrate-badge" }, /* @__PURE__ */ import_react13.default.createElement(CheckSvg, { animate: true }), SPARK_VECTORS.map((s, i) => /* @__PURE__ */ import_react13.default.createElement(
+  return /* @__PURE__ */ import_react16.default.createElement("div", { className: rootCls }, useMobile ? /* @__PURE__ */ import_react16.default.createElement(MobileShell, { board, fullBleed: isNarrow }) : /* @__PURE__ */ import_react16.default.createElement(DesktopBoard, { board }), showCelebrate ? /* @__PURE__ */ import_react16.default.createElement(TbPortal, { reducedMotion: board.prefs.reducedMotion }, /* @__PURE__ */ import_react16.default.createElement("div", { className: "tb-celebrate", "aria-hidden": "true" }, /* @__PURE__ */ import_react16.default.createElement("div", { className: "tb-celebrate-badge" }, /* @__PURE__ */ import_react16.default.createElement(CheckSvg, { animate: true }), SPARK_VECTORS.map((s, i) => /* @__PURE__ */ import_react16.default.createElement(
     "span",
     {
       key: i,
       className: `tb-spark${s.alt ? " alt" : ""}`,
       style: { "--dx": s.dx, "--dy": s.dy }
     }
-  ))))) : null, board.toast ? /* @__PURE__ */ import_react13.default.createElement(TbPortal, { reducedMotion: board.prefs.reducedMotion }, /* @__PURE__ */ import_react13.default.createElement("div", { key: board.toast.id, className: "tb-toast", role: "status", "aria-live": "polite" }, board.toast.text)) : null);
+  ))))) : null, board.toast ? /* @__PURE__ */ import_react16.default.createElement(TbPortal, { reducedMotion: board.prefs.reducedMotion }, /* @__PURE__ */ import_react16.default.createElement("div", { key: board.toast.id, className: "tb-toast", role: "status", "aria-live": "polite" }, board.toast.text)) : null);
 }
 
 // src/client/styles-base.css
@@ -4848,8 +5062,11 @@ var styles_base_default = '  /* ================= SCOPED COMPONENT ROOT (.tb-roo
 // src/client/styles-desktop.css
 var styles_desktop_default = '  /* ================= DESKTOP SHELL ================= */\n  .tb-desktop {\n    display: flex; flex-direction: column; height: 100%; width: 100%;\n    background: var(--tb-canvas);\n  }\n  /* Only macOS needs explicit top clearance inside main slot */\n  [data-platform="darwin"] .tb-topbar {\n    padding-top: var(--dsh-frame-top-clearance, 0px);\n    height: calc(46px + var(--dsh-frame-top-clearance, 0px));\n  }\n\n  /* Global System Topbar ONLY */\n  .tb-topbar {\n    height: 46px; padding: 0 20px;\n    display: flex; align-items: center; justify-content: space-between; gap: 12px;\n    background: var(--tb-glass);\n    backdrop-filter: saturate(150%) blur(14px);\n    -webkit-backdrop-filter: saturate(150%) blur(14px);\n    border-bottom: 1px solid var(--tb-border);\n    flex: 0 0 auto; z-index: 20;\n  }\n  .tb-brand { display: flex; align-items: center; gap: 8px; }\n  .tb-brand-mark {\n    width: 23px; height: 23px; border-radius: 6px;\n    background: var(--tb-accent-soft); color: var(--tb-ink-dev);\n    display: grid; place-items: center; flex: 0 0 auto;\n  }\n  .tb-brand-title { font-size: 14.5px; font-weight: 620; letter-spacing: -0.015em; }\n  .tb-topbar-right { display: flex; align-items: center; gap: 7px; }\n\n  .tb-cap-btn {\n    height: 28px; padding: 0 10px; border-radius: 999px;\n    display: inline-flex; align-items: center; gap: 6px;\n    font-size: 12px; font-weight: 560; color: var(--tb-ink-2);\n    background: var(--tb-surface); border: 1px solid var(--tb-border-strong);\n    box-shadow: var(--tb-card-inset);\n  }\n  .tb-cap-btn:hover { background: var(--tb-hover); }\n  .tb-cap-btn.is-warn { color: var(--tb-ink-warn); border-color: var(--tb-c-warn); background: var(--tb-soft-warn); }\n  .tb-cap-btn.is-err  { color: var(--tb-ink-danger); border-color: var(--tb-c-danger); background: var(--tb-soft-danger); }\n\n  /* Task Toolbar BELOW header */\n  .tb-toolbar {\n    padding: 8px 18px 4px;\n    max-width: 1480px; width: 100%; margin: 0 auto;\n    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;\n    flex: 0 0 auto;\n  }\n  .tb-proj-tabs { display: flex; align-items: center; gap: 3px; flex-wrap: wrap; }\n  .tb-tab {\n    height: 28px; padding: 0 9px; border-radius: 8px;\n    font-size: 12px; color: var(--tb-ink-2);\n    transition: background .14s, color .14s;\n  }\n  .tb-tab:hover { background: var(--tb-hover); color: var(--tb-ink); }\n  .tb-tab.active {\n    background: var(--tb-surface); color: var(--tb-ink); font-weight: 600;\n    border: 1px solid var(--tb-border); box-shadow: 0 1px 2px rgba(0,0,0,0.04), var(--tb-card-inset);\n  }\n  .tb-toolbar-right { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }\n\n  .tb-search-wrap { position: relative; display: flex; align-items: center; }\n  .tb-search {\n    width: 118px; height: 28px; border-radius: 8px; padding: 0 20px 0 8px;\n    font-size: 11.5px; border: 1px solid var(--tb-border); background: var(--tb-surface); color: var(--tb-ink);\n    transition: width .18s, border-color .14s;\n  }\n  .tb-search:focus { width: 164px; outline: none; border-color: var(--tb-accent); box-shadow: 0 0 0 2px var(--tb-accent-glow); }\n  .tb-search-clear { position: absolute; right: 5px; width: 16px; height: 16px; border-radius: 50%; font-size: 11px; color: var(--tb-muted); display: grid; place-items: center; }\n\n  .tb-seg { display: inline-flex; padding: 2px; border-radius: 8px; background: var(--tb-seg-track); border: 1px solid var(--tb-border); }\n  .tb-seg button { height: 22px; padding: 0 7px; border-radius: 6px; font-size: 11.5px; color: var(--tb-muted); }\n  .tb-seg button.active { background: var(--tb-seg-active); color: var(--tb-ink); font-weight: 560; box-shadow: 0 1px 2px rgba(0,0,0,0.08); }\n\n  .tb-chip-btn {\n    display: inline-flex; align-items: center; gap: 4px;\n    height: 28px; padding: 0 8px; border-radius: 8px;\n    font-size: 11.5px; color: var(--tb-ink-2);\n    background: var(--tb-surface); border: 1px solid var(--tb-border);\n    box-shadow: var(--tb-card-inset);\n  }\n  .tb-chip-btn:hover { background: var(--tb-hover); border-color: var(--tb-border-strong); }\n  .tb-chip-btn.active { border-color: var(--tb-accent); color: var(--tb-ink-dev); background: var(--tb-accent-soft); }\n\n  .tb-env-banner {\n    max-width: 1440px; width: calc(100% - 40px); margin: 4px auto 0;\n    padding: 6px 11px; border-radius: 9px;\n    background: var(--tb-soft-warn); color: var(--tb-ink-warn);\n    font-size: 12px; display: flex; align-items: center; justify-content: space-between; gap: 8px;\n    flex: 0 0 auto;\n  }\n\n  .tb-board-wrap {\n    flex: 1 1 auto; overflow-y: auto; overflow-x: hidden;\n    padding: 6px 20px 64px;\n    transition: transform .26s cubic-bezier(0.22, 1, 0.36, 1), filter .26s;\n  }\n  .tb-board-wrap.depth-back { transform: scale(0.99); filter: brightness(0.975); }\n\n  .tb-tray-drawer {\n    max-width: 1440px; margin: 0 auto 10px;\n    padding: 10px 12px; border-radius: 12px;\n    background: var(--tb-surface); border: 1px solid var(--tb-border);\n    animation: tbSpringIn .2s cubic-bezier(0.22, 1, 0.36, 1);\n  }\n  .tb-tray-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 8px; }\n  .tb-tray-card {\n    text-align: left; width: 100%; padding: 10px 12px; border-radius: 10px;\n    border: 1px solid var(--tb-border); background: var(--tb-canvas);\n    display: flex; flex-direction: column; gap: 5px;\n    transition: border-color .14s, background .14s;\n  }\n  .tb-tray-card:hover { border-color: var(--tb-border-strong); background: var(--tb-surface); }\n\n  /* ================= 4 HORIZONTAL SWIMLANE ROWS (NO OUTER BOXES) ================= */\n  .tb-rows { display: flex; flex-direction: column; gap: 10px; max-width: 1440px; margin: 0 auto; }\n  .tb-row {\n    display: flex; flex-direction: column; gap: 2px;\n    padding: 2px 4px 2px; border-radius: 12px;\n    background: transparent; border: 1px solid transparent;\n    transition: background .16s, border-color .16s, box-shadow .16s;\n  }\n  .tb-row.drop-allow {\n    background: var(--tb-accent-soft);\n    border-color: var(--tb-accent);\n    box-shadow: 0 0 0 2px var(--tb-accent-glow);\n  }\n  .tb-row.drop-blocked {\n    background: var(--tb-soft-danger);\n    border-color: var(--tb-c-danger);\n    border-style: dashed;\n  }\n  .tb-row-head {\n    display: flex; align-items: center; justify-content: space-between; gap: 10px;\n    padding: 2px 4px 5px;\n    border-bottom: 1px solid var(--tb-border);\n  }\n  .tb-row-title-line { display: flex; align-items: center; gap: 7px; }\n  .tb-row-title { font-size: 12.5px; font-weight: 620; color: var(--tb-ink); white-space: nowrap; }\n  .tb-row.is-ai .tb-row-title { color: var(--tb-ink-2); }\n  .tb-row-count { font-size: 11.5px; color: var(--tb-muted); font-variant-numeric: tabular-nums; white-space: nowrap; }\n  .tb-row-cue { font-size: 11.5px; color: var(--tb-muted); white-space: nowrap; }\n  .tb-row.drop-blocked .tb-row-cue { color: var(--tb-ink-danger); font-weight: 560; }\n  .tb-row.drop-allow .tb-row-cue { color: var(--tb-ink-dev); font-weight: 560; }\n\n  .tb-deck-row {\n    display: flex; flex-direction: row; align-items: stretch;\n    overflow-x: auto; overflow-y: hidden;\n    padding: 14px 54px 14px 12px;\n    margin: -6px -12px -6px;\n    position: relative;\n    scrollbar-width: thin;\n  }\n  .tb-deck-row.is-flat { flex-wrap: nowrap; gap: 10px; }\n  .tb-deck-row.is-empty { padding: 6px 4px; margin: 0; }\n  .tb-row-empty {\n    height: 44px; width: 100%;\n    display: flex; align-items: center; justify-content: center;\n    font-size: 12px; color: var(--tb-muted);\n    border: 1px dashed var(--tb-border-strong); border-radius: 10px;\n    transition: height .18s, border-color .16s;\n  }\n  .tb-row.drop-allow .tb-row-empty { height: 68px; border-color: var(--tb-accent); color: var(--tb-ink-dev); }\n\n  /* Static outer slot owns :hover, overlap & right-parting (prevents 60fps jitter!) */\n  .tb-card-slot {\n    width: 268px; flex: 0 0 auto; position: relative;\n    transition: transform .24s cubic-bezier(0.22, 1, 0.36, 1), margin-left .2s;\n  }\n  .tb-deck-row.is-deck .tb-card-slot + .tb-card-slot { margin-left: -26px; }\n  .tb-card-slot.drop-before::before {\n    content: ""; position: absolute; left: -5px; top: 8px; bottom: 8px; width: 3px;\n    border-radius: 2px; background: var(--tb-accent); z-index: 40;\n  }\n  .tb-card-slot.drop-after::after {\n    content: ""; position: absolute; right: -5px; top: 8px; bottom: 8px; width: 3px;\n    border-radius: 2px; background: var(--tb-accent); z-index: 40;\n  }\n\n  .tb-deck-row.is-deck:not(.is-dragging) .tb-card-slot:hover { z-index: 30 !important; }\n  .tb-deck-row.is-deck:not(.is-dragging) .tb-card-slot:hover ~ .tb-card-slot { transform: translateX(34px); }\n  .tb-deck-row:not(.is-dragging) .tb-card-slot:hover .tb-card-face {\n    transform: translateY(-8px) scale(1.035);\n    box-shadow: var(--tb-card-inset), var(--tb-deck-shadow-hover);\n    border-color: var(--tb-accent);\n  }\n  .tb-deck-row:not(.is-dragging) .tb-card-slot:hover .tb-card-face.is-ghost {\n    background: var(--tb-surface);\n    border-style: solid;\n  }\n  .tb-deck-row:not(.is-dragging) .tb-card-slot:hover .tb-card-face.is-ghost .tb-card-title { color: var(--tb-ink); }\n\n  /* Inner card face owns visual styling & GPU transform */\n  .tb-card-face {\n    width: 100%; min-height: 120px; height: 100%;\n    padding: 12px 14px 10px; border-radius: 15px;\n    background: var(--tb-surface);\n    border: 1px solid var(--tb-border);\n    box-shadow: var(--tb-card-inset), var(--tb-deck-shadow);\n    display: flex; flex-direction: column; justify-content: space-between; gap: 6px;\n    position: relative; text-align: left; user-select: none;\n    touch-action: pan-x pan-y; cursor: grab; overflow: hidden;\n    transition: transform .22s cubic-bezier(0.22, 1, 0.36, 1),\n                box-shadow .22s cubic-bezier(0.22, 1, 0.36, 1),\n                border-color .16s, background .18s;\n  }\n  .tb-card-face.is-ghost {\n    background: var(--tb-ghost-bg);\n    border-style: dashed;\n    border-color: var(--tb-border-dash);\n    box-shadow: none;\n  }\n  .tb-card-face.is-ghost .tb-card-title { color: var(--tb-ink-2); }\n  .tb-card-face.is-origin { opacity: 0.25; transform: scale(0.96); }\n  .tb-card-face.selected { border-color: var(--tb-accent); }\n  .tb-card-face.stopped { border-top: 3px solid var(--tb-c-warn); }\n  .tb-card-face.danger-edge { border-top: 3px solid var(--tb-c-danger); }\n  .tb-card-face.just-arrived { animation: tbSpringIn .32s cubic-bezier(0.22, 1, 0.36, 1); }\n  .tb-card-face.just-shook { animation: tbDampedShake .28s ease-out; }\n  .tb-card-face.just-arrived::after {\n    content: ""; position: absolute; inset: 0; pointer-events: none;\n    background: var(--tb-shimmer);\n    animation: tbShimmerSweep .44s cubic-bezier(0.22, 1, 0.36, 1) forwards;\n  }\n\n  .tb-card-band { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 11px; color: var(--tb-muted); }\n  .tb-card-stage { display: inline-flex; align-items: center; gap: 6px; font-weight: 560; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n  .tb-card-stage.is-warn { color: var(--tb-ink-warn); }\n  .tb-card-stage.is-danger { color: var(--tb-ink-danger); }\n  .tb-card-id { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 10.5px; color: var(--tb-muted); flex: 0 0 auto; }\n\n  .tb-card-body { flex: 1 1 auto; display: flex; flex-direction: column; justify-content: center; gap: 3px; }\n  .tb-card-title {\n    font-size: 13.5px; font-weight: 620; line-height: 1.35; color: var(--tb-ink); letter-spacing: -0.01em;\n    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;\n  }\n  .tb-card-sub {\n    font-size: 11.5px; color: var(--tb-muted); line-height: 1.35;\n    display: -webkit-box; -webkit-line-clamp: 1; -webkit-box-orient: vertical; overflow: hidden;\n  }\n  .tb-card-foot {\n    display: flex; align-items: center; justify-content: space-between; gap: 8px;\n    padding-top: 7px; border-top: 1px solid var(--tb-border);\n    font-size: 11px; color: var(--tb-muted);\n  }\n  .tb-mini-bar { height: 4px; width: 72px; background: var(--tb-subtle); border-radius: 4px; overflow: hidden; flex: 0 0 auto; }\n  .tb-mini-bar > i { display: block; height: 100%; background: var(--tb-c-dev); border-radius: 4px; position: relative; overflow: hidden; }\n  .tb-stage-verify .tb-mini-bar > i { background: var(--tb-c-verify); }\n  .tb-mini-bar > i::after {\n    content: ""; position: absolute; top: 0; bottom: 0; left: 0; width: 45%;\n    background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.72), transparent);\n    animation: tbBarFlow 1.45s cubic-bezier(0.4, 0, 0.2, 1) infinite;\n  }\n  [data-theme="dark"] .tb-mini-bar > i::after,\n  body[data-ds-dark-theme] .tb-mini-bar > i::after {\n    background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.48), transparent);\n  }\n\n  /* Floating Enlarged Drag Clone (outside depth-back transform!) */\n  .tb-drag-clone {\n    position: fixed; z-index: 120; pointer-events: none; margin: 0 !important;\n    box-shadow: var(--tb-card-inset), var(--tb-deck-shadow-drag) !important;\n    border-color: var(--tb-accent) !important; border-style: solid !important;\n    background: var(--tb-surface) !important;\n    transform-origin: center center; will-change: transform;\n  }\n  .tb-drag-clone.is-blocked { border-color: var(--tb-c-danger) !important; }\n  .tb-drag-clone.is-returning { transition: transform .18s cubic-bezier(0.22, 1, 0.36, 1) !important; }\n\n  /* Step 0 Cold Start */\n  .tb-onboard { max-width: 820px; margin: 28px auto; padding: 0 8px; display: flex; flex-direction: column; gap: 16px; animation: tbSpringIn .28s cubic-bezier(0.22, 1, 0.36, 1); }\n  .tb-onboard h1 { margin: 0 0 4px; font-size: 22px; font-weight: 650; }\n  .tb-onboard p { margin: 0; font-size: 13.5px; color: var(--tb-muted); }\n  .tb-onboard-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }\n  @media (max-width: 720px) { .tb-onboard-grid { grid-template-columns: 1fr; } }\n  .tb-surface-card {\n    background: var(--tb-surface); border: 1px solid var(--tb-border);\n    border-radius: 14px; padding: 16px; box-shadow: var(--tb-card-inset);\n    display: flex; flex-direction: column; gap: 11px;\n  }\n  .tb-step-num { display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; border-radius: 50%; font-size: 11.5px; font-weight: 650; background: var(--tb-accent-soft); color: var(--tb-ink-dev); }\n\n  /* ================= POPOVERS / DRAWER / MODALS (Chrome-top aware!) ================= */\n  .tb-pop-backdrop { position: fixed; inset: 0; z-index: 42; background: transparent; }\n  .tb-popover {\n    position: fixed; top: calc(var(--dsh-frame-chrome-top, 0px) + 52px); right: 20px;\n    width: min(392px, calc(100vw - 32px));\n    background: var(--tb-glass);\n    backdrop-filter: saturate(160%) blur(18px); -webkit-backdrop-filter: saturate(160%) blur(18px);\n    border: 1px solid var(--tb-border-strong); border-radius: 14px;\n    box-shadow: var(--tb-shadow-pop); z-index: 46; padding: 13px;\n    display: flex; flex-direction: column; gap: 8px;\n    animation: tbModalPop .18s cubic-bezier(0.22, 1, 0.36, 1);\n  }\n  .tb-legend-pop { right: 120px; top: calc(var(--dsh-frame-chrome-top, 0px) + 92px); width: 292px; }\n  .tb-node-item { background: var(--tb-surface); border: 1px solid var(--tb-border); border-radius: 11px; padding: 10px 11px; display: flex; flex-direction: column; gap: 6px; }\n  .tb-row-between { display: flex; align-items: center; justify-content: space-between; gap: 8px; }\n  .tb-node-name { display: flex; align-items: center; gap: 7px; font-weight: 580; font-size: 13px; }\n  .tb-tags { display: flex; flex-wrap: wrap; gap: 4px; }\n  .tb-node-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11.5px; color: var(--tb-muted); }\n\n  .tb-scrim { position: fixed; inset: 0; background: var(--tb-scrim); z-index: 50; animation: tbScrimFade .16s ease-out; }\n  .tb-drawer {\n    position: fixed;\n    top: calc(var(--dsh-frame-chrome-top, 0px) + 10px); right: 10px; bottom: 10px;\n    width: min(504px, calc(100vw - 20px));\n    background: var(--tb-bg); border: 1px solid var(--tb-border-strong);\n    border-radius: 16px; box-shadow: var(--tb-shadow-pop);\n    z-index: 55; display: flex; flex-direction: column; overflow: hidden;\n    animation: tbDrawerIn .24s cubic-bezier(0.22, 1, 0.36, 1);\n  }\n  .tb-drawer-head { padding: 15px 18px 12px; border-bottom: 1px solid var(--tb-border); flex: 0 0 auto; }\n  .tb-drawer-title { margin: 0; font-size: 17px; font-weight: 640; line-height: 1.35; }\n  .tb-drawer-sub { margin-top: 7px; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 11.5px; color: var(--tb-muted); }\n  .tb-drawer-body { flex: 1 1 auto; overflow: auto; padding: 15px 18px 22px; display: flex; flex-direction: column; gap: 14px; }\n  .tb-drawer-foot { padding: 12px 18px; border-top: 1px solid var(--tb-border); background: var(--tb-bg); display: flex; align-items: center; justify-content: space-between; gap: 8px; flex: 0 0 auto; }\n\n  .tb-sec-label { font-size: 12px; font-weight: 600; color: var(--tb-muted); }\n  .tb-lead { margin: 0; font-size: 13.5px; color: var(--tb-ink-2); line-height: 1.58; }\n  .tb-notice { padding: 9px 11px; border-radius: 9px; font-size: 12px; line-height: 1.5; border: 1px solid var(--tb-border); background: var(--tb-subtle); color: var(--tb-ink-2); }\n  .tb-notice-warn { background: var(--tb-soft-warn); color: var(--tb-ink-warn); border-color: transparent; }\n  .tb-notice-danger { background: var(--tb-soft-danger); color: var(--tb-ink-danger); border-color: transparent; animation: tbDampedShake .26s ease-out; }\n  .tb-notice-info { background: var(--tb-soft-dev); color: var(--tb-ink-dev); border-color: transparent; }\n\n  .tb-block { display: flex; flex-direction: column; gap: 8px; }\n  .tb-approach {\n    border: 1px solid var(--tb-border); border-radius: 11px; padding: 10px 12px;\n    background: var(--tb-surface); display: flex; flex-direction: column; gap: 3px;\n    text-align: left; width: 100%; transition: border-color .14s, background .14s;\n  }\n  .tb-approach:hover { border-color: var(--tb-border-strong); background: var(--tb-hover); }\n  .tb-approach.picked { border-color: var(--tb-accent); background: var(--tb-accent-soft); }\n  .tb-approach-desc { font-size: 12px; color: var(--tb-muted); line-height: 1.42; }\n\n  .tb-preview { border: 1px solid var(--tb-border); border-radius: 11px; overflow: hidden; background: var(--tb-canvas); }\n  .tb-preview svg { display: block; width: 100%; height: auto; }\n  .tb-preview-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 9px 11px; border-top: 1px solid var(--tb-border); background: var(--tb-surface); font-size: 11.5px; color: var(--tb-muted); flex-wrap: wrap; }\n\n  .tb-checks { display: flex; flex-direction: column; gap: 7px; }\n  .tb-check-row { border: 1px solid var(--tb-border); border-radius: 10px; padding: 9px 11px; display: flex; flex-direction: column; gap: 7px; background: var(--tb-surface); }\n  .tb-check-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }\n  .tb-check-text { font-size: 12.5px; color: var(--tb-ink); line-height: 1.45; }\n  .tb-check-btns { display: flex; gap: 5px; flex: 0 0 auto; }\n  .tb-seg-btn { height: 26px; padding: 0 8px; border-radius: 7px; font-size: 11.5px; border: 1px solid var(--tb-border); color: var(--tb-ink-2); background: var(--tb-bg); display: inline-flex; align-items: center; gap: 4px; }\n  .tb-seg-btn.is-pass { background: var(--tb-soft-test); color: var(--tb-ink-test); border-color: transparent; animation: tbCheckBounce .22s cubic-bezier(0.34, 1.36, 0.64, 1); }\n  .tb-seg-btn.is-fail { background: var(--tb-soft-danger); color: var(--tb-ink-danger); border-color: transparent; }\n\n  .tb-acc-group { border-top: 1px solid var(--tb-border); padding-top: 6px; display: flex; flex-direction: column; gap: 3px; }\n  .tb-acc-head {\n    width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 8px;\n    padding: 8px 4px; font-size: 12.5px; font-weight: 560; color: var(--tb-ink-2); border-radius: 7px;\n  }\n  .tb-acc-head:hover { background: var(--tb-hover); color: var(--tb-ink); }\n  .tb-acc-summary { font-size: 11.5px; color: var(--tb-muted); font-weight: 400; }\n  .tb-acc-body { padding: 3px 4px 8px; display: flex; flex-direction: column; gap: 8px; animation: tbSpringIn .18s cubic-bezier(0.22, 1, 0.36, 1); }\n\n  .tb-substep { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 10px; border: 1px solid var(--tb-border); border-radius: 9px; font-size: 12.5px; background: var(--tb-surface); }\n  .tb-substep.is-pending { border-style: dashed; background: var(--tb-ghost-bg); color: var(--tb-ink-2); }\n  .tb-session-btn { width: 100%; text-align: left; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 9px 10px; border: 1px solid var(--tb-border); border-radius: 9px; background: var(--tb-surface); transition: border-color .14s, background .14s; }\n  .tb-session-btn:hover { border-color: var(--tb-accent); background: var(--tb-hover); }\n\n  .tb-runner-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }\n  .tb-intent { display: inline-flex; gap: 3px; padding: 3px; border-radius: 8px; background: var(--tb-seg-track); border: 1px solid var(--tb-border); }\n  .tb-intent button { height: 23px; padding: 0 8px; border-radius: 6px; font-size: 11.5px; color: var(--tb-muted); }\n  .tb-intent button.active { background: var(--tb-seg-active); color: var(--tb-ink); font-weight: 560; box-shadow: 0 1px 2px rgba(0,0,0,0.08); }\n  .tb-actions { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }\n  .tb-attach { display: inline-flex; align-items: center; gap: 4px; padding: 3px 8px; border-radius: 7px; font-size: 11.5px; background: var(--tb-subtle); border: 1px solid var(--tb-border); animation: tbChipPop .2s cubic-bezier(0.34, 1.36, 0.64, 1); }\n\n  /* Modals */\n  .tb-modal-wrap { position: fixed; inset: 0; z-index: 65; display: grid; place-items: center; padding: calc(var(--dsh-frame-chrome-top, 0px) + 16px) 16px 16px; background: var(--tb-scrim); animation: tbScrimFade .16s ease-out; }\n  .tb-modal { width: min(500px, 96vw); max-height: 86vh; background: var(--tb-bg); border: 1px solid var(--tb-border-strong); border-radius: 15px; box-shadow: var(--tb-shadow-pop); display: flex; flex-direction: column; overflow: hidden; animation: tbModalPop .22s cubic-bezier(0.22, 1, 0.36, 1); }\n  .tb-modal-lg { width: min(640px, 96vw); }\n  .tb-modal-head { padding: 14px 16px; border-bottom: 1px solid var(--tb-border); display: flex; align-items: center; justify-content: space-between; gap: 10px; }\n  .tb-modal-title { margin: 0; font-size: 15px; font-weight: 620; }\n  .tb-modal-body { padding: 14px 16px; overflow: auto; display: flex; flex-direction: column; gap: 11px; }\n  .tb-modal-foot { padding: 11px 16px; border-top: 1px solid var(--tb-border); display: flex; align-items: center; justify-content: flex-end; gap: 7px; }\n\n  .tb-setting-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 9px 0; border-bottom: 1px solid var(--tb-border); }\n  .tb-setting-row:last-child { border-bottom: none; padding-bottom: 0; }\n  .tb-switch { width: 40px; height: 22px; border-radius: 999px; background: var(--tb-border-dash); position: relative; flex: 0 0 auto; transition: background .16s; }\n  .tb-switch.on { background: var(--tb-accent); }\n  .tb-switch::after { content: ""; position: absolute; top: 3px; left: 3px; width: 16px; height: 16px; border-radius: 50%; background: #FFFFFF; box-shadow: 0 1px 2px rgba(0,0,0,.22); transition: transform .18s cubic-bezier(0.22, 1, 0.36, 1); }\n  .tb-switch.on::after { transform: translateX(18px); }\n\n';
 
-// src/client/styles-mobile.css
-var styles_mobile_default = '  /* ================= MOBILE SHELL (Apple Card \xD7 WeChat 3-Tier, <768px safe) ================= */\n  .tb-mobile-stage { height: 100%; display: flex; align-items: center; justify-content: center; padding: 14px 12px 54px; background: var(--tb-canvas); }\n  .tb-phone {\n    width: 390px; height: min(812px, calc(100% - 12px));\n    border-radius: 34px; border: 1px solid var(--tb-border-strong);\n    background: var(--tb-canvas); box-shadow: var(--tb-shadow-pop);\n    display: flex; flex-direction: column; overflow: hidden; position: relative;\n  }\n  .tb-phone-screen {\n    flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; overflow: hidden;\n    background: var(--tb-canvas);\n    transition: transform .26s cubic-bezier(0.22, 1, 0.36, 1), filter .26s cubic-bezier(0.22, 1, 0.36, 1);\n    transform-origin: center top;\n  }\n  .tb-phone-screen.is-depth-back { transform: scale(0.974); filter: brightness(0.94); border-radius: 16px; }\n  .tb-phone-screen.is-sheet-dragging { transition: none !important; }\n  @media (max-width: 768px) {\n    .tb-mobile-stage { padding: 0; }\n    .tb-phone { width: 100%; height: 100%; border-radius: 0; border: none; box-shadow: none; }\n  }\n  .tb-phone-head {\n    min-height: 50px; padding: calc(env(safe-area-inset-top, 0px) + 6px) 14px 6px;\n    display: flex; align-items: center; justify-content: space-between; gap: 8px;\n    border-bottom: 1px solid var(--tb-border);\n    background: var(--tb-glass);\n    backdrop-filter: saturate(160%) blur(16px); -webkit-backdrop-filter: saturate(160%) blur(16px);\n    flex: 0 0 auto; z-index: 12;\n  }\n  .tb-phone-head-left { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1 1 auto; }\n  .tb-phone-back {\n    display: inline-flex; align-items: center; gap: 2px;\n    height: 32px; padding: 0 8px 0 4px; border-radius: 9px;\n    font-size: 13px; font-weight: 560; color: var(--tb-ink-dev);\n    flex: 0 0 auto; transition: background .14s, transform .14s;\n  }\n  .tb-phone-back:hover { background: var(--tb-accent-soft); }\n  .tb-phone-back:active { transform: scale(0.96); }\n  .tb-phone-title {\n    font-size: 16px; font-weight: 650; letter-spacing: -0.015em; color: var(--tb-ink);\n    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;\n  }\n  .tb-phone-title.is-sub { font-size: 15px; font-weight: 620; }\n  .tb-phone-head-actions { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; }\n\n  .tb-iroh-bar {\n    padding: 7px 14px; font-size: 12px;\n    background: var(--tb-soft-warn); color: var(--tb-ink-warn);\n    border-bottom: 1px solid var(--tb-border);\n    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex: 0 0 auto;\n  }\n  .tb-iroh-bar-msg { display: flex; align-items: center; gap: 7px; min-width: 0; }\n  .tb-phone-body {\n    flex: 1 1 auto; overflow-y: auto; overflow-x: hidden;\n    background: var(--tb-canvas); padding-bottom: 18px;\n    -webkit-overflow-scrolling: touch;\n  }\n  .tb-m-view { display: flex; flex-direction: column; min-height: 0; flex: 1 1 auto; overflow: hidden; }\n  .tb-m-view.anim-push { animation: tbSlidePush .22s cubic-bezier(0.22, 1, 0.36, 1); }\n  .tb-m-view.anim-pop  { animation: tbSlidePop .2s cubic-bezier(0.22, 1, 0.36, 1); }\n  .tb-m-view.anim-tab  { animation: tbTabFade .16s cubic-bezier(0.22, 1, 0.36, 1); }\n\n  .tb-phone-tabbar {\n    height: calc(60px + env(safe-area-inset-bottom, 0px));\n    padding: 4px 8px env(safe-area-inset-bottom, 0px);\n    border-top: 1px solid var(--tb-border); background: var(--tb-glass);\n    backdrop-filter: saturate(160%) blur(16px); -webkit-backdrop-filter: saturate(160%) blur(16px);\n    display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; flex: 0 0 auto; z-index: 12;\n  }\n\n  /* v12: WeChat single "+" button & popover menu */\n  .tb-head-plus {\n    width: 32px; height: 32px; border-radius: 50%;\n    display: grid; place-items: center;\n    color: var(--tb-ink); background: transparent;\n    transition: background .14s, transform .14s;\n  }\n  .tb-head-plus:hover { background: var(--tb-hover); }\n  .tb-head-plus:active { transform: scale(0.92); background: var(--tb-subtle); }\n  .tb-plus-backdrop { position: absolute; inset: 0; z-index: 32; background: transparent; }\n  .tb-plus-menu {\n    position: absolute; top: 46px; right: 12px; z-index: 36;\n    min-width: 158px; padding: 6px; border-radius: 12px;\n    background: var(--tb-bg); border: 1px solid var(--tb-border-strong);\n    box-shadow: var(--tb-shadow-pop);\n    display: flex; flex-direction: column; gap: 2px;\n    animation: tbModalPop .16s cubic-bezier(0.22, 1, 0.36, 1);\n  }\n  .tb-plus-item {\n    width: 100%; text-align: left; padding: 9px 11px; border-radius: 8px;\n    display: flex; align-items: center; gap: 9px;\n    font-size: 13px; font-weight: 540; color: var(--tb-ink);\n  }\n  .tb-plus-item:hover { background: var(--tb-hover); }\n\n  /* v12: Clickable AI avatar & inline steps & in-chat intent confirm card */\n  .tb-wx-chat-av.is-clickable { cursor: pointer; transition: transform .14s, box-shadow .14s; }\n  .tb-wx-chat-av.is-clickable:active { transform: scale(0.92); }\n  .tb-wx-chat-av.is-clickable:hover { box-shadow: 0 0 0 2px var(--tb-accent-glow); }\n  .tb-intent-card {\n    margin-top: 7px; padding: 9px 10px; border-radius: 10px;\n    background: var(--tb-soft-warn); color: var(--tb-ink-warn);\n    display: flex; flex-direction: column; gap: 7px; font-size: 12px;\n  }\n  .tb-intent-card.is-resolved { background: var(--tb-subtle); color: var(--tb-muted); }\n  .tb-intent-card-btns { display: flex; gap: 6px; flex-wrap: wrap; }\n  .tb-ptab {\n    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px;\n    font-size: 11px; font-weight: 520; color: var(--tb-muted); position: relative; border-radius: 12px;\n    transition: color .15s, transform .14s;\n  }\n  .tb-ptab:active { transform: scale(0.95); }\n  .tb-ptab-ico {\n    width: 34px; height: 24px; border-radius: 999px;\n    display: grid; place-items: center; transition: background .16s;\n  }\n  .tb-ptab.active { color: var(--tb-ink-dev); font-weight: 620; }\n  .tb-ptab.active .tb-ptab-ico { background: var(--tb-accent-soft); }\n  .tb-pbadge {\n    position: absolute; top: 3px; right: calc(50% - 23px);\n    min-width: 17px; height: 17px; padding: 0 5px; border-radius: 999px;\n    background: #BE123C; color: #FFFFFF;\n    font-size: 10px; font-weight: 680; display: grid; place-items: center;\n    box-shadow: 0 0 0 2px var(--tb-bg);\n  }\n\n  /* Mobile touch target tuning inside phone */\n  .tb-phone .tb-btn-sm { height: 30px; padding: 0 10px; font-size: 12px; border-radius: 9px; }\n  .tb-phone .tb-stepper button { width: 28px; height: 28px; font-size: 14px; }\n  .tb-phone .tb-stepper span { min-width: 26px; font-size: 12.5px; }\n  .tb-phone .tb-seg-btn { height: 30px; padding: 0 10px; font-size: 12px; border-radius: 8px; }\n  .tb-phone .tb-btn-icon { width: 32px; height: 32px; border-radius: 9px; }\n\n  /* Mobile section labels & Apple inset grouped cards */\n  .tb-wx-label {\n    padding: 14px 16px 6px; font-size: 12px; font-weight: 600; color: var(--tb-muted);\n    display: flex; align-items: center; justify-content: space-between; gap: 8px;\n  }\n  .tb-wx-list {\n    margin: 0 12px; border-radius: 15px; overflow: hidden;\n    background: var(--tb-surface); border: 1px solid var(--tb-border);\n    box-shadow: var(--tb-card-inset), 0 1px 3px rgba(15, 23, 42, 0.03);\n  }\n  [data-theme="dark"] .tb-wx-list,\n  body[data-ds-dark-theme] .tb-wx-list { box-shadow: var(--tb-card-inset); }\n  .tb-wx-row {\n    width: 100%; text-align: left; display: flex; align-items: center; gap: 11px;\n    padding: 13px 14px; border-bottom: 1px solid var(--tb-border);\n    transition: background .14s, transform .14s;\n  }\n  .tb-wx-row:last-child { border-bottom: none; }\n  button.tb-wx-row:hover { background: var(--tb-hover); }\n  button.tb-wx-row:active { background: var(--tb-hover); transform: scale(0.99); }\n  .tb-wx-av {\n    width: 40px; height: 40px; border-radius: 12px; flex: 0 0 auto; position: relative;\n    background: var(--tb-subtle); color: var(--tb-ink); border: 1px solid var(--tb-border);\n    display: grid; place-items: center; font-size: 14px; font-weight: 640;\n  }\n  .tb-wx-av.is-confirm { background: var(--tb-soft-confirm); color: var(--tb-ink-confirm); border-color: transparent; }\n  .tb-wx-av.is-dev     { background: var(--tb-soft-dev); color: var(--tb-ink-dev); border-color: transparent; }\n  .tb-wx-av.is-verify  { background: var(--tb-soft-verify); color: var(--tb-ink-verify); border-color: transparent; }\n  .tb-wx-av.is-test    { background: var(--tb-soft-test); color: var(--tb-ink-test); border-color: transparent; }\n  .tb-wx-av.is-warn    { background: var(--tb-soft-warn); color: var(--tb-ink-warn); border-color: transparent; }\n  .tb-wx-av.is-danger  { background: var(--tb-soft-danger); color: var(--tb-ink-danger); border-color: transparent; }\n  .tb-wx-av-live {\n    position: absolute; right: -2px; bottom: -2px;\n    width: 10px; height: 10px; border-radius: 50%;\n    background: var(--tb-c-dev); border: 2px solid var(--tb-surface);\n  }\n  .tb-wx-main { flex: 1 1 auto; min-width: 0; }\n  .tb-wx-l1 { display: flex; align-items: center; justify-content: space-between; gap: 8px; }\n  .tb-wx-name { font-size: 14.5px; font-weight: 600; color: var(--tb-ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n  .tb-wx-desc { margin-top: 2px; font-size: 12px; color: var(--tb-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n  .tb-wx-right { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; }\n  .tb-m-chev { color: var(--tb-muted); font-size: 15px; line-height: 1; opacity: 0.72; }\n\n  /* Mobile Level 1: Standalone Floating Small Cards (Things 3 \xD7 Linear Calm Craft) */\n  .tb-m-card-stack {\n    display: flex; flex-direction: column; gap: 9px;\n    padding: 2px 14px 8px;\n  }\n  .tb-m-mini-card {\n    width: 100%; text-align: left;\n    padding: 13px 14px; border-radius: 16px;\n    background: var(--tb-surface);\n    border: 1px solid var(--tb-border);\n    box-shadow: var(--tb-card-inset), var(--tb-card-shadow);\n    display: flex; flex-direction: column; gap: 7px;\n    position: relative; overflow: hidden;\n    transition: transform .15s cubic-bezier(0.22, 1, 0.36, 1), box-shadow .15s, border-color .15s, background .15s;\n  }\n  .tb-m-mini-card:hover { border-color: var(--tb-border-strong); }\n  .tb-m-mini-card:active { transform: scale(0.985); box-shadow: var(--tb-card-shadow-press); }\n  .tb-m-mini-card.is-warn { border-left: 3px solid var(--tb-c-warn); }\n  .tb-m-mini-card.is-danger { border-left: 3px solid var(--tb-c-danger); }\n  .tb-m-mini-card.just-shook { animation: tbDampedShake .28s ease-out; }\n  .tb-m-mini-card.is-static { cursor: default; color: var(--tb-muted); font-size: 12.5px; align-items: center; padding: 14px; background: var(--tb-ghost-bg); box-shadow: none; border-style: dashed; }\n  .tb-m-mini-card.is-static:active { transform: none; }\n  .tb-m-mini-top {\n    display: flex; align-items: center; justify-content: space-between; gap: 8px;\n  }\n  .tb-m-mini-meta {\n    display: inline-flex; align-items: center; gap: 6px;\n    font-size: 11.5px; font-weight: 520; color: var(--tb-muted);\n    min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;\n  }\n  .tb-m-mini-right { display: inline-flex; align-items: center; gap: 5px; flex: 0 0 auto; }\n  .tb-m-mini-title {\n    font-size: 14.5px; font-weight: 620; color: var(--tb-ink);\n    line-height: 1.38; letter-spacing: -0.012em;\n    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;\n  }\n  .tb-m-mini-sub {\n    display: flex; align-items: center; justify-content: space-between; gap: 8px;\n    font-size: 12px; color: var(--tb-muted); line-height: 1.38;\n  }\n  .tb-m-mini-sub-l { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }\n  .tb-m-proj-card {\n    width: 100%; text-align: left;\n    padding: 13px 14px; border-radius: 16px;\n    background: var(--tb-surface);\n    border: 1px solid var(--tb-border);\n    box-shadow: var(--tb-card-inset), var(--tb-card-shadow);\n    display: flex; align-items: center; gap: 12px;\n    transition: transform .15s cubic-bezier(0.22, 1, 0.36, 1), box-shadow .15s, border-color .15s;\n  }\n  .tb-m-proj-card:hover { border-color: var(--tb-border-strong); }\n  .tb-m-proj-card:active { transform: scale(0.985); box-shadow: var(--tb-card-shadow-press); }\n  .tb-m-proj-ico {\n    width: 38px; height: 38px; border-radius: 12px; flex: 0 0 auto; position: relative;\n    background: var(--tb-subtle); color: var(--tb-ink-2);\n    display: grid; place-items: center;\n  }\n  .tb-m-proj-ico.is-live { background: var(--tb-soft-dev); color: var(--tb-ink-dev); }\n  .tb-m-proj-ico.is-pr   { background: var(--tb-soft-dev); color: var(--tb-ink-dev); }\n  .tb-m-proj-ico.is-done { background: var(--tb-soft-test); color: var(--tb-ink-test); }\n  .tb-m-proj-ico.is-cancel { background: var(--tb-subtle); color: var(--tb-muted); }\n  .tb-m-proj-ico .tb-wx-av-live { right: -1px; bottom: -1px; width: 9px; height: 9px; }\n\n  /* Mobile Level 2: Project Env Strip & Apple Task Cards */\n  .tb-m-env-strip {\n    margin: 10px 14px 0; padding: 8px 12px; border-radius: 12px;\n    background: var(--tb-soft-warn); color: var(--tb-ink-warn);\n    font-size: 11.5px; line-height: 1.42; display: flex; align-items: center; gap: 7px;\n  }\n  .tb-m-task-card {\n    width: 100%; border-radius: 16px;\n    background: var(--tb-surface); border: 1px solid var(--tb-border);\n    box-shadow: var(--tb-card-inset), var(--tb-card-shadow);\n    display: flex; flex-direction: column; position: relative; overflow: hidden;\n    user-select: none; -webkit-touch-callout: none;\n    transition: transform .18s cubic-bezier(0.22, 1, 0.36, 1), border-color .15s, background .15s, box-shadow .15s;\n  }\n  .tb-m-card-grip {\n    width: 28px; height: 26px; border-radius: 7px; flex: 0 0 auto;\n    display: grid; place-items: center; color: var(--tb-muted);\n    touch-action: none; user-select: none; -webkit-touch-callout: none; cursor: grab;\n  }\n  .tb-m-card-grip:active { background: var(--tb-hover); color: var(--tb-ink); }\n  .tb-phone .tb-runner-grid { grid-template-columns: 1fr; }\n  .tb-deliv-card {\n    padding: 12px; border-radius: 12px;\n    background: var(--tb-subtle); border: 1px solid var(--tb-border);\n    display: flex; flex-direction: column; gap: 9px;\n  }\n  .tb-deliv-doc {\n    padding: 10px 11px; border-radius: 9px;\n    background: var(--tb-surface); border: 1px solid var(--tb-border);\n    font-size: 12.5px; line-height: 1.56; color: var(--tb-ink-2);\n    white-space: pre-wrap;\n  }\n  .tb-chat-sys {\n    align-self: center; max-width: 88%; padding: 4px 11px; border-radius: 999px;\n    font-size: 11px; color: var(--tb-muted); background: var(--tb-subtle);\n    text-align: center; line-height: 1.45;\n  }\n  .tb-sess-tabs {\n    display: flex; gap: 6px; overflow-x: auto; padding-bottom: 2px;\n  }\n  .tb-sess-tab {\n    flex: 0 0 auto; height: 28px; padding: 0 11px; border-radius: 999px;\n    font-size: 12px; font-weight: 540; color: var(--tb-muted);\n    background: var(--tb-surface); border: 1px solid var(--tb-border);\n  }\n  .tb-sess-tab.active {\n    color: var(--tb-ink-dev); background: var(--tb-accent-soft);\n    border-color: transparent; font-weight: 620;\n  }\n  .tb-m-attach-tray {\n    padding: 12px 14px; border-top: 1px solid var(--tb-border);\n    background: var(--tb-surface); display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px;\n    animation: tbSpringIn .16s cubic-bezier(0.22, 1, 0.36, 1);\n  }\n  .tb-m-attach-btn {\n    padding: 10px 6px; border-radius: 12px; background: var(--tb-subtle);\n    border: 1px solid var(--tb-border); display: flex; flex-direction: column;\n    align-items: center; gap: 5px; font-size: 12px; font-weight: 540; color: var(--tb-ink-2);\n  }\n  .tb-m-attach-btn:active { background: var(--tb-hover); transform: scale(0.97); }\n  .tb-m-action-item {\n    width: 100%; padding: 12px 13px; border-radius: 12px; text-align: left;\n    background: var(--tb-surface); border: 1px solid var(--tb-border);\n    display: flex; flex-direction: column; gap: 2px; font-size: 14px; font-weight: 580; color: var(--tb-ink);\n  }\n  .tb-m-action-item.is-danger { color: var(--tb-ink-danger); }\n  .tb-m-action-item:disabled { opacity: 0.56; color: var(--tb-muted); }\n  .tb-m-action-sub { font-size: 11.5px; font-weight: 440; color: var(--tb-muted); }\n  .tb-m-sec-head.is-static { cursor: default; opacity: 0.72; }\n  [data-theme="dark"] .tb-m-task-card,\n  body[data-ds-dark-theme] .tb-m-task-card { box-shadow: var(--tb-card-inset); }\n  .tb-m-card-main {\n    width: 100%; text-align: left; padding: 12px 13px 9px;\n    display: flex; flex-direction: column; gap: 6px;\n    transition: background .14s;\n  }\n  .tb-m-card-main:active { background: var(--tb-hover); }\n  .tb-m-task-card.is-ghost {\n    background: var(--tb-ghost-bg); border-style: dashed; border-color: var(--tb-border-dash);\n    box-shadow: none;\n  }\n  .tb-m-task-card.is-ghost .tb-m-card-title { color: var(--tb-ink-2); }\n  .tb-m-task-card.is-stopped { border-left: 3.5px solid var(--tb-c-warn); }\n  .tb-m-task-card.is-danger  { border-left: 3.5px solid var(--tb-c-danger); }\n  .tb-m-task-card.just-arrived { animation: tbSpringIn .32s cubic-bezier(0.22, 1, 0.36, 1); }\n  .tb-m-task-card.just-shook   { animation: tbDampedShake .28s ease-out; }\n  .tb-m-task-card.just-arrived::after {\n    content: ""; position: absolute; inset: 0; pointer-events: none;\n    background: var(--tb-shimmer); animation: tbShimmerSweep .44s cubic-bezier(0.22, 1, 0.36, 1) forwards;\n  }\n  .tb-m-card-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11.5px; color: var(--tb-muted); }\n  .tb-m-card-stage { display: inline-flex; align-items: center; gap: 6px; font-weight: 580; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n  .tb-m-card-stage.is-warn { color: var(--tb-ink-warn); }\n  .tb-m-card-stage.is-danger { color: var(--tb-ink-danger); }\n  .tb-m-card-title {\n    font-size: 14.5px; font-weight: 630; line-height: 1.38; color: var(--tb-ink); letter-spacing: -0.01em;\n    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;\n  }\n  .tb-m-card-sub {\n    font-size: 12px; color: var(--tb-muted); line-height: 1.4;\n    display: -webkit-box; -webkit-line-clamp: 1; -webkit-box-orient: vertical; overflow: hidden;\n  }\n  .tb-m-card-foot {\n    display: flex; align-items: center; justify-content: space-between; gap: 8px;\n    padding: 8px 13px 10px; border-top: 1px solid var(--tb-border); font-size: 11.5px; color: var(--tb-muted);\n  }\n  .tb-m-card-enter {\n    display: inline-flex; align-items: center; gap: 3px; height: 26px; padding: 0 2px 0 8px;\n    font-size: 11.5px; font-weight: 540; color: var(--tb-muted); border-radius: 7px;\n    transition: color .14s, background .14s;\n  }\n  .tb-m-card-enter:hover { color: var(--tb-ink); background: var(--tb-hover); }\n  .tb-m-card-prog { display: flex; align-items: center; gap: 7px; }\n  .tb-m-card-cta {\n    height: 26px; padding: 0 10px; border-radius: 999px;\n    font-size: 11.5px; font-weight: 600; display: inline-flex; align-items: center; gap: 4px;\n    transition: transform .14s, filter .14s;\n  }\n  .tb-m-card-cta:active { transform: scale(0.95); }\n  .tb-m-card-cta.is-confirm { background: var(--tb-soft-confirm); color: var(--tb-ink-confirm); }\n  .tb-m-card-cta.is-test    { background: var(--tb-soft-test); color: var(--tb-ink-test); }\n  .tb-m-card-cta.is-warn    { background: var(--tb-soft-warn); color: var(--tb-ink-warn); }\n  .tb-m-card-cta.is-danger  { background: var(--tb-soft-danger); color: var(--tb-ink-danger); }\n\n  /* Mobile Level 3: 2-Tab Full-Page Task View (Action/Details Tab vs WeChat Chat Tab, Zero Double Bottom Bar) */\n  .tb-m-task-seg-wrap {\n    padding: 8px 12px 7px; background: var(--tb-glass);\n    border-bottom: 1px solid var(--tb-border); flex: 0 0 auto;\n  }\n  .tb-m-task-seg {\n    display: grid; grid-template-columns: 1fr 1fr; gap: 3px;\n    padding: 3px; border-radius: 10px;\n    background: var(--tb-seg-track); border: 1px solid var(--tb-border);\n  }\n  .tb-m-task-seg-btn {\n    height: 30px; border-radius: 7.5px; font-size: 12.5px; font-weight: 560;\n    color: var(--tb-muted); display: inline-flex; align-items: center; justify-content: center; gap: 5px;\n    transition: background .15s, color .15s, box-shadow .15s;\n  }\n  .tb-m-task-seg-btn.active {\n    background: var(--tb-seg-active); color: var(--tb-ink); font-weight: 640;\n    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.14);\n  }\n  .tb-m-seg-cnt {\n    min-width: 16px; height: 16px; padding: 0 5px; border-radius: 999px;\n    font-size: 10.5px; font-weight: 650; display: inline-flex; align-items: center; justify-content: center;\n    background: var(--tb-hover); color: var(--tb-muted); font-variant-numeric: tabular-nums;\n  }\n  .tb-m-task-seg-btn.active .tb-m-seg-cnt {\n    background: var(--tb-accent-soft); color: var(--tb-ink-dev);\n  }\n  .tb-m-work-body {\n    flex: 1 1 auto; overflow-y: auto; overflow-x: hidden;\n    padding: 12px 12px 18px; display: flex; flex-direction: column; gap: 11px;\n    background: var(--tb-canvas); -webkit-overflow-scrolling: touch;\n  }\n  .tb-m-work-card {\n    padding: 14px; border-radius: 16px;\n    background: var(--tb-surface); border: 1px solid var(--tb-border);\n    box-shadow: var(--tb-card-inset), var(--tb-card-shadow);\n    display: flex; flex-direction: column; gap: 10px;\n  }\n  .tb-m-work-card.is-warn { border-color: var(--tb-c-warn); }\n  .tb-m-work-card.is-danger { border-color: var(--tb-c-danger); }\n  .tb-m-work-head {\n    display: flex; align-items: center; justify-content: space-between; gap: 8px;\n  }\n  .tb-m-work-foot {\n    flex: 0 0 auto; padding: 10px 12px calc(12px + env(safe-area-inset-bottom, 0px));\n    border-top: 1px solid var(--tb-border); background: var(--tb-glass);\n    backdrop-filter: saturate(160%) blur(16px); -webkit-backdrop-filter: saturate(160%) blur(16px);\n    display: flex; flex-direction: column; gap: 8px;\n  }\n  .tb-m-proc-row {\n    width: 100%; padding: 11px 13px; border-radius: 13px;\n    background: var(--tb-surface); border: 1px solid var(--tb-border);\n    display: flex; align-items: center; justify-content: space-between; gap: 10px;\n    text-align: left; transition: background .14s;\n  }\n  .tb-m-proc-row:active { background: var(--tb-hover); }\n  .tb-m-proc-l { display: flex; flex-direction: column; gap: 2px; min-width: 0; }\n  .tb-m-proc-title { font-size: 13px; font-weight: 600; color: var(--tb-ink); }\n  .tb-m-proc-sub { font-size: 11.5px; color: var(--tb-muted); }\n  .tb-m-chat-strip {\n    margin: 8px 12px 0; padding: 8px 11px; border-radius: 13px;\n    background: var(--tb-surface); border: 1px solid var(--tb-border);\n    box-shadow: var(--tb-card-inset), 0 1px 4px rgba(15, 23, 42, 0.035);\n    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex: 0 0 auto;\n  }\n  .tb-m-chat-strip.is-warn { border-color: var(--tb-c-warn); background: var(--tb-soft-warn); color: var(--tb-ink-warn); box-shadow: none; }\n  .tb-m-chat-strip.is-danger { border-color: var(--tb-c-danger); background: var(--tb-soft-danger); color: var(--tb-ink-danger); box-shadow: none; }\n  .tb-m-chat-strip.is-warn .tb-room-pin-sub { color: var(--tb-ink-warn); opacity: 0.92; }\n  .tb-m-chat-strip.is-danger .tb-room-pin-sub { color: var(--tb-ink-danger); opacity: 0.92; }\n  .tb-group-avs { display: flex; align-items: center; flex: 0 0 auto; }\n  .tb-group-av-mini {\n    width: 22px; height: 22px; border-radius: 7px; font-size: 10px; font-weight: 680;\n    display: grid; place-items: center; border: 1.5px solid var(--tb-surface);\n    background: var(--tb-subtle); color: var(--tb-ink-2); margin-left: -6px;\n  }\n  .tb-group-av-mini:first-child { margin-left: 0; }\n  .tb-group-av-mini.is-ag  { background: var(--tb-soft-verify); color: var(--tb-ink-verify); }\n  .tb-group-av-mini.is-dsh { background: var(--tb-soft-dev); color: var(--tb-ink-dev); }\n  .tb-group-av-mini.is-cl  { background: var(--tb-soft-test); color: var(--tb-ink-test); }\n  .tb-group-meta { display: flex; flex-direction: column; min-width: 0; }\n  .tb-group-title { font-size: 12px; font-weight: 600; color: inherit; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n  .tb-group-sub { font-size: 10.5px; color: var(--tb-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n  .tb-proc-pill {\n    display: inline-flex; align-items: center; gap: 3px;\n    height: 22px; padding: 0 7px; border-radius: 999px;\n    font-size: 11px; color: var(--tb-ink-dev); background: var(--tb-soft-dev); font-weight: 560;\n  }\n  .tb-room-pin {\n    margin: 8px 10px 0; padding: 9px 11px; border-radius: 13px;\n    background: var(--tb-surface); border: 1px solid var(--tb-border-strong);\n    box-shadow: var(--tb-card-inset), 0 2px 8px rgba(15, 23, 42, 0.04);\n    display: flex; align-items: center; justify-content: space-between; gap: 9px;\n    font-size: 12px; color: var(--tb-ink-2); flex: 0 0 auto;\n  }\n  .tb-room-pin.is-warn { border-color: var(--tb-c-warn); background: var(--tb-soft-warn); color: var(--tb-ink-warn); }\n  .tb-room-pin.is-danger { border-color: var(--tb-c-danger); background: var(--tb-soft-danger); color: var(--tb-ink-danger); }\n  .tb-room-pin-l { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1 1 auto; }\n  .tb-room-pin-txt { display: flex; flex-direction: column; gap: 2px; min-width: 0; }\n  .tb-room-pin-main { font-size: 12.5px; font-weight: 600; color: inherit; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n  .tb-room-pin-sub { font-size: 11px; color: var(--tb-muted); display: flex; align-items: center; gap: 6px; }\n  .tb-room-pin.is-warn .tb-room-pin-sub { color: var(--tb-ink-warn); opacity: 0.92; }\n  .tb-room-pin.is-danger .tb-room-pin-sub { color: var(--tb-ink-danger); opacity: 0.92; }\n\n  .tb-room-feed {\n    flex: 1 1 auto; overflow-y: auto; overflow-x: hidden;\n    padding: 10px 12px 14px; display: flex; flex-direction: column; gap: 13px;\n    background: var(--tb-canvas); -webkit-overflow-scrolling: touch;\n  }\n  .tb-chat-time {\n    align-self: center; font-size: 10.5px; color: var(--tb-muted);\n    background: var(--tb-subtle); padding: 2px 9px; border-radius: 999px;\n    margin: 2px 0; font-variant-numeric: tabular-nums;\n  }\n  .tb-msg {\n    display: flex; flex-direction: row; align-items: flex-start; gap: 10px;\n    width: 100%;\n  }\n  .tb-msg.is-new { animation: tbSpringIn .2s cubic-bezier(0.22, 1, 0.36, 1); }\n  .tb-msg.me { flex-direction: row-reverse; }\n  .tb-wx-chat-av {\n    width: 42px; height: 42px; border-radius: 6px; flex: 0 0 auto;\n    display: grid; place-items: center; font-size: 14.5px; font-weight: 640;\n    background: var(--tb-subtle); color: var(--tb-ink-2);\n    border: 1px solid var(--tb-border);\n  }\n  .tb-wx-chat-av.is-ag  { background: var(--tb-soft-verify); color: var(--tb-ink-verify); border-color: transparent; }\n  .tb-wx-chat-av.is-dsh { background: var(--tb-soft-dev); color: var(--tb-ink-dev); border-color: transparent; }\n  .tb-wx-chat-av.is-cl  { background: var(--tb-soft-test); color: var(--tb-ink-test); border-color: transparent; }\n  .tb-wx-chat-av.is-sys { background: var(--tb-subtle); color: var(--tb-muted); }\n  .tb-wx-chat-av.is-me  { background: var(--tb-accent); color: var(--tb-accent-ink); border-color: transparent; }\n  .tb-msg-col { display: flex; flex-direction: column; align-items: flex-start; gap: 3px; max-width: calc(100% - 104px); min-width: 0; }\n  .tb-msg.me .tb-msg-col { align-items: flex-end; }\n  .tb-msg-name { font-size: 11px; color: var(--tb-muted); padding: 0 2px; line-height: 1.2; font-weight: 500; }\n  .tb-msg-route {\n    display: inline-flex; align-items: center; gap: 3px;\n    font-size: 10.5px; color: var(--tb-muted); padding: 1px 2px 0; opacity: 0.86;\n  }\n  .tb-bubble {\n    position: relative;\n    min-width: 42px;\n    min-height: 42px;\n    padding: 10px 13px; border-radius: 6px;\n    font-size: 13.5px; line-height: 1.5;\n    background: var(--tb-chat-other-bg); color: var(--tb-ink);\n    border: none; box-shadow: none;\n    display: flex; flex-direction: column; justify-content: center;\n    max-width: 100%;\n  }\n  .tb-bubble::after {\n    content: ""; position: absolute; top: 15px; left: -5px;\n    width: 0; height: 0;\n    border-top: 5px solid transparent;\n    border-bottom: 5px solid transparent;\n    border-right: 6px solid var(--tb-chat-other);\n    pointer-events: none;\n  }\n  .tb-msg.me .tb-bubble {\n    padding: 10px 13px;\n    border-radius: 6px;\n    background: var(--tb-chat-me-bg);\n    color: var(--tb-chat-me-ink);\n    border: none; box-shadow: none;\n  }\n  .tb-msg.me .tb-bubble::after {\n    left: auto; right: -5px;\n    border-right: none;\n    border-left: 6px solid var(--tb-chat-me);\n  }\n  .tb-msg.me .tb-msg-detail,\n  .tb-msg.me .tb-msg-sum { color: var(--tb-chat-me-ink); }\n  .tb-quote-ref {\n    margin-top: 3px; margin-bottom: 0;\n    padding: 6px 9px; border-radius: 6px;\n    border-left: none;\n    background: var(--tb-quote-bg);\n    font-size: 11.5px; line-height: 1.42; color: var(--tb-muted);\n    max-width: 100%;\n  }\n  .tb-quote-ref strong { font-size: 11.5px; font-weight: 560; color: var(--tb-ink-2); }\n  .tb-quote-ref span {\n    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;\n  }\n  .tb-msg-row-wrap { display: flex; align-items: flex-start; gap: 9px; width: 100%; }\n  .tb-msg-row-wrap.is-selectable { cursor: pointer; }\n  .tb-msg-row-wrap.is-selectable .tb-bubble { pointer-events: none; }\n  .tb-multi-chk {\n    width: 21px; height: 21px; border-radius: 50%; flex: 0 0 auto; margin-top: 7px;\n    border: 1.8px solid var(--tb-border-dash); background: var(--tb-surface);\n    display: grid; place-items: center; color: transparent;\n    transition: background .14s, border-color .14s, color .14s;\n  }\n  .tb-multi-chk.checked { background: var(--tb-accent); border-color: var(--tb-accent); color: var(--tb-accent-ink); }\n  .tb-bubble-wrap { position: relative; display: inline-flex; align-items: center; max-width: 100%; }\n  .tb-bubble-more {\n    position: absolute; top: 50%; transform: translateY(-50%); right: -25px;\n    width: 22px; height: 22px; border-radius: 50%;\n    display: grid; place-items: center; color: var(--tb-muted);\n    background: transparent; opacity: 0; transition: opacity .14s, background .14s;\n  }\n  .tb-msg.me .tb-bubble-more { right: auto; left: -25px; }\n  .tb-msg:hover .tb-bubble-more,\n  .tb-bubble-more:focus-visible { opacity: 0.78; }\n  .tb-bubble-more:hover { background: var(--tb-hover); opacity: 1 !important; color: var(--tb-ink); }\n  .tb-chat-hint {\n    align-self: center; font-size: 11px; color: var(--tb-muted); opacity: 0.85;\n    padding: 1px 0 3px; text-align: center;\n  }\n  .tb-bubble[data-msg-idx] { -webkit-touch-callout: none; user-select: none; }\n\n  /* WeChat-style dark floating long-press menu */\n  .tb-wx-pop-backdrop { position: absolute; inset: 0; z-index: 48; background: transparent; }\n  .tb-wx-pop {\n    position: absolute; z-index: 50; width: 256px;\n    padding: 8px 6px; border-radius: 14px;\n    background: rgba(38, 38, 40, 0.97);\n    border: 1px solid rgba(255, 255, 255, 0.14);\n    backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);\n    color: #F4F5F7;\n    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.38);\n    display: grid; grid-template-columns: repeat(4, 1fr); gap: 2px;\n    animation: tbModalPop .14s cubic-bezier(0.22, 1, 0.36, 1);\n  }\n  .tb-wx-pop-btn {\n    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px;\n    padding: 7px 2px; border-radius: 9px; font-size: 10.5px; font-weight: 520;\n    color: #ECEEF2; transition: background .12s; white-space: nowrap;\n  }\n  .tb-wx-pop-btn:hover:not(:disabled),\n  .tb-wx-pop-btn:active:not(:disabled) { background: rgba(255, 255, 255, 0.12); }\n  .tb-wx-pop-btn:disabled { opacity: 0.38; cursor: not-allowed; }\n\n  /* Multi-select bar */\n  .tb-multi-strip {\n    margin: 8px 12px 0; padding: 7px 12px; border-radius: 11px;\n    background: var(--tb-accent-soft); color: var(--tb-ink-dev);\n    display: flex; align-items: center; justify-content: space-between; gap: 8px;\n    font-size: 12px; font-weight: 600; flex: 0 0 auto;\n  }\n  .tb-multi-bar {\n    border-top: 1px solid var(--tb-border); background: var(--tb-glass);\n    backdrop-filter: saturate(160%) blur(16px); -webkit-backdrop-filter: saturate(160%) blur(16px);\n    padding: 10px 12px calc(12px + env(safe-area-inset-bottom, 0px));\n    display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; flex: 0 0 auto;\n  }\n  .tb-multi-act {\n    padding: 9px 6px; border-radius: 12px;\n    background: var(--tb-surface); border: 1px solid var(--tb-border);\n    display: flex; flex-direction: column; align-items: center; gap: 4px;\n    font-size: 11.5px; font-weight: 560; color: var(--tb-ink);\n    transition: background .12s, transform .12s;\n  }\n  .tb-multi-act:active:not(:disabled) { transform: scale(0.97); background: var(--tb-hover); }\n  .tb-multi-act:disabled { opacity: 0.42; }\n  .tb-mention-inline { color: var(--tb-ink-dev); font-weight: 600; }\n  .tb-msg-sum { font-weight: 620; color: var(--tb-ink); margin-bottom: 3px; font-size: 13px; line-height: 1.44; }\n  .tb-msg-detail {\n    color: var(--tb-ink-2); font-size: 12.5px; line-height: 1.54;\n    white-space: pre-wrap; word-break: break-word; overflow: hidden; position: relative;\n    transition: max-height .26s cubic-bezier(0.22, 1, 0.36, 1);\n  }\n  .tb-msg-detail.clamped::after {\n    content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 34px;\n    background: var(--tb-fade-other); pointer-events: none;\n    transition: opacity .22s ease-out;\n  }\n  .tb-msg.me .tb-msg-detail.clamped::after { background: var(--tb-fade-me); }\n  .tb-bubble-foot {\n    margin-top: 5px; display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap;\n  }\n  .tb-expand-link {\n    display: inline-flex; align-items: center; gap: 3px;\n    font-size: 11.5px; font-weight: 600; color: var(--tb-ink-dev); padding: 2px 0;\n  }\n  .tb-expand-link:active { opacity: 0.7; }\n  .tb-tts-btn {\n    display: inline-flex; align-items: center; gap: 4px;\n    height: 22px; padding: 0 7px; border-radius: 999px;\n    font-size: 11px; color: var(--tb-muted);\n    background: var(--tb-subtle); border: 1px solid var(--tb-border);\n    margin-left: auto;\n  }\n  .tb-tts-btn.is-speaking {\n    color: var(--tb-ink-dev); background: var(--tb-soft-dev); border-color: transparent;\n  }\n\n  /* Generic Schema-Driven Runner toggle row */\n  .tb-runner-toggle {\n    display: flex; align-items: center; justify-content: space-between; gap: 8px;\n    padding: 7px 10px; border-radius: 9px; border: 1px solid var(--tb-border);\n    background: var(--tb-surface); font-size: 12.5px;\n  }\n\n  /* WeChat Voice Input Bar & Overlay */\n  .tb-voice-hold-btn {\n    flex: 1 1 auto; height: 38px; border-radius: 8px;\n    border: none; background: var(--tb-surface);\n    color: var(--tb-ink); font-size: 14px; font-weight: 560;\n    user-select: none; touch-action: none;\n    display: grid; place-items: center;\n    transition: background .12s, transform .1s;\n  }\n  .tb-voice-hold-btn.is-holding { background: var(--tb-subtle); transform: scale(0.985); }\n  .tb-voice-overlay {\n    position: absolute; inset: 0; z-index: 68;\n    background: rgba(15, 18, 26, 0.80);\n    backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);\n    display: flex; flex-direction: column; justify-content: flex-end; align-items: center;\n    padding: 20px 18px calc(26px + env(safe-area-inset-bottom, 0px));\n    color: #F3F4F6; animation: tbScrimFade .14s ease-out;\n    pointer-events: none;\n  }\n  .tb-voice-bubble {\n    width: 100%; max-width: 310px; min-height: 92px; padding: 14px 16px;\n    border-radius: 18px; background: #14B8A6; color: #062825;\n    display: flex; flex-direction: column; justify-content: space-between; gap: 10px;\n    margin-bottom: 34px; transition: background .15s, color .15s;\n  }\n  .tb-voice-overlay.zone-cancel .tb-voice-bubble { background: #F43F5E; color: #FFFFFF; }\n  .tb-voice-overlay.zone-text .tb-voice-bubble   { background: #F3F4F6; color: #181A20; }\n  .tb-voice-live-txt { font-size: 14px; font-weight: 560; line-height: 1.48; min-height: 40px; }\n  .tb-voice-wave { display: flex; align-items: center; justify-content: center; gap: 4px; height: 22px; }\n  .tb-voice-wave i {\n    display: block; width: 4px; height: 10px; border-radius: 4px; background: currentColor; opacity: 0.85;\n    animation: tbVoiceBar .85s ease-in-out infinite alternate;\n  }\n  .tb-voice-wave i:nth-child(2) { animation-delay: .12s; height: 16px; }\n  .tb-voice-wave i:nth-child(3) { animation-delay: .24s; height: 20px; }\n  .tb-voice-wave i:nth-child(4) { animation-delay: .36s; height: 14px; }\n  .tb-voice-wave i:nth-child(5) { animation-delay: .18s; height: 11px; }\n  @keyframes tbVoiceBar { 0% { transform: scaleY(0.45); } 100% { transform: scaleY(1.15); } }\n  .tb-voice-zones { width: 100%; display: flex; align-items: center; justify-content: space-between; padding: 0 20px; margin-bottom: 22px; }\n  .tb-voice-zone {\n    width: 62px; height: 62px; border-radius: 50%;\n    background: rgba(255, 255, 255, 0.14); color: #F3F4F6;\n    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px;\n    font-size: 11px; font-weight: 560; transition: transform .15s, background .15s, color .15s;\n  }\n  .tb-voice-zone strong { font-size: 18px; line-height: 1; }\n  .tb-voice-overlay.zone-cancel .tb-voice-zone.is-cancel { transform: scale(1.14); background: #F43F5E; color: #FFFFFF; }\n  .tb-voice-overlay.zone-text .tb-voice-zone.is-text     { transform: scale(1.14); background: #F3F4F6; color: #181A20; }\n  .tb-voice-hint { font-size: 12.5px; color: rgba(243, 244, 246, 0.88); font-weight: 540; }\n\n  .tb-composer-wrap {\n    position: relative;\n    border-top: 1px solid var(--tb-border); background: var(--tb-composer-bg);\n    padding: 8px 10px calc(10px + env(safe-area-inset-bottom, 0px));\n    display: flex; flex-direction: column; gap: 6px; flex: 0 0 auto;\n  }\n  .tb-quote-draft {\n    display: flex; align-items: center; justify-content: space-between; gap: 8px;\n    padding: 5px 10px; border-radius: 9px;\n    background: var(--tb-subtle); border: none;\n    font-size: 11.5px; color: var(--tb-muted);\n    animation: tbSpringIn .14s cubic-bezier(0.22, 1, 0.36, 1);\n  }\n  .tb-quote-draft-txt { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }\n  .tb-quote-draft-txt strong { color: var(--tb-ink-2); font-weight: 580; }\n  .tb-quote-draft-x { width: 18px; height: 18px; border-radius: 50%; display: grid; place-items: center; color: var(--tb-muted); flex: 0 0 auto; font-size: 13px; }\n  .tb-quote-draft-x:hover { background: var(--tb-hover); color: var(--tb-ink); }\n  .tb-mention-pop {\n    position: absolute; left: 12px; right: 12px; bottom: calc(100% + 6px); z-index: 38;\n    padding: 7px; border-radius: 15px;\n    background: var(--tb-bg); border: 1px solid var(--tb-border-strong);\n    box-shadow: var(--tb-shadow-pop);\n    display: flex; flex-direction: column; gap: 3px;\n    animation: tbModalPop .16s cubic-bezier(0.22, 1, 0.36, 1);\n  }\n  .tb-mention-pop-title { font-size: 11px; color: var(--tb-muted); padding: 3px 8px 4px; font-weight: 560; }\n  .tb-mention-opt {\n    width: 100%; text-align: left; padding: 8px 9px; border-radius: 10px;\n    display: flex; align-items: center; gap: 9px; transition: background .12s;\n  }\n  .tb-mention-opt:hover { background: var(--tb-hover); }\n  .tb-mention-opt.active { background: var(--tb-accent-soft); }\n  .tb-mention-opt-main { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 1px; }\n  .tb-mention-opt-name { font-size: 13px; font-weight: 600; color: var(--tb-ink); }\n  .tb-mention-opt-role { font-size: 11px; color: var(--tb-muted); }\n  .tb-composer { display: flex; align-items: center; gap: 7px; }\n  .tb-composer .tb-comp-send { display: none; }\n  .tb-composer.has-text .tb-comp-plus { display: none; }\n  .tb-composer.has-text .tb-comp-send { display: inline-flex; }\n  .tb-room-input {\n    flex: 1 1 auto; height: 38px; border-radius: 8px;\n    border: none; padding: 0 12px;\n    background: var(--tb-surface); font-size: 13.5px; color: var(--tb-ink);\n    transition: box-shadow .16s;\n  }\n  .tb-room-input:focus { outline: none; box-shadow: 0 0 0 2px var(--tb-accent-glow); }\n  .tb-icon-round {\n    width: 34px; height: 34px; border-radius: 50%; flex: 0 0 auto;\n    display: grid; place-items: center; color: var(--tb-ink-2);\n    background: transparent; border: none;\n    transition: transform .14s, background .14s, color .14s;\n  }\n  .tb-icon-round:active { transform: scale(0.92); background: var(--tb-hover); }\n  .tb-send-round {\n    height: 34px; padding: 0 12px; border-radius: 7px; flex: 0 0 auto;\n    display: inline-flex; align-items: center; justify-content: center;\n    background: var(--tb-accent); color: var(--tb-accent-ink);\n    font-size: 12.5px; font-weight: 600; white-space: nowrap;\n    transition: transform .14s, background .14s;\n  }\n  .tb-send-round:hover { background: var(--tb-accent-hover); }\n  .tb-send-round:active { transform: scale(0.95); }\n\n  /* Mobile Todo & Nodes Directory */\n  .tb-m-empty-card {\n    margin: 0 12px; padding: 18px 16px; border-radius: 15px;\n    background: var(--tb-surface); border: 1px solid var(--tb-border);\n    display: flex; align-items: center; gap: 12px;\n  }\n  .tb-m-node-wrap { border-bottom: 1px solid var(--tb-border); }\n  .tb-m-node-wrap:last-child { border-bottom: none; }\n  .tb-m-node-row { display: flex; align-items: center; gap: 10px; padding: 11px 13px; }\n  .tb-m-node-trigger { flex: 1 1 auto; min-width: 0; text-align: left; display: flex; align-items: center; gap: 10px; }\n  .tb-m-node-extra {\n    padding: 0 13px 12px 54px; display: flex; flex-direction: column; gap: 8px;\n    animation: tbSpringIn .18s cubic-bezier(0.22, 1, 0.36, 1);\n  }\n\n  /* Mobile Collapsible Sections & Native Settings Rows (v17) */\n  .tb-m-sec-head {\n    display: flex; align-items: center; justify-content: space-between; gap: 8px;\n    width: 100%; padding: 14px 16px 7px;\n    font-size: 12px; font-weight: 600; color: var(--tb-muted);\n    text-align: left; letter-spacing: 0.01em;\n  }\n  .tb-m-sec-head:active { opacity: 0.7; }\n  .tb-m-sec-l { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }\n  .tb-m-sec-r { display: inline-flex; align-items: center; gap: 5px; font-variant-numeric: tabular-nums; flex: 0 0 auto; font-weight: 520; }\n  .tb-m-sec-chev { display: inline-grid; place-items: center; color: var(--tb-muted); width: 12px; height: 12px; transition: transform .16s cubic-bezier(0.22, 1, 0.36, 1); }\n  .tb-m-sec { transition: background .16s, box-shadow .16s; border-radius: 14px; }\n  .tb-m-sec.m-drop-allow { background: var(--tb-accent-soft); box-shadow: inset 0 0 0 1.5px var(--tb-accent); }\n  .tb-m-sec.m-drop-allow .tb-m-sec-r { color: var(--tb-ink-dev); font-weight: 620; }\n  .tb-m-sec.m-drop-blocked { background: var(--tb-soft-danger); box-shadow: inset 0 0 0 1.5px var(--tb-c-danger); }\n  .tb-m-sec.m-drop-blocked .tb-m-sec-r { color: var(--tb-ink-danger); font-weight: 620; }\n  .tb-m-sec-body { display: flex; flex-direction: column; gap: 9px; animation: tbSpringIn .2s cubic-bezier(0.22, 1, 0.36, 1); }\n  .tb-m-sec-body.is-cards { padding: 2px 14px 8px; }\n  .tb-m-task-card.is-origin { opacity: 0.28; transform: scale(0.97); }\n  .tb-m-drag-clone {\n    position: fixed; z-index: 125; pointer-events: none; margin: 0 !important;\n    border: 1.5px solid var(--tb-accent) !important; background: var(--tb-surface) !important;\n    box-shadow: var(--tb-deck-shadow-drag) !important;\n    transform-origin: center center; will-change: transform;\n  }\n  .tb-m-drag-clone.is-blocked { border-color: var(--tb-c-danger) !important; }\n  .tb-m-drag-clone.is-returning { transition: transform .18s cubic-bezier(0.22, 1, 0.36, 1) !important; }\n\n  /* v13: Full-page Real DSH Session Timeline (1-tap from AI avatar, zero popup hops) */\n  .tb-sess-page { padding: 10px 12px 18px; display: flex; flex-direction: column; gap: 11px; }\n  .tb-sess-meta {\n    padding: 10px 12px; border-radius: 12px;\n    background: var(--tb-surface); border: 1px solid var(--tb-border);\n    display: flex; flex-direction: column; gap: 5px; font-size: 12px; color: var(--tb-ink-2);\n  }\n  .tb-sess-meta-line { display: flex; align-items: center; justify-content: space-between; gap: 8px; }\n  .tb-sess-meta-path { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; color: var(--tb-muted); word-break: break-all; }\n  .tb-sess-timeline { display: flex; flex-direction: column; gap: 0; padding-left: 10px; border-left: 2px solid var(--tb-border-strong); margin-left: 7px; }\n  .tb-sess-step { position: relative; padding: 0 0 12px 14px; display: flex; flex-direction: column; gap: 5px; }\n  .tb-sess-step::before {\n    content: ""; position: absolute; left: -6px; top: 4px; width: 10px; height: 10px;\n    border-radius: 50%; background: var(--tb-surface); border: 2px solid var(--tb-accent);\n  }\n  .tb-sess-step.is-ok::before { border-color: var(--tb-c-test); background: var(--tb-c-test); }\n  .tb-sess-step-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 12.5px; font-weight: 600; color: var(--tb-ink); }\n  .tb-sess-step-tag { font-size: 10.5px; color: var(--tb-muted); font-weight: 500; }\n  .tb-sess-step-txt { font-size: 12.5px; color: var(--tb-ink-2); line-height: 1.5; }\n  .tb-sess-step-code {\n    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;\n    font-size: 11px; line-height: 1.48; padding: 8px 10px; border-radius: 9px;\n    background: var(--tb-subtle); color: var(--tb-ink-2); border: 1px solid var(--tb-border);\n    white-space: pre-wrap; word-break: break-word; margin: 0;\n  }\n  .tb-m-setting-val { font-size: 12.5px; color: var(--tb-muted); white-space: nowrap; }\n  .tb-m-setting-val.is-ok   { color: var(--tb-ink-test); font-weight: 560; }\n  .tb-m-setting-val.is-warn { color: var(--tb-ink-warn); font-weight: 560; }\n  .tb-m-pref-row {\n    width: 100%; text-align: left; display: flex; align-items: center; justify-content: space-between; gap: 10px;\n    padding: 12px 13px; border-radius: 12px; border: 1px solid var(--tb-border);\n    background: var(--tb-surface); transition: border-color .14s, background .14s;\n  }\n  .tb-m-pref-row.picked { border-color: var(--tb-accent); background: var(--tb-accent-soft); }\n  .tb-m-pref-check { font-size: 14px; font-weight: 700; color: var(--tb-ink-dev); }\n\n  /* Mobile Cold-Start */\n  .tb-m-onboard { padding: 14px 12px 20px; display: flex; flex-direction: column; gap: 12px; animation: tbSpringIn .24s cubic-bezier(0.22, 1, 0.36, 1); }\n  .tb-m-onboard h2 { margin: 0 0 3px; font-size: 19px; font-weight: 660; letter-spacing: -0.015em; }\n  .tb-m-onboard p  { margin: 0; font-size: 12.5px; color: var(--tb-muted); line-height: 1.5; }\n\n  /* In-frame mobile sheet (Apple Grabber + full-parity bottom sheets) */\n  .tb-sheet-wrap {\n    position: absolute; inset: 0; background: var(--tb-scrim);\n    display: flex; flex-direction: column; justify-content: flex-end; z-index: 40;\n    animation: tbScrimFade .18s ease-out;\n  }\n  .tb-sheet {\n    max-height: 89%; background: var(--tb-bg);\n    border-top-left-radius: 20px; border-top-right-radius: 20px;\n    border-top: 1px solid var(--tb-border-strong);\n    box-shadow: 0 -10px 36px rgba(15, 23, 42, 0.18);\n    display: flex; flex-direction: column; overflow: hidden;\n    animation: tbSheetUp .26s cubic-bezier(0.22, 1, 0.36, 1);\n  }\n  .tb-sheet.is-dragging { animation: none !important; transition: none !important; will-change: transform; }\n  .tb-sheet.is-snapping { animation: none !important; transition: transform .22s cubic-bezier(0.22, 1, 0.36, 1) !important; }\n  .tb-sheet-grab {\n    padding: 9px 0 5px; display: flex; justify-content: center; flex: 0 0 auto;\n    cursor: grab; touch-action: none;\n  }\n  .tb-sheet-grab:active { cursor: grabbing; }\n  .tb-sheet-handle {\n    width: 36px; height: 4px; border-radius: 999px;\n    background: var(--tb-border-dash);\n  }\n  .tb-sheet-head {\n    padding: 5px 15px 12px; border-bottom: 1px solid var(--tb-border);\n    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex: 0 0 auto;\n    touch-action: none;\n  }\n  .tb-sheet-title { font-size: 15px; font-weight: 640; color: var(--tb-ink); line-height: 1.35; }\n  .tb-sheet-body {\n    padding: 13px 15px calc(18px + env(safe-area-inset-bottom, 0px));\n    overflow-y: auto; overflow-x: hidden; display: flex; flex-direction: column; gap: 11px;\n    -webkit-overflow-scrolling: touch;\n  }\n  .tb-approach-pick {\n    width: 16px; height: 16px; border-radius: 50%; flex: 0 0 auto;\n    border: 1.6px solid var(--tb-border-dash); display: inline-grid; place-items: center;\n  }\n  .tb-approach.picked .tb-approach-pick { border-color: var(--tb-accent); background: var(--tb-accent); color: var(--tb-accent-ink); }\n\n  /* Effects & Toast (Desktop viewport-fixed; Mobile inside phone frame!) */\n  .tb-celebrate { position: fixed; inset: 0; pointer-events: none; z-index: 130; display: grid; place-items: center; }\n  .tb-phone .tb-celebrate { position: absolute; z-index: 90; }\n  .tb-celebrate-badge { width: 64px; height: 64px; border-radius: 50%; background: var(--tb-surface); border: 1px solid var(--tb-c-test); box-shadow: var(--tb-shadow-pop); display: grid; place-items: center; color: var(--tb-ink-test); position: relative; animation: tbModalPop .26s cubic-bezier(0.34, 1.36, 0.64, 1); }\n  .tb-spark { position: absolute; left: 50%; top: 50%; width: 5px; height: 5px; border-radius: 50%; margin: -2.5px 0 0 -2.5px; background: var(--tb-c-test); opacity: 0; animation: tbSparkFly .52s cubic-bezier(0.22, 1, 0.36, 1) forwards; }\n  .tb-spark.alt { background: var(--tb-c-dev); }\n  .tb-fly-ghost { position: fixed; z-index: 125; pointer-events: none; padding: 9px 13px; border-radius: 11px; background: var(--tb-surface); border: 1px solid var(--tb-accent); box-shadow: var(--tb-shadow-pop); font-size: 12.5px; font-weight: 580; max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; transition: transform .32s cubic-bezier(0.22, 1, 0.36, 1), opacity .32s ease-out; }\n  .tb-toast { position: fixed; left: 50%; bottom: 22px; transform: translateX(-50%); z-index: 140; pointer-events: none; padding: 8px 14px; border-radius: 999px; background: var(--tb-ink); color: var(--tb-bg); font-size: 12px; font-weight: 550; box-shadow: var(--tb-shadow-pop); animation: tbToastIn .2s cubic-bezier(0.22, 1, 0.36, 1); max-width: 90vw; text-align: center; }\n  .tb-phone .tb-toast { position: absolute; top: auto; bottom: calc(74px + env(safe-area-inset-bottom, 0px)); max-width: calc(100% - 28px); z-index: 95; }\n\n  /* Reduced motion & background tab power saving */\n  .tb-root.reduced-motion *, .tb-root.reduced-motion *::before, .tb-root.reduced-motion *::after,\n  .tb-root.page-hidden .tb-dot-pulse, .tb-root.page-hidden .tb-dot-pulse::after, .tb-root.page-hidden .tb-mini-bar > i::after {\n    animation-play-state: paused !important;\n  }\n  .tb-root.reduced-motion *, .tb-root.reduced-motion *::before, .tb-root.reduced-motion *::after {\n    animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important;\n  }\n  @media (prefers-reduced-motion: reduce) {\n    .tb-root *, .tb-root *::before, .tb-root *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; }\n  }\n';
+// src/client/styles-mobile-base.css
+var styles_mobile_base_default = '  /* ================= MOBILE SHELL (Apple Card \xD7 WeChat 3-Tier, <768px safe) ================= */\n  .tb-mobile-stage { height: 100%; display: flex; align-items: center; justify-content: center; padding: 14px 12px 54px; background: var(--tb-canvas); }\n  .tb-phone {\n    width: 390px; height: min(812px, calc(100% - 12px));\n    border-radius: 34px; border: 1px solid var(--tb-border-strong);\n    background: var(--tb-canvas); box-shadow: var(--tb-shadow-pop);\n    display: flex; flex-direction: column; overflow: hidden; position: relative;\n  }\n  .tb-phone-screen {\n    flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; overflow: hidden;\n    background: var(--tb-canvas);\n    transition: transform .26s cubic-bezier(0.22, 1, 0.36, 1), filter .26s cubic-bezier(0.22, 1, 0.36, 1);\n    transform-origin: center top;\n  }\n  .tb-phone-screen.is-depth-back { transform: scale(0.974); filter: brightness(0.94); border-radius: 16px; }\n  .tb-phone-screen.is-sheet-dragging { transition: none !important; }\n  @media (max-width: 768px) {\n    .tb-mobile-stage { padding: 0; }\n    .tb-phone { width: 100%; height: 100%; border-radius: 0; border: none; box-shadow: none; }\n  }\n  .tb-phone-head {\n    min-height: 50px; padding: calc(env(safe-area-inset-top, 0px) + 6px) 14px 6px;\n    display: flex; align-items: center; justify-content: space-between; gap: 8px;\n    border-bottom: 1px solid var(--tb-border);\n    background: var(--tb-glass);\n    backdrop-filter: saturate(160%) blur(16px); -webkit-backdrop-filter: saturate(160%) blur(16px);\n    flex: 0 0 auto; z-index: 12;\n  }\n  .tb-phone-head-left { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1 1 auto; }\n  .tb-phone-back {\n    display: inline-flex; align-items: center; gap: 2px;\n    height: 32px; padding: 0 8px 0 4px; border-radius: 9px;\n    font-size: 13px; font-weight: 560; color: var(--tb-ink-dev);\n    flex: 0 0 auto; transition: background .14s, transform .14s;\n  }\n  .tb-phone-back:hover { background: var(--tb-accent-soft); }\n  .tb-phone-back:active { transform: scale(0.96); }\n  .tb-phone-title {\n    font-size: 16px; font-weight: 650; letter-spacing: -0.015em; color: var(--tb-ink);\n    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;\n  }\n  .tb-phone-title.is-sub { font-size: 15px; font-weight: 620; }\n  .tb-phone-head-actions { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; }\n\n  .tb-iroh-bar {\n    padding: 7px 14px; font-size: 12px;\n    background: var(--tb-soft-warn); color: var(--tb-ink-warn);\n    border-bottom: 1px solid var(--tb-border);\n    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex: 0 0 auto;\n  }\n  .tb-iroh-bar-msg { display: flex; align-items: center; gap: 7px; min-width: 0; }\n  .tb-phone-body {\n    flex: 1 1 auto; overflow-y: auto; overflow-x: hidden;\n    background: var(--tb-canvas); padding-bottom: 18px;\n    -webkit-overflow-scrolling: touch;\n  }\n  .tb-m-view { display: flex; flex-direction: column; min-height: 0; flex: 1 1 auto; overflow: hidden; }\n  .tb-m-view.anim-push { animation: tbSlidePush .22s cubic-bezier(0.22, 1, 0.36, 1); }\n  .tb-m-view.anim-pop  { animation: tbSlidePop .2s cubic-bezier(0.22, 1, 0.36, 1); }\n  .tb-m-view.anim-tab  { animation: tbTabFade .16s cubic-bezier(0.22, 1, 0.36, 1); }\n\n  .tb-phone-tabbar {\n    height: calc(60px + env(safe-area-inset-bottom, 0px));\n    padding: 4px 8px env(safe-area-inset-bottom, 0px);\n    border-top: 1px solid var(--tb-border); background: var(--tb-glass);\n    backdrop-filter: saturate(160%) blur(16px); -webkit-backdrop-filter: saturate(160%) blur(16px);\n    display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; flex: 0 0 auto; z-index: 12;\n  }\n\n  /* v12: WeChat single "+" button & popover menu */\n  .tb-head-plus {\n    width: 32px; height: 32px; border-radius: 50%;\n    display: grid; place-items: center;\n    color: var(--tb-ink); background: transparent;\n    transition: background .14s, transform .14s;\n  }\n  .tb-head-plus:hover { background: var(--tb-hover); }\n  .tb-head-plus:active { transform: scale(0.92); background: var(--tb-subtle); }\n  .tb-plus-backdrop { position: absolute; inset: 0; z-index: 32; background: transparent; }\n  .tb-plus-menu {\n    position: absolute; top: 46px; right: 12px; z-index: 36;\n    min-width: 158px; padding: 6px; border-radius: 12px;\n    background: var(--tb-bg); border: 1px solid var(--tb-border-strong);\n    box-shadow: var(--tb-shadow-pop);\n    display: flex; flex-direction: column; gap: 2px;\n    animation: tbModalPop .16s cubic-bezier(0.22, 1, 0.36, 1);\n  }\n  .tb-plus-item {\n    width: 100%; text-align: left; padding: 9px 11px; border-radius: 8px;\n    display: flex; align-items: center; gap: 9px;\n    font-size: 13px; font-weight: 540; color: var(--tb-ink);\n  }\n  .tb-plus-item:hover { background: var(--tb-hover); }\n\n  /* v12: Clickable AI avatar & inline steps & in-chat intent confirm card */\n  .tb-wx-chat-av.is-clickable { cursor: pointer; transition: transform .14s, box-shadow .14s; }\n  .tb-wx-chat-av.is-clickable:active { transform: scale(0.92); }\n  .tb-wx-chat-av.is-clickable:hover { box-shadow: 0 0 0 2px var(--tb-accent-glow); }\n  .tb-intent-card {\n    margin-top: 7px; padding: 9px 10px; border-radius: 10px;\n    background: var(--tb-soft-warn); color: var(--tb-ink-warn);\n    display: flex; flex-direction: column; gap: 7px; font-size: 12px;\n  }\n  .tb-intent-card.is-resolved { background: var(--tb-subtle); color: var(--tb-muted); }\n  .tb-intent-card-btns { display: flex; gap: 6px; flex-wrap: wrap; }\n  .tb-ptab {\n    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px;\n    font-size: 11px; font-weight: 520; color: var(--tb-muted); position: relative; border-radius: 12px;\n    transition: color .15s, transform .14s;\n  }\n  .tb-ptab:active { transform: scale(0.95); }\n  .tb-ptab-ico {\n    width: 34px; height: 24px; border-radius: 999px;\n    display: grid; place-items: center; transition: background .16s;\n  }\n  .tb-ptab.active { color: var(--tb-ink-dev); font-weight: 620; }\n  .tb-ptab.active .tb-ptab-ico { background: var(--tb-accent-soft); }\n  .tb-pbadge {\n    position: absolute; top: 3px; right: calc(50% - 23px);\n    min-width: 17px; height: 17px; padding: 0 5px; border-radius: 999px;\n    background: #BE123C; color: #FFFFFF;\n    font-size: 10px; font-weight: 680; display: grid; place-items: center;\n    box-shadow: 0 0 0 2px var(--tb-bg);\n  }\n\n  /* Mobile touch target tuning inside phone */\n  .tb-phone .tb-btn-sm { height: 30px; padding: 0 10px; font-size: 12px; border-radius: 9px; }\n  .tb-phone .tb-stepper button { width: 28px; height: 28px; font-size: 14px; }\n  .tb-phone .tb-stepper span { min-width: 26px; font-size: 12.5px; }\n  .tb-phone .tb-seg-btn { height: 30px; padding: 0 10px; font-size: 12px; border-radius: 8px; }\n  .tb-phone .tb-btn-icon { width: 32px; height: 32px; border-radius: 9px; }\n\n  /* Mobile section labels & Apple inset grouped cards */\n  .tb-wx-label {\n    padding: 14px 16px 6px; font-size: 12px; font-weight: 600; color: var(--tb-muted);\n    display: flex; align-items: center; justify-content: space-between; gap: 8px;\n  }\n  .tb-wx-list {\n    margin: 0 12px; border-radius: 15px; overflow: hidden;\n    background: var(--tb-surface); border: 1px solid var(--tb-border);\n    box-shadow: var(--tb-card-inset), 0 1px 3px rgba(15, 23, 42, 0.03);\n  }\n  [data-theme="dark"] .tb-wx-list,\n  body[data-ds-dark-theme] .tb-wx-list { box-shadow: var(--tb-card-inset); }\n  .tb-wx-row {\n    width: 100%; text-align: left; display: flex; align-items: center; gap: 11px;\n    padding: 13px 14px; border-bottom: 1px solid var(--tb-border);\n    transition: background .14s, transform .14s;\n  }\n  .tb-wx-row:last-child { border-bottom: none; }\n  button.tb-wx-row:hover { background: var(--tb-hover); }\n  button.tb-wx-row:active { background: var(--tb-hover); transform: scale(0.99); }\n  .tb-wx-av {\n    width: 40px; height: 40px; border-radius: 12px; flex: 0 0 auto; position: relative;\n    background: var(--tb-subtle); color: var(--tb-ink); border: 1px solid var(--tb-border);\n    display: grid; place-items: center; font-size: 14px; font-weight: 640;\n  }\n  .tb-wx-av.is-confirm { background: var(--tb-soft-confirm); color: var(--tb-ink-confirm); border-color: transparent; }\n  .tb-wx-av.is-dev     { background: var(--tb-soft-dev); color: var(--tb-ink-dev); border-color: transparent; }\n  .tb-wx-av.is-verify  { background: var(--tb-soft-verify); color: var(--tb-ink-verify); border-color: transparent; }\n  .tb-wx-av.is-test    { background: var(--tb-soft-test); color: var(--tb-ink-test); border-color: transparent; }\n  .tb-wx-av.is-warn    { background: var(--tb-soft-warn); color: var(--tb-ink-warn); border-color: transparent; }\n  .tb-wx-av.is-danger  { background: var(--tb-soft-danger); color: var(--tb-ink-danger); border-color: transparent; }\n  .tb-wx-av-live {\n    position: absolute; right: -2px; bottom: -2px;\n    width: 10px; height: 10px; border-radius: 50%;\n    background: var(--tb-c-dev); border: 2px solid var(--tb-surface);\n  }\n  .tb-wx-main { flex: 1 1 auto; min-width: 0; }\n  .tb-wx-l1 { display: flex; align-items: center; justify-content: space-between; gap: 8px; }\n  .tb-wx-name { font-size: 14.5px; font-weight: 600; color: var(--tb-ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n  .tb-wx-desc { margin-top: 2px; font-size: 12px; color: var(--tb-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n  .tb-wx-right { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; }\n  .tb-m-chev { color: var(--tb-muted); font-size: 15px; line-height: 1; opacity: 0.72; }\n\n  /* Mobile Level 1: Standalone Floating Small Cards (Things 3 \xD7 Linear Calm Craft) */\n  .tb-m-card-stack {\n    display: flex; flex-direction: column; gap: 9px;\n    padding: 2px 14px 8px;\n  }\n  .tb-m-mini-card {\n    width: 100%; text-align: left;\n    padding: 13px 14px; border-radius: 16px;\n    background: var(--tb-surface);\n    border: 1px solid var(--tb-border);\n    box-shadow: var(--tb-card-inset), var(--tb-card-shadow);\n    display: flex; flex-direction: column; gap: 7px;\n    position: relative; overflow: hidden;\n    transition: transform .15s cubic-bezier(0.22, 1, 0.36, 1), box-shadow .15s, border-color .15s, background .15s;\n  }\n  .tb-m-mini-card:hover { border-color: var(--tb-border-strong); }\n  .tb-m-mini-card:active { transform: scale(0.985); box-shadow: var(--tb-card-shadow-press); }\n  .tb-m-mini-card.is-warn { border-left: 3px solid var(--tb-c-warn); }\n  .tb-m-mini-card.is-danger { border-left: 3px solid var(--tb-c-danger); }\n  .tb-m-mini-card.just-shook { animation: tbDampedShake .28s ease-out; }\n  .tb-m-mini-card.is-static { cursor: default; color: var(--tb-muted); font-size: 12.5px; align-items: center; padding: 14px; background: var(--tb-ghost-bg); box-shadow: none; border-style: dashed; }\n  .tb-m-mini-card.is-static:active { transform: none; }\n  .tb-m-mini-top {\n    display: flex; align-items: center; justify-content: space-between; gap: 8px;\n  }\n  .tb-m-mini-meta {\n    display: inline-flex; align-items: center; gap: 6px;\n    font-size: 11.5px; font-weight: 520; color: var(--tb-muted);\n    min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;\n  }\n  .tb-m-mini-right { display: inline-flex; align-items: center; gap: 5px; flex: 0 0 auto; }\n  .tb-m-mini-title {\n    font-size: 14.5px; font-weight: 620; color: var(--tb-ink);\n    line-height: 1.38; letter-spacing: -0.012em;\n    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;\n  }\n  .tb-m-mini-sub {\n    display: flex; align-items: center; justify-content: space-between; gap: 8px;\n    font-size: 12px; color: var(--tb-muted); line-height: 1.38;\n  }\n  .tb-m-mini-sub-l { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }\n  .tb-m-proj-card {\n    width: 100%; text-align: left;\n    padding: 13px 14px; border-radius: 16px;\n    background: var(--tb-surface);\n    border: 1px solid var(--tb-border);\n    box-shadow: var(--tb-card-inset), var(--tb-card-shadow);\n    display: flex; align-items: center; gap: 12px;\n    transition: transform .15s cubic-bezier(0.22, 1, 0.36, 1), box-shadow .15s, border-color .15s;\n  }\n  .tb-m-proj-card:hover { border-color: var(--tb-border-strong); }\n  .tb-m-proj-card:active { transform: scale(0.985); box-shadow: var(--tb-card-shadow-press); }\n  .tb-m-proj-ico {\n    width: 38px; height: 38px; border-radius: 12px; flex: 0 0 auto; position: relative;\n    background: var(--tb-subtle); color: var(--tb-ink-2);\n    display: grid; place-items: center;\n  }\n  .tb-m-proj-ico.is-live { background: var(--tb-soft-dev); color: var(--tb-ink-dev); }\n  .tb-m-proj-ico.is-pr   { background: var(--tb-soft-dev); color: var(--tb-ink-dev); }\n  .tb-m-proj-ico.is-done { background: var(--tb-soft-test); color: var(--tb-ink-test); }\n  .tb-m-proj-ico.is-cancel { background: var(--tb-subtle); color: var(--tb-muted); }\n  .tb-m-proj-ico .tb-wx-av-live { right: -1px; bottom: -1px; width: 9px; height: 9px; }\n\n  /* Mobile Level 2: Project Env Strip & Apple Task Cards */\n  .tb-m-env-strip {\n    margin: 10px 14px 0; padding: 8px 12px; border-radius: 12px;\n    background: var(--tb-soft-warn); color: var(--tb-ink-warn);\n    font-size: 11.5px; line-height: 1.42; display: flex; align-items: center; gap: 7px;\n  }\n  .tb-m-task-card {\n    width: 100%; border-radius: 16px;\n    background: var(--tb-surface); border: 1px solid var(--tb-border);\n    box-shadow: var(--tb-card-inset), var(--tb-card-shadow);\n    display: flex; flex-direction: column; position: relative; overflow: hidden;\n    user-select: none; -webkit-touch-callout: none;\n    transition: transform .18s cubic-bezier(0.22, 1, 0.36, 1), border-color .15s, background .15s, box-shadow .15s;\n  }\n  .tb-m-card-grip {\n    width: 28px; height: 26px; border-radius: 7px; flex: 0 0 auto;\n    display: grid; place-items: center; color: var(--tb-muted);\n    touch-action: none; user-select: none; -webkit-touch-callout: none; cursor: grab;\n  }\n  .tb-m-card-grip:active { background: var(--tb-hover); color: var(--tb-ink); }\n  .tb-phone .tb-runner-grid { grid-template-columns: 1fr; }\n  .tb-deliv-card {\n    padding: 12px; border-radius: 12px;\n    background: var(--tb-subtle); border: 1px solid var(--tb-border);\n    display: flex; flex-direction: column; gap: 9px;\n  }\n  .tb-deliv-doc {\n    padding: 10px 11px; border-radius: 9px;\n    background: var(--tb-surface); border: 1px solid var(--tb-border);\n    font-size: 12.5px; line-height: 1.56; color: var(--tb-ink-2);\n    white-space: pre-wrap;\n  }\n  .tb-chat-sys {\n    align-self: center; max-width: 88%; padding: 4px 11px; border-radius: 999px;\n    font-size: 11px; color: var(--tb-muted); background: var(--tb-subtle);\n    text-align: center; line-height: 1.45;\n  }\n  .tb-sess-tabs {\n    display: flex; gap: 6px; overflow-x: auto; padding-bottom: 2px;\n  }\n  .tb-sess-tab {\n    flex: 0 0 auto; height: 28px; padding: 0 11px; border-radius: 999px;\n    font-size: 12px; font-weight: 540; color: var(--tb-muted);\n    background: var(--tb-surface); border: 1px solid var(--tb-border);\n  }\n  .tb-sess-tab.active {\n    color: var(--tb-ink-dev); background: var(--tb-accent-soft);\n    border-color: transparent; font-weight: 620;\n  }\n  .tb-m-attach-tray {\n    padding: 12px 14px; border-top: 1px solid var(--tb-border);\n    background: var(--tb-surface); display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px;\n    animation: tbSpringIn .16s cubic-bezier(0.22, 1, 0.36, 1);\n  }\n  .tb-m-attach-btn {\n    padding: 10px 6px; border-radius: 12px; background: var(--tb-subtle);\n    border: 1px solid var(--tb-border); display: flex; flex-direction: column;\n    align-items: center; gap: 5px; font-size: 12px; font-weight: 540; color: var(--tb-ink-2);\n  }\n  .tb-m-attach-btn:active { background: var(--tb-hover); transform: scale(0.97); }\n  .tb-m-action-item {\n    width: 100%; padding: 12px 13px; border-radius: 12px; text-align: left;\n    background: var(--tb-surface); border: 1px solid var(--tb-border);\n    display: flex; flex-direction: column; gap: 2px; font-size: 14px; font-weight: 580; color: var(--tb-ink);\n  }\n  .tb-m-action-item.is-danger { color: var(--tb-ink-danger); }\n  .tb-m-action-item:disabled { opacity: 0.56; color: var(--tb-muted); }\n  .tb-m-action-sub { font-size: 11.5px; font-weight: 440; color: var(--tb-muted); }\n  .tb-m-sec-head.is-static { cursor: default; opacity: 0.72; }\n  [data-theme="dark"] .tb-m-task-card,\n  body[data-ds-dark-theme] .tb-m-task-card { box-shadow: var(--tb-card-inset); }\n  .tb-m-card-main {\n    width: 100%; text-align: left; padding: 12px 13px 9px;\n    display: flex; flex-direction: column; gap: 6px;\n    transition: background .14s;\n  }\n  .tb-m-card-main:active { background: var(--tb-hover); }\n  .tb-m-task-card.is-ghost {\n    background: var(--tb-ghost-bg); border-style: dashed; border-color: var(--tb-border-dash);\n    box-shadow: none;\n  }\n  .tb-m-task-card.is-ghost .tb-m-card-title { color: var(--tb-ink-2); }\n  .tb-m-task-card.is-stopped { border-left: 3.5px solid var(--tb-c-warn); }\n  .tb-m-task-card.is-danger  { border-left: 3.5px solid var(--tb-c-danger); }\n  .tb-m-task-card.just-arrived { animation: tbSpringIn .32s cubic-bezier(0.22, 1, 0.36, 1); }\n  .tb-m-task-card.just-shook   { animation: tbDampedShake .28s ease-out; }\n  .tb-m-task-card.just-arrived::after {\n    content: ""; position: absolute; inset: 0; pointer-events: none;\n    background: var(--tb-shimmer); animation: tbShimmerSweep .44s cubic-bezier(0.22, 1, 0.36, 1) forwards;\n  }\n  .tb-m-card-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11.5px; color: var(--tb-muted); }\n  .tb-m-card-stage { display: inline-flex; align-items: center; gap: 6px; font-weight: 580; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n  .tb-m-card-stage.is-warn { color: var(--tb-ink-warn); }\n  .tb-m-card-stage.is-danger { color: var(--tb-ink-danger); }\n  .tb-m-card-title {\n    font-size: 14.5px; font-weight: 630; line-height: 1.38; color: var(--tb-ink); letter-spacing: -0.01em;\n    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;\n  }\n  .tb-m-card-sub {\n    font-size: 12px; color: var(--tb-muted); line-height: 1.4;\n    display: -webkit-box; -webkit-line-clamp: 1; -webkit-box-orient: vertical; overflow: hidden;\n  }\n  .tb-m-card-foot {\n    display: flex; align-items: center; justify-content: space-between; gap: 8px;\n    padding: 8px 13px 10px; border-top: 1px solid var(--tb-border); font-size: 11.5px; color: var(--tb-muted);\n  }\n  .tb-m-card-enter {\n    display: inline-flex; align-items: center; gap: 3px; height: 26px; padding: 0 2px 0 8px;\n    font-size: 11.5px; font-weight: 540; color: var(--tb-muted); border-radius: 7px;\n    transition: color .14s, background .14s;\n  }\n  .tb-m-card-enter:hover { color: var(--tb-ink); background: var(--tb-hover); }\n  .tb-m-card-prog { display: flex; align-items: center; gap: 7px; }\n  .tb-m-card-cta {\n    height: 26px; padding: 0 10px; border-radius: 999px;\n    font-size: 11.5px; font-weight: 600; display: inline-flex; align-items: center; gap: 4px;\n    transition: transform .14s, filter .14s;\n  }\n  .tb-m-card-cta:active { transform: scale(0.95); }\n  .tb-m-card-cta.is-confirm { background: var(--tb-soft-confirm); color: var(--tb-ink-confirm); }\n  .tb-m-card-cta.is-test    { background: var(--tb-soft-test); color: var(--tb-ink-test); }\n  .tb-m-card-cta.is-warn    { background: var(--tb-soft-warn); color: var(--tb-ink-warn); }\n  .tb-m-card-cta.is-danger  { background: var(--tb-soft-danger); color: var(--tb-ink-danger); }\n';
+
+// src/client/styles-mobile-task.css
+var styles_mobile_task_default = '  /* Mobile Level 3: 2-Tab Full-Page Task View (Action/Details Tab vs WeChat Chat Tab, Zero Double Bottom Bar) */\n  .tb-m-task-seg-wrap {\n    padding: 8px 12px 7px; background: var(--tb-glass);\n    border-bottom: 1px solid var(--tb-border); flex: 0 0 auto;\n  }\n  .tb-m-task-seg {\n    display: grid; grid-template-columns: 1fr 1fr; gap: 3px;\n    padding: 3px; border-radius: 10px;\n    background: var(--tb-seg-track); border: 1px solid var(--tb-border);\n  }\n  .tb-m-task-seg-btn {\n    height: 30px; border-radius: 7.5px; font-size: 12.5px; font-weight: 560;\n    color: var(--tb-muted); display: inline-flex; align-items: center; justify-content: center; gap: 5px;\n    transition: background .15s, color .15s, box-shadow .15s;\n  }\n  .tb-m-task-seg-btn.active {\n    background: var(--tb-seg-active); color: var(--tb-ink); font-weight: 640;\n    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.14);\n  }\n  .tb-m-seg-cnt {\n    min-width: 16px; height: 16px; padding: 0 5px; border-radius: 999px;\n    font-size: 10.5px; font-weight: 650; display: inline-flex; align-items: center; justify-content: center;\n    background: var(--tb-hover); color: var(--tb-muted); font-variant-numeric: tabular-nums;\n  }\n  .tb-m-task-seg-btn.active .tb-m-seg-cnt {\n    background: var(--tb-accent-soft); color: var(--tb-ink-dev);\n  }\n  .tb-m-work-body {\n    flex: 1 1 auto; overflow-y: auto; overflow-x: hidden;\n    padding: 12px 12px 18px; display: flex; flex-direction: column; gap: 11px;\n    background: var(--tb-canvas); -webkit-overflow-scrolling: touch;\n  }\n  .tb-m-work-card {\n    padding: 14px; border-radius: 16px;\n    background: var(--tb-surface); border: 1px solid var(--tb-border);\n    box-shadow: var(--tb-card-inset), var(--tb-card-shadow);\n    display: flex; flex-direction: column; gap: 10px;\n  }\n  .tb-m-work-card.is-warn { border-color: var(--tb-c-warn); }\n  .tb-m-work-card.is-danger { border-color: var(--tb-c-danger); }\n  .tb-m-work-head {\n    display: flex; align-items: center; justify-content: space-between; gap: 8px;\n  }\n  .tb-m-work-foot {\n    flex: 0 0 auto; padding: 10px 12px calc(12px + env(safe-area-inset-bottom, 0px));\n    border-top: 1px solid var(--tb-border); background: var(--tb-glass);\n    backdrop-filter: saturate(160%) blur(16px); -webkit-backdrop-filter: saturate(160%) blur(16px);\n    display: flex; flex-direction: column; gap: 8px;\n  }\n  .tb-m-proc-row {\n    width: 100%; padding: 11px 13px; border-radius: 13px;\n    background: var(--tb-surface); border: 1px solid var(--tb-border);\n    display: flex; align-items: center; justify-content: space-between; gap: 10px;\n    text-align: left; transition: background .14s;\n  }\n  .tb-m-proc-row:active { background: var(--tb-hover); }\n  .tb-m-proc-l { display: flex; flex-direction: column; gap: 2px; min-width: 0; }\n  .tb-m-proc-title { font-size: 13px; font-weight: 600; color: var(--tb-ink); }\n  .tb-m-proc-sub { font-size: 11.5px; color: var(--tb-muted); }\n  .tb-m-chat-strip {\n    margin: 8px 12px 0; padding: 8px 11px; border-radius: 13px;\n    background: var(--tb-surface); border: 1px solid var(--tb-border);\n    box-shadow: var(--tb-card-inset), 0 1px 4px rgba(15, 23, 42, 0.035);\n    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex: 0 0 auto;\n  }\n  .tb-m-chat-strip.is-warn { border-color: var(--tb-c-warn); background: var(--tb-soft-warn); color: var(--tb-ink-warn); box-shadow: none; }\n  .tb-m-chat-strip.is-danger { border-color: var(--tb-c-danger); background: var(--tb-soft-danger); color: var(--tb-ink-danger); box-shadow: none; }\n  .tb-m-chat-strip.is-warn .tb-room-pin-sub { color: var(--tb-ink-warn); opacity: 0.92; }\n  .tb-m-chat-strip.is-danger .tb-room-pin-sub { color: var(--tb-ink-danger); opacity: 0.92; }\n  .tb-group-avs { display: flex; align-items: center; flex: 0 0 auto; }\n  .tb-group-av-mini {\n    width: 22px; height: 22px; border-radius: 7px; font-size: 10px; font-weight: 680;\n    display: grid; place-items: center; border: 1.5px solid var(--tb-surface);\n    background: var(--tb-subtle); color: var(--tb-ink-2); margin-left: -6px;\n  }\n  .tb-group-av-mini:first-child { margin-left: 0; }\n  .tb-group-av-mini.is-ag  { background: var(--tb-soft-verify); color: var(--tb-ink-verify); }\n  .tb-group-av-mini.is-dsh { background: var(--tb-soft-dev); color: var(--tb-ink-dev); }\n  .tb-group-av-mini.is-cl  { background: var(--tb-soft-test); color: var(--tb-ink-test); }\n  .tb-group-meta { display: flex; flex-direction: column; min-width: 0; }\n  .tb-group-title { font-size: 12px; font-weight: 600; color: inherit; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n  .tb-group-sub { font-size: 10.5px; color: var(--tb-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n  .tb-proc-pill {\n    display: inline-flex; align-items: center; gap: 3px;\n    height: 22px; padding: 0 7px; border-radius: 999px;\n    font-size: 11px; color: var(--tb-ink-dev); background: var(--tb-soft-dev); font-weight: 560;\n  }\n  .tb-room-pin {\n    margin: 8px 10px 0; padding: 9px 11px; border-radius: 13px;\n    background: var(--tb-surface); border: 1px solid var(--tb-border-strong);\n    box-shadow: var(--tb-card-inset), 0 2px 8px rgba(15, 23, 42, 0.04);\n    display: flex; align-items: center; justify-content: space-between; gap: 9px;\n    font-size: 12px; color: var(--tb-ink-2); flex: 0 0 auto;\n  }\n  .tb-room-pin.is-warn { border-color: var(--tb-c-warn); background: var(--tb-soft-warn); color: var(--tb-ink-warn); }\n  .tb-room-pin.is-danger { border-color: var(--tb-c-danger); background: var(--tb-soft-danger); color: var(--tb-ink-danger); }\n  .tb-room-pin-l { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1 1 auto; }\n  .tb-room-pin-txt { display: flex; flex-direction: column; gap: 2px; min-width: 0; }\n  .tb-room-pin-main { font-size: 12.5px; font-weight: 600; color: inherit; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n  .tb-room-pin-sub { font-size: 11px; color: var(--tb-muted); display: flex; align-items: center; gap: 6px; }\n  .tb-room-pin.is-warn .tb-room-pin-sub { color: var(--tb-ink-warn); opacity: 0.92; }\n  .tb-room-pin.is-danger .tb-room-pin-sub { color: var(--tb-ink-danger); opacity: 0.92; }\n\n  .tb-room-feed {\n    flex: 1 1 auto; overflow-y: auto; overflow-x: hidden;\n    padding: 10px 12px 14px; display: flex; flex-direction: column; gap: 13px;\n    background: var(--tb-canvas); -webkit-overflow-scrolling: touch;\n  }\n  .tb-chat-time {\n    align-self: center; font-size: 10.5px; color: var(--tb-muted);\n    background: var(--tb-subtle); padding: 2px 9px; border-radius: 999px;\n    margin: 2px 0; font-variant-numeric: tabular-nums;\n  }\n  .tb-msg {\n    display: flex; flex-direction: row; align-items: flex-start; gap: 10px;\n    width: 100%;\n  }\n  .tb-msg.is-new { animation: tbSpringIn .2s cubic-bezier(0.22, 1, 0.36, 1); }\n  .tb-msg.me { flex-direction: row-reverse; }\n  .tb-wx-chat-av {\n    width: 42px; height: 42px; border-radius: 6px; flex: 0 0 auto;\n    display: grid; place-items: center; font-size: 14.5px; font-weight: 640;\n    background: var(--tb-subtle); color: var(--tb-ink-2);\n    border: 1px solid var(--tb-border);\n  }\n  .tb-wx-chat-av.is-ag  { background: var(--tb-soft-verify); color: var(--tb-ink-verify); border-color: transparent; }\n  .tb-wx-chat-av.is-dsh { background: var(--tb-soft-dev); color: var(--tb-ink-dev); border-color: transparent; }\n  .tb-wx-chat-av.is-cl  { background: var(--tb-soft-test); color: var(--tb-ink-test); border-color: transparent; }\n  .tb-wx-chat-av.is-sys { background: var(--tb-subtle); color: var(--tb-muted); }\n  .tb-wx-chat-av.is-me  { background: var(--tb-accent); color: var(--tb-accent-ink); border-color: transparent; }\n  .tb-msg-col { display: flex; flex-direction: column; align-items: flex-start; gap: 3px; max-width: calc(100% - 104px); min-width: 0; }\n  .tb-msg.me .tb-msg-col { align-items: flex-end; }\n  .tb-msg-name { font-size: 11px; color: var(--tb-muted); padding: 0 2px; line-height: 1.2; font-weight: 500; }\n  .tb-msg-route {\n    display: inline-flex; align-items: center; gap: 3px;\n    font-size: 10.5px; color: var(--tb-muted); padding: 1px 2px 0; opacity: 0.86;\n  }\n  .tb-bubble {\n    position: relative;\n    min-width: 42px;\n    min-height: 42px;\n    padding: 10px 13px; border-radius: 6px;\n    font-size: 13.5px; line-height: 1.5;\n    background: var(--tb-chat-other-bg); color: var(--tb-ink);\n    border: none; box-shadow: none;\n    display: flex; flex-direction: column; justify-content: center;\n    max-width: 100%;\n  }\n  .tb-bubble::after {\n    content: ""; position: absolute; top: 15px; left: -5px;\n    width: 0; height: 0;\n    border-top: 5px solid transparent;\n    border-bottom: 5px solid transparent;\n    border-right: 6px solid var(--tb-chat-other);\n    pointer-events: none;\n  }\n  .tb-msg.me .tb-bubble {\n    padding: 10px 13px;\n    border-radius: 6px;\n    background: var(--tb-chat-me-bg);\n    color: var(--tb-chat-me-ink);\n    border: none; box-shadow: none;\n  }\n  .tb-msg.me .tb-bubble::after {\n    left: auto; right: -5px;\n    border-right: none;\n    border-left: 6px solid var(--tb-chat-me);\n  }\n  .tb-msg.me .tb-msg-detail,\n  .tb-msg.me .tb-msg-sum { color: var(--tb-chat-me-ink); }\n  .tb-quote-ref {\n    margin-top: 3px; margin-bottom: 0;\n    padding: 6px 9px; border-radius: 6px;\n    border-left: none;\n    background: var(--tb-quote-bg);\n    font-size: 11.5px; line-height: 1.42; color: var(--tb-muted);\n    max-width: 100%;\n  }\n  .tb-quote-ref strong { font-size: 11.5px; font-weight: 560; color: var(--tb-ink-2); }\n  .tb-quote-ref span {\n    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;\n  }\n  .tb-msg-row-wrap { display: flex; align-items: flex-start; gap: 9px; width: 100%; }\n  .tb-msg-row-wrap.is-selectable { cursor: pointer; }\n  .tb-msg-row-wrap.is-selectable .tb-bubble { pointer-events: none; }\n  .tb-multi-chk {\n    width: 21px; height: 21px; border-radius: 50%; flex: 0 0 auto; margin-top: 7px;\n    border: 1.8px solid var(--tb-border-dash); background: var(--tb-surface);\n    display: grid; place-items: center; color: transparent;\n    transition: background .14s, border-color .14s, color .14s;\n  }\n  .tb-multi-chk.checked { background: var(--tb-accent); border-color: var(--tb-accent); color: var(--tb-accent-ink); }\n  .tb-bubble-wrap { position: relative; display: inline-flex; align-items: center; max-width: 100%; }\n  .tb-bubble-more {\n    position: absolute; top: 50%; transform: translateY(-50%); right: -25px;\n    width: 22px; height: 22px; border-radius: 50%;\n    display: grid; place-items: center; color: var(--tb-muted);\n    background: transparent; opacity: 0; transition: opacity .14s, background .14s;\n  }\n  .tb-msg.me .tb-bubble-more { right: auto; left: -25px; }\n  .tb-msg:hover .tb-bubble-more,\n  .tb-bubble-more:focus-visible { opacity: 0.78; }\n  .tb-bubble-more:hover { background: var(--tb-hover); opacity: 1 !important; color: var(--tb-ink); }\n  .tb-chat-hint {\n    align-self: center; font-size: 11px; color: var(--tb-muted); opacity: 0.85;\n    padding: 1px 0 3px; text-align: center;\n  }\n  .tb-bubble[data-msg-idx] { -webkit-touch-callout: none; user-select: none; }\n\n  /* WeChat-style dark floating long-press menu */\n  .tb-wx-pop-backdrop { position: absolute; inset: 0; z-index: 48; background: transparent; }\n  .tb-wx-pop {\n    position: absolute; z-index: 50; width: 256px;\n    padding: 8px 6px; border-radius: 14px;\n    background: rgba(38, 38, 40, 0.97);\n    border: 1px solid rgba(255, 255, 255, 0.14);\n    backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);\n    color: #F4F5F7;\n    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.38);\n    display: grid; grid-template-columns: repeat(4, 1fr); gap: 2px;\n    animation: tbModalPop .14s cubic-bezier(0.22, 1, 0.36, 1);\n  }\n  .tb-wx-pop-btn {\n    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px;\n    padding: 7px 2px; border-radius: 9px; font-size: 10.5px; font-weight: 520;\n    color: #ECEEF2; transition: background .12s; white-space: nowrap;\n  }\n  .tb-wx-pop-btn:hover:not(:disabled),\n  .tb-wx-pop-btn:active:not(:disabled) { background: rgba(255, 255, 255, 0.12); }\n  .tb-wx-pop-btn:disabled { opacity: 0.38; cursor: not-allowed; }\n\n  /* Multi-select bar */\n  .tb-multi-strip {\n    margin: 8px 12px 0; padding: 7px 12px; border-radius: 11px;\n    background: var(--tb-accent-soft); color: var(--tb-ink-dev);\n    display: flex; align-items: center; justify-content: space-between; gap: 8px;\n    font-size: 12px; font-weight: 600; flex: 0 0 auto;\n  }\n  .tb-multi-bar {\n    border-top: 1px solid var(--tb-border); background: var(--tb-glass);\n    backdrop-filter: saturate(160%) blur(16px); -webkit-backdrop-filter: saturate(160%) blur(16px);\n    padding: 10px 12px calc(12px + env(safe-area-inset-bottom, 0px));\n    display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; flex: 0 0 auto;\n  }\n  .tb-multi-act {\n    padding: 9px 6px; border-radius: 12px;\n    background: var(--tb-surface); border: 1px solid var(--tb-border);\n    display: flex; flex-direction: column; align-items: center; gap: 4px;\n    font-size: 11.5px; font-weight: 560; color: var(--tb-ink);\n    transition: background .12s, transform .12s;\n  }\n  .tb-multi-act:active:not(:disabled) { transform: scale(0.97); background: var(--tb-hover); }\n  .tb-multi-act:disabled { opacity: 0.42; }\n  .tb-mention-inline { color: var(--tb-ink-dev); font-weight: 600; }\n  .tb-msg-sum { font-weight: 620; color: var(--tb-ink); margin-bottom: 3px; font-size: 13px; line-height: 1.44; }\n  .tb-msg-detail {\n    color: var(--tb-ink-2); font-size: 12.5px; line-height: 1.54;\n    white-space: pre-wrap; word-break: break-word; overflow: hidden; position: relative;\n    transition: max-height .26s cubic-bezier(0.22, 1, 0.36, 1);\n  }\n  .tb-msg-detail.clamped::after {\n    content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 34px;\n    background: var(--tb-fade-other); pointer-events: none;\n    transition: opacity .22s ease-out;\n  }\n  .tb-msg.me .tb-msg-detail.clamped::after { background: var(--tb-fade-me); }\n  .tb-bubble-foot {\n    margin-top: 5px; display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap;\n  }\n  .tb-expand-link {\n    display: inline-flex; align-items: center; gap: 3px;\n    font-size: 11.5px; font-weight: 600; color: var(--tb-ink-dev); padding: 2px 0;\n  }\n  .tb-expand-link:active { opacity: 0.7; }\n  .tb-tts-btn {\n    display: inline-flex; align-items: center; gap: 4px;\n    height: 22px; padding: 0 7px; border-radius: 999px;\n    font-size: 11px; color: var(--tb-muted);\n    background: var(--tb-subtle); border: 1px solid var(--tb-border);\n    margin-left: auto;\n  }\n  .tb-tts-btn.is-speaking {\n    color: var(--tb-ink-dev); background: var(--tb-soft-dev); border-color: transparent;\n  }\n\n  /* Generic Schema-Driven Runner toggle row */\n  .tb-runner-toggle {\n    display: flex; align-items: center; justify-content: space-between; gap: 8px;\n    padding: 7px 10px; border-radius: 9px; border: 1px solid var(--tb-border);\n    background: var(--tb-surface); font-size: 12.5px;\n  }\n\n  /* WeChat Voice Input Bar & Overlay */\n  .tb-voice-hold-btn {\n    flex: 1 1 auto; height: 38px; border-radius: 8px;\n    border: none; background: var(--tb-surface);\n    color: var(--tb-ink); font-size: 14px; font-weight: 560;\n    user-select: none; touch-action: none;\n    display: grid; place-items: center;\n    transition: background .12s, transform .1s;\n  }\n  .tb-voice-hold-btn.is-holding { background: var(--tb-subtle); transform: scale(0.985); }\n  .tb-voice-overlay {\n    position: absolute; inset: 0; z-index: 68;\n    background: rgba(15, 18, 26, 0.80);\n    backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);\n    display: flex; flex-direction: column; justify-content: flex-end; align-items: center;\n    padding: 20px 18px calc(26px + env(safe-area-inset-bottom, 0px));\n    color: #F3F4F6; animation: tbScrimFade .14s ease-out;\n    pointer-events: none;\n  }\n  .tb-voice-bubble {\n    width: 100%; max-width: 310px; min-height: 92px; padding: 14px 16px;\n    border-radius: 18px; background: #14B8A6; color: #062825;\n    display: flex; flex-direction: column; justify-content: space-between; gap: 10px;\n    margin-bottom: 34px; transition: background .15s, color .15s;\n  }\n  .tb-voice-overlay.zone-cancel .tb-voice-bubble { background: #F43F5E; color: #FFFFFF; }\n  .tb-voice-overlay.zone-text .tb-voice-bubble   { background: #F3F4F6; color: #181A20; }\n  .tb-voice-live-txt { font-size: 14px; font-weight: 560; line-height: 1.48; min-height: 40px; }\n  .tb-voice-wave { display: flex; align-items: center; justify-content: center; gap: 4px; height: 22px; }\n  .tb-voice-wave i {\n    display: block; width: 4px; height: 10px; border-radius: 4px; background: currentColor; opacity: 0.85;\n    animation: tbVoiceBar .85s ease-in-out infinite alternate;\n  }\n  .tb-voice-wave i:nth-child(2) { animation-delay: .12s; height: 16px; }\n  .tb-voice-wave i:nth-child(3) { animation-delay: .24s; height: 20px; }\n  .tb-voice-wave i:nth-child(4) { animation-delay: .36s; height: 14px; }\n  .tb-voice-wave i:nth-child(5) { animation-delay: .18s; height: 11px; }\n  @keyframes tbVoiceBar { 0% { transform: scaleY(0.45); } 100% { transform: scaleY(1.15); } }\n  .tb-voice-zones { width: 100%; display: flex; align-items: center; justify-content: space-between; padding: 0 20px; margin-bottom: 22px; }\n  .tb-voice-zone {\n    width: 62px; height: 62px; border-radius: 50%;\n    background: rgba(255, 255, 255, 0.14); color: #F3F4F6;\n    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px;\n    font-size: 11px; font-weight: 560; transition: transform .15s, background .15s, color .15s;\n  }\n  .tb-voice-zone strong { font-size: 18px; line-height: 1; }\n  .tb-voice-overlay.zone-cancel .tb-voice-zone.is-cancel { transform: scale(1.14); background: #F43F5E; color: #FFFFFF; }\n  .tb-voice-overlay.zone-text .tb-voice-zone.is-text     { transform: scale(1.14); background: #F3F4F6; color: #181A20; }\n  .tb-voice-hint { font-size: 12.5px; color: rgba(243, 244, 246, 0.88); font-weight: 540; }\n\n  .tb-composer-wrap {\n    position: relative;\n    border-top: 1px solid var(--tb-border); background: var(--tb-composer-bg);\n    padding: 8px 10px calc(10px + env(safe-area-inset-bottom, 0px));\n    display: flex; flex-direction: column; gap: 6px; flex: 0 0 auto;\n  }\n  .tb-quote-draft {\n    display: flex; align-items: center; justify-content: space-between; gap: 8px;\n    padding: 5px 10px; border-radius: 9px;\n    background: var(--tb-subtle); border: none;\n    font-size: 11.5px; color: var(--tb-muted);\n    animation: tbSpringIn .14s cubic-bezier(0.22, 1, 0.36, 1);\n  }\n  .tb-quote-draft-txt { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }\n  .tb-quote-draft-txt strong { color: var(--tb-ink-2); font-weight: 580; }\n  .tb-quote-draft-x { width: 18px; height: 18px; border-radius: 50%; display: grid; place-items: center; color: var(--tb-muted); flex: 0 0 auto; font-size: 13px; }\n  .tb-quote-draft-x:hover { background: var(--tb-hover); color: var(--tb-ink); }\n  .tb-mention-pop {\n    position: absolute; left: 12px; right: 12px; bottom: calc(100% + 6px); z-index: 38;\n    padding: 7px; border-radius: 15px;\n    background: var(--tb-bg); border: 1px solid var(--tb-border-strong);\n    box-shadow: var(--tb-shadow-pop);\n    display: flex; flex-direction: column; gap: 3px;\n    animation: tbModalPop .16s cubic-bezier(0.22, 1, 0.36, 1);\n  }\n  .tb-mention-pop-title { font-size: 11px; color: var(--tb-muted); padding: 3px 8px 4px; font-weight: 560; }\n  .tb-mention-opt {\n    width: 100%; text-align: left; padding: 8px 9px; border-radius: 10px;\n    display: flex; align-items: center; gap: 9px; transition: background .12s;\n  }\n  .tb-mention-opt:hover { background: var(--tb-hover); }\n  .tb-mention-opt.active { background: var(--tb-accent-soft); }\n  .tb-mention-opt-main { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 1px; }\n  .tb-mention-opt-name { font-size: 13px; font-weight: 600; color: var(--tb-ink); }\n  .tb-mention-opt-role { font-size: 11px; color: var(--tb-muted); }\n  .tb-composer { display: flex; align-items: center; gap: 7px; }\n  .tb-composer .tb-comp-send { display: none; }\n  .tb-composer.has-text .tb-comp-plus { display: none; }\n  .tb-composer.has-text .tb-comp-send { display: inline-flex; }\n  .tb-room-input {\n    flex: 1 1 auto; height: 38px; border-radius: 8px;\n    border: none; padding: 0 12px;\n    background: var(--tb-surface); font-size: 13.5px; color: var(--tb-ink);\n    transition: box-shadow .16s;\n  }\n  .tb-room-input:focus { outline: none; box-shadow: 0 0 0 2px var(--tb-accent-glow); }\n  .tb-icon-round {\n    width: 34px; height: 34px; border-radius: 50%; flex: 0 0 auto;\n    display: grid; place-items: center; color: var(--tb-ink-2);\n    background: transparent; border: none;\n    transition: transform .14s, background .14s, color .14s;\n  }\n  .tb-icon-round:active { transform: scale(0.92); background: var(--tb-hover); }\n  .tb-send-round {\n    height: 34px; padding: 0 12px; border-radius: 7px; flex: 0 0 auto;\n    display: inline-flex; align-items: center; justify-content: center;\n    background: var(--tb-accent); color: var(--tb-accent-ink);\n    font-size: 12.5px; font-weight: 600; white-space: nowrap;\n    transition: transform .14s, background .14s;\n  }\n  .tb-send-round:hover { background: var(--tb-accent-hover); }\n  .tb-send-round:active { transform: scale(0.95); }\n\n  /* Mobile Todo & Nodes Directory */\n  .tb-m-empty-card {\n    margin: 0 12px; padding: 18px 16px; border-radius: 15px;\n    background: var(--tb-surface); border: 1px solid var(--tb-border);\n    display: flex; align-items: center; gap: 12px;\n  }\n  .tb-m-node-wrap { border-bottom: 1px solid var(--tb-border); }\n  .tb-m-node-wrap:last-child { border-bottom: none; }\n  .tb-m-node-row { display: flex; align-items: center; gap: 10px; padding: 11px 13px; }\n  .tb-m-node-trigger { flex: 1 1 auto; min-width: 0; text-align: left; display: flex; align-items: center; gap: 10px; }\n  .tb-m-node-extra {\n    padding: 0 13px 12px 54px; display: flex; flex-direction: column; gap: 8px;\n    animation: tbSpringIn .18s cubic-bezier(0.22, 1, 0.36, 1);\n  }\n\n  /* Mobile Collapsible Sections & Native Settings Rows (v17) */\n  .tb-m-sec-head {\n    display: flex; align-items: center; justify-content: space-between; gap: 8px;\n    width: 100%; padding: 14px 16px 7px;\n    font-size: 12px; font-weight: 600; color: var(--tb-muted);\n    text-align: left; letter-spacing: 0.01em;\n  }\n  .tb-m-sec-head:active { opacity: 0.7; }\n  .tb-m-sec-l { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }\n  .tb-m-sec-r { display: inline-flex; align-items: center; gap: 5px; font-variant-numeric: tabular-nums; flex: 0 0 auto; font-weight: 520; }\n  .tb-m-sec-chev { display: inline-grid; place-items: center; color: var(--tb-muted); width: 12px; height: 12px; transition: transform .16s cubic-bezier(0.22, 1, 0.36, 1); }\n  .tb-m-sec { transition: background .16s, box-shadow .16s; border-radius: 14px; }\n  .tb-m-sec.m-drop-allow { background: var(--tb-accent-soft); box-shadow: inset 0 0 0 1.5px var(--tb-accent); }\n  .tb-m-sec.m-drop-allow .tb-m-sec-r { color: var(--tb-ink-dev); font-weight: 620; }\n  .tb-m-sec.m-drop-blocked { background: var(--tb-soft-danger); box-shadow: inset 0 0 0 1.5px var(--tb-c-danger); }\n  .tb-m-sec.m-drop-blocked .tb-m-sec-r { color: var(--tb-ink-danger); font-weight: 620; }\n  .tb-m-sec-body { display: flex; flex-direction: column; gap: 9px; animation: tbSpringIn .2s cubic-bezier(0.22, 1, 0.36, 1); }\n  .tb-m-sec-body.is-cards { padding: 2px 14px 8px; }\n  .tb-m-task-card.is-origin { opacity: 0.28; transform: scale(0.97); }\n  .tb-m-drag-clone {\n    position: fixed; z-index: 125; pointer-events: none; margin: 0 !important;\n    border: 1.5px solid var(--tb-accent) !important; background: var(--tb-surface) !important;\n    box-shadow: var(--tb-deck-shadow-drag) !important;\n    transform-origin: center center; will-change: transform;\n  }\n  .tb-m-drag-clone.is-blocked { border-color: var(--tb-c-danger) !important; }\n  .tb-m-drag-clone.is-returning { transition: transform .18s cubic-bezier(0.22, 1, 0.36, 1) !important; }\n\n  /* v13: Full-page Real DSH Session Timeline (1-tap from AI avatar, zero popup hops) */\n  .tb-sess-page { padding: 10px 12px 18px; display: flex; flex-direction: column; gap: 11px; }\n  .tb-sess-meta {\n    padding: 10px 12px; border-radius: 12px;\n    background: var(--tb-surface); border: 1px solid var(--tb-border);\n    display: flex; flex-direction: column; gap: 5px; font-size: 12px; color: var(--tb-ink-2);\n  }\n  .tb-sess-meta-line { display: flex; align-items: center; justify-content: space-between; gap: 8px; }\n  .tb-sess-meta-path { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; color: var(--tb-muted); word-break: break-all; }\n  .tb-sess-timeline { display: flex; flex-direction: column; gap: 0; padding-left: 10px; border-left: 2px solid var(--tb-border-strong); margin-left: 7px; }\n  .tb-sess-step { position: relative; padding: 0 0 12px 14px; display: flex; flex-direction: column; gap: 5px; }\n  .tb-sess-step::before {\n    content: ""; position: absolute; left: -6px; top: 4px; width: 10px; height: 10px;\n    border-radius: 50%; background: var(--tb-surface); border: 2px solid var(--tb-accent);\n  }\n  .tb-sess-step.is-ok::before { border-color: var(--tb-c-test); background: var(--tb-c-test); }\n  .tb-sess-step-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 12.5px; font-weight: 600; color: var(--tb-ink); }\n  .tb-sess-step-tag { font-size: 10.5px; color: var(--tb-muted); font-weight: 500; }\n  .tb-sess-step-txt { font-size: 12.5px; color: var(--tb-ink-2); line-height: 1.5; }\n  .tb-sess-step-code {\n    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;\n    font-size: 11px; line-height: 1.48; padding: 8px 10px; border-radius: 9px;\n    background: var(--tb-subtle); color: var(--tb-ink-2); border: 1px solid var(--tb-border);\n    white-space: pre-wrap; word-break: break-word; margin: 0;\n  }\n  .tb-m-setting-val { font-size: 12.5px; color: var(--tb-muted); white-space: nowrap; }\n  .tb-m-setting-val.is-ok   { color: var(--tb-ink-test); font-weight: 560; }\n  .tb-m-setting-val.is-warn { color: var(--tb-ink-warn); font-weight: 560; }\n  .tb-m-pref-row {\n    width: 100%; text-align: left; display: flex; align-items: center; justify-content: space-between; gap: 10px;\n    padding: 12px 13px; border-radius: 12px; border: 1px solid var(--tb-border);\n    background: var(--tb-surface); transition: border-color .14s, background .14s;\n  }\n  .tb-m-pref-row.picked { border-color: var(--tb-accent); background: var(--tb-accent-soft); }\n  .tb-m-pref-check { font-size: 14px; font-weight: 700; color: var(--tb-ink-dev); }\n\n  /* Mobile Cold-Start */\n  .tb-m-onboard { padding: 14px 12px 20px; display: flex; flex-direction: column; gap: 12px; animation: tbSpringIn .24s cubic-bezier(0.22, 1, 0.36, 1); }\n  .tb-m-onboard h2 { margin: 0 0 3px; font-size: 19px; font-weight: 660; letter-spacing: -0.015em; }\n  .tb-m-onboard p  { margin: 0; font-size: 12.5px; color: var(--tb-muted); line-height: 1.5; }\n\n  /* In-frame mobile sheet (Apple Grabber + full-parity bottom sheets) */\n  .tb-sheet-wrap {\n    position: absolute; inset: 0; background: var(--tb-scrim);\n    display: flex; flex-direction: column; justify-content: flex-end; z-index: 40;\n    animation: tbScrimFade .18s ease-out;\n  }\n  .tb-sheet {\n    max-height: 89%; background: var(--tb-bg);\n    border-top-left-radius: 20px; border-top-right-radius: 20px;\n    border-top: 1px solid var(--tb-border-strong);\n    box-shadow: 0 -10px 36px rgba(15, 23, 42, 0.18);\n    display: flex; flex-direction: column; overflow: hidden;\n    animation: tbSheetUp .26s cubic-bezier(0.22, 1, 0.36, 1);\n  }\n  .tb-sheet.is-dragging { animation: none !important; transition: none !important; will-change: transform; }\n  .tb-sheet.is-snapping { animation: none !important; transition: transform .22s cubic-bezier(0.22, 1, 0.36, 1) !important; }\n  .tb-sheet-grab {\n    padding: 9px 0 5px; display: flex; justify-content: center; flex: 0 0 auto;\n    cursor: grab; touch-action: none;\n  }\n  .tb-sheet-grab:active { cursor: grabbing; }\n  .tb-sheet-handle {\n    width: 36px; height: 4px; border-radius: 999px;\n    background: var(--tb-border-dash);\n  }\n  .tb-sheet-head {\n    padding: 5px 15px 12px; border-bottom: 1px solid var(--tb-border);\n    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex: 0 0 auto;\n    touch-action: none;\n  }\n  .tb-sheet-title { font-size: 15px; font-weight: 640; color: var(--tb-ink); line-height: 1.35; }\n  .tb-sheet-body {\n    padding: 13px 15px calc(18px + env(safe-area-inset-bottom, 0px));\n    overflow-y: auto; overflow-x: hidden; display: flex; flex-direction: column; gap: 11px;\n    -webkit-overflow-scrolling: touch;\n  }\n  .tb-approach-pick {\n    width: 16px; height: 16px; border-radius: 50%; flex: 0 0 auto;\n    border: 1.6px solid var(--tb-border-dash); display: inline-grid; place-items: center;\n  }\n  .tb-approach.picked .tb-approach-pick { border-color: var(--tb-accent); background: var(--tb-accent); color: var(--tb-accent-ink); }\n\n  /* Effects & Toast (Desktop viewport-fixed; Mobile inside phone frame!) */\n  .tb-celebrate { position: fixed; inset: 0; pointer-events: none; z-index: 130; display: grid; place-items: center; }\n  .tb-phone .tb-celebrate { position: absolute; z-index: 90; }\n  .tb-celebrate-badge { width: 64px; height: 64px; border-radius: 50%; background: var(--tb-surface); border: 1px solid var(--tb-c-test); box-shadow: var(--tb-shadow-pop); display: grid; place-items: center; color: var(--tb-ink-test); position: relative; animation: tbModalPop .26s cubic-bezier(0.34, 1.36, 0.64, 1); }\n  .tb-spark { position: absolute; left: 50%; top: 50%; width: 5px; height: 5px; border-radius: 50%; margin: -2.5px 0 0 -2.5px; background: var(--tb-c-test); opacity: 0; animation: tbSparkFly .52s cubic-bezier(0.22, 1, 0.36, 1) forwards; }\n  .tb-spark.alt { background: var(--tb-c-dev); }\n  .tb-fly-ghost { position: fixed; z-index: 125; pointer-events: none; padding: 9px 13px; border-radius: 11px; background: var(--tb-surface); border: 1px solid var(--tb-accent); box-shadow: var(--tb-shadow-pop); font-size: 12.5px; font-weight: 580; max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; transition: transform .32s cubic-bezier(0.22, 1, 0.36, 1), opacity .32s ease-out; }\n  .tb-toast { position: fixed; left: 50%; bottom: 22px; transform: translateX(-50%); z-index: 140; pointer-events: none; padding: 8px 14px; border-radius: 999px; background: var(--tb-ink); color: var(--tb-bg); font-size: 12px; font-weight: 550; box-shadow: var(--tb-shadow-pop); animation: tbToastIn .2s cubic-bezier(0.22, 1, 0.36, 1); max-width: 90vw; text-align: center; }\n  .tb-phone .tb-toast { position: absolute; top: auto; bottom: calc(74px + env(safe-area-inset-bottom, 0px)); max-width: calc(100% - 28px); z-index: 95; }\n\n  /* Reduced motion & background tab power saving */\n  .tb-root.reduced-motion *, .tb-root.reduced-motion *::before, .tb-root.reduced-motion *::after,\n  .tb-root.page-hidden .tb-dot-pulse, .tb-root.page-hidden .tb-dot-pulse::after, .tb-root.page-hidden .tb-mini-bar > i::after {\n    animation-play-state: paused !important;\n  }\n  .tb-root.reduced-motion *, .tb-root.reduced-motion *::before, .tb-root.reduced-motion *::after {\n    animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important;\n  }\n  @media (prefers-reduced-motion: reduce) {\n    .tb-root *, .tb-root *::before, .tb-root *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; }\n  }\n\n  /* Real Attachment Uploader & Thumbnail Gallery */\n  .tb-att-uploader { display: flex; flex-direction: column; gap: 7px; }\n  .tb-att-uploader.is-compact { gap: 5px; }\n  .tb-att-bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }\n  .tb-btn-file.is-disabled { opacity: 0.48; pointer-events: none; }\n  .tb-att-err {\n    display: flex; align-items: center; justify-content: space-between; gap: 8px;\n    padding: 6px 9px; border-radius: 8px; font-size: 11.5px; line-height: 1.4;\n    background: var(--tb-soft-danger); color: var(--tb-ink-danger);\n    border: 1px solid var(--tb-border);\n  }\n  .tb-att-err-x { width: 18px; height: 18px; border-radius: 50%; flex: 0 0 auto; display: grid; place-items: center; font-size: 13px; color: inherit; }\n  .tb-att-gallery { display: flex; flex-wrap: wrap; gap: 7px; align-items: center; }\n  .tb-att-item { position: relative; display: inline-flex; align-items: center; }\n  .tb-att-thumb-link {\n    display: block; width: 64px; height: 64px; border-radius: 9px; overflow: hidden;\n    border: 1px solid var(--tb-border-strong); background: var(--tb-subtle);\n  }\n  .tb-att-thumb { width: 100%; height: 100%; object-fit: cover; display: block; }\n  .tb-att-file-link {\n    display: inline-flex; align-items: center; gap: 6px; padding: 4px 9px; border-radius: 8px;\n    border: 1px solid var(--tb-border-strong); background: var(--tb-surface); color: var(--tb-ink-2);\n    font-size: 11.5px; text-decoration: none; max-width: 210px;\n  }\n  .tb-att-file-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n  .tb-att-file-sz { font-size: 10.5px; color: var(--tb-muted); flex: 0 0 auto; }\n  .tb-att-rm {\n    position: absolute; top: -5px; right: -5px; width: 17px; height: 17px; border-radius: 50%;\n    background: var(--tb-ink); color: var(--tb-bg); font-size: 11px; line-height: 1;\n    display: grid; place-items: center; border: 1px solid var(--tb-surface);\n  }\n';
 
 // src/client/style-injector.ts
 var STYLE_ELEMENT_ID = "dsh-task-board-styles-v20";
@@ -4857,7 +5074,8 @@ var refCount = 0;
 function getCombinedStyles() {
   return `${styles_base_default}
 ${styles_desktop_default}
-${styles_mobile_default}`;
+${styles_mobile_base_default}
+${styles_mobile_task_default}`;
 }
 function mountTaskBoardStyles() {
   if (typeof document === "undefined") return () => {
@@ -4886,10 +5104,10 @@ function mountTaskBoardStyles() {
 var name = "dsh-task-board-client";
 function TaskBoardNavIcon(props) {
   const size = typeof props.size === "number" ? props.size : 18;
-  return import_react14.default.createElement(IconBoard, { size });
+  return import_react17.default.createElement(IconBoard, { size });
 }
 function TaskBoardMainSlot(props) {
-  return import_react14.default.createElement(TaskBoardApp, { onJumpToDshSession: props.onJumpToDshSession });
+  return import_react17.default.createElement(TaskBoardApp, { onJumpToDshSession: props.onJumpToDshSession });
 }
 function mountSlots(slots, onJumpToDshSession) {
   const registerFn = slots?.register;

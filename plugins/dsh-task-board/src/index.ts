@@ -17,9 +17,11 @@ import {
 } from './dsh-model-discovery.js'
 import {
   DshSessionOrchestrator,
+  type DshFileUploadsLike,
   type DshSessionControllerLike,
   type DshWorkspaceRegistryLike,
 } from './dsh-session-orchestrator.js'
+import type { DshAttachmentsLike } from './http-routes-attachments.js'
 import {
   admitControlRequest,
   admitOwnerRequest,
@@ -35,6 +37,13 @@ import { reclaimPendingCleanups } from './preflight-merge.js'
 import { PreviewManager } from './preview-manager.js'
 import { createPreviewSandboxMiddleware, type WebServerRequestMiddleware } from './preview-sandbox-proxy.js'
 import { TaskBoardEventBus } from './sse-bus.js'
+import {
+  createApprovalLedger,
+  createEstopStore,
+  type SqliteApprovalLedger,
+  type SqliteEstopStore,
+} from './store-approvals.js'
+import { cleanupExpiredStagedAttachments } from './store-attachments.js'
 import { TaskBoardStore } from './store.js'
 
 export interface TaskBoardPluginConfig {
@@ -69,18 +78,24 @@ export interface TaskBoardServiceHandle {
   readonly harnessPool: HarnessPool
   readonly outboxWorker: MemoryOutboxWorker
   readonly previewManager: PreviewManager
+  readonly approvalLedger: SqliteApprovalLedger
+  readonly estopStore: SqliteEstopStore
   readonly apiPrefix: string
   getOrchestrator?: () => DshSessionOrchestrator | null
 }
 
 export interface DshCordisContext {
   taskBoard?: TaskBoardServiceHandle
+  approvalLedger?: SqliteApprovalLedger
+  estopStore?: SqliteEstopStore
   connection?: DshConnectionLike
   webServer?: DshWebServerLike
   llm?: DshLlmLike
   agentDefaultModel?: DshAgentDefaultModelLike
   sessionController?: DshSessionControllerLike
   workspaceRegistry?: DshWorkspaceRegistryLike
+  fileUploads?: DshFileUploadsLike
+  attachments?: DshAttachmentsLike
   get?: (name: string) => unknown
   logger?: ((scope?: string) => DshLoggerLike) | DshLoggerLike
   provide?: (name: string, value: unknown) => void
@@ -125,11 +140,28 @@ export function apply(ctx: DshCordisContext, config: TaskBoardPluginConfig = {})
     idleTimeoutMs: config.previewIdleTimeoutMs,
     enableDesktopSubdomain: config.enableDesktopSubdomain,
   })
+  const approvalLedger = createApprovalLedger(store)
+  const estopStore = createEstopStore(store)
   const loggerObj: DshLoggerLike | undefined =
     typeof ctx.logger === 'function' ? ctx.logger('dsh-task-board') : ctx.logger
 
+  // Invariant A4: recover any orphan executing approvals to terminal 'uncertain' + latch E-Stop on startup
+  try {
+    const recovered = approvalLedger.recoverOrphanExecutions()
+    if (recovered.length > 0) {
+      loggerObj?.warn?.(
+        `dsh-task-board: recovered ${recovered.length} orphan executing approval(s) to terminal uncertain state`,
+      )
+    }
+  } catch (err) {
+    loggerObj?.error?.('dsh-task-board: startup approval recovery failed:', err)
+  }
+
   let activeModelDiscovery: DshModelDiscovery | null = null
   let activeOrchestrator: DshSessionOrchestrator | null = null
+  let activeFileUploads: DshFileUploadsLike | undefined
+  let activeAttachmentsSvc: DshAttachmentsLike | undefined
+  let attachmentPruneTimer: ReturnType<typeof setInterval> | null = null
 
   const service: TaskBoardServiceHandle = {
     store,
@@ -137,6 +169,8 @@ export function apply(ctx: DshCordisContext, config: TaskBoardPluginConfig = {})
     harnessPool,
     outboxWorker,
     previewManager,
+    approvalLedger,
+    estopStore,
     apiPrefix,
     getOrchestrator: () => activeOrchestrator,
   }
@@ -145,11 +179,20 @@ export function apply(ctx: DshCordisContext, config: TaskBoardPluginConfig = {})
     harnessPool.start()
     outboxWorker.start(bus)
     previewManager.start()
+    attachmentPruneTimer = setInterval(() => {
+      try {
+        cleanupExpiredStagedAttachments(store, { dshHome: config.dshHome })
+      } catch {
+        // Non-fatal periodic cleanup
+      }
+    }, 60 * 60 * 1000)
+    attachmentPruneTimer.unref?.()
     if (config.reclaimOnStart !== false) {
       void previewManager.reclaimOrphanPreviews().catch(() => {})
       setImmediate(() => {
         try {
           reclaimPendingCleanups(store, { dshHome: config.dshHome })
+          cleanupExpiredStagedAttachments(store, { dshHome: config.dshHome })
         } catch {
           // Non-fatal on startup
         }
@@ -158,12 +201,20 @@ export function apply(ctx: DshCordisContext, config: TaskBoardPluginConfig = {})
   }
 
   if (typeof ctx.provide === 'function') {
+    ctx.provide('approvalLedger', approvalLedger)
+    ctx.provide('estopStore', estopStore)
     ctx.provide('taskBoard', service)
   } else {
+    ctx.approvalLedger = approvalLedger
+    ctx.estopStore = estopStore
     ctx.taskBoard = service
   }
 
   ctx.effect?.(() => () => {
+    if (attachmentPruneTimer) {
+      clearInterval(attachmentPruneTimer)
+      attachmentPruneTimer = null
+    }
     activeOrchestrator?.stop()
     activeOrchestrator = null
     activeModelDiscovery?.stopHeartbeat()
@@ -173,6 +224,30 @@ export function apply(ctx: DshCordisContext, config: TaskBoardPluginConfig = {})
     void previewManager.stop()
     bus.disposeAll()
     store.close()
+  })
+
+  // Lazily inject optional DSH 0.4.x fileUploads & attachments services
+  ctx.inject(['fileUploads'], (fuCtx) => {
+    try {
+      const svc = (fuCtx.get?.('fileUploads') ?? fuCtx.fileUploads) as DshFileUploadsLike | undefined
+      if (svc) activeFileUploads = svc
+      fuCtx.effect?.(() => () => {
+        if (activeFileUploads === svc) activeFileUploads = undefined
+      })
+    } catch {
+      // Optional service unavailable
+    }
+  })
+  ctx.inject(['attachments'], (attCtx) => {
+    try {
+      const svc = (attCtx.get?.('attachments') ?? attCtx.attachments) as DshAttachmentsLike | undefined
+      if (svc) activeAttachmentsSvc = svc
+      attCtx.effect?.(() => () => {
+        if (activeAttachmentsSvc === svc) activeAttachmentsSvc = undefined
+      })
+    } catch {
+      // Optional service unavailable
+    }
   })
 
   if (config.enableAutoOrchestrator !== false) {
@@ -254,6 +329,7 @@ export function apply(ctx: DshCordisContext, config: TaskBoardPluginConfig = {})
           previewManager,
           sessionController: sc,
           workspaceRegistry: wsReg,
+          getFileUploads: () => activeFileUploads ?? resolveService<DshFileUploadsLike>(scCtx, 'fileUploads'),
           getModelDiscovery: () => activeModelDiscovery,
           dshHome: config.dshHome,
           turnTimeoutMs: config.orchestratorTurnTimeoutMs,
@@ -307,6 +383,7 @@ export function apply(ctx: DshCordisContext, config: TaskBoardPluginConfig = {})
       apiPrefix,
       agentToken,
       allowAgentToken: !isLanHost,
+      getAttachmentsService: () => activeAttachmentsSvc,
       getOrchestrator: () => activeOrchestrator,
     })
     const localAgentHandler = isLanHost
@@ -322,6 +399,7 @@ export function apply(ctx: DshCordisContext, config: TaskBoardPluginConfig = {})
           apiPrefix,
           agentToken,
           allowAgentToken: true,
+          getAttachmentsService: () => activeAttachmentsSvc,
           getOrchestrator: () => activeOrchestrator,
         })
       : handler
@@ -464,237 +542,99 @@ export function apply(ctx: DshCordisContext, config: TaskBoardPluginConfig = {})
   })
 }
 
+export { admitControlRequest, admitOwnerRequest, createTaskBoardHttpHandler, isOwnerPeer, normalizeApiPrefix, safeDecodeParam }
 export {
-  admitControlRequest,
-  admitOwnerRequest,
-  createTaskBoardHttpHandler,
-  isOwnerPeer,
-  normalizeApiPrefix,
-  safeDecodeParam,
-}
-export {
-  AGENT_TOKEN_HEADER,
-  assertLoopbackUrl,
-  createAgentToken,
-  createLocalAgentMiddleware,
-  isAgentTokenRouteAllowed,
-  isLoopbackHostname,
-  isSameMachineRequest,
-  readRuntimeInfo,
-  removeRuntimeInfoIfOwned,
-  resolveBaseUrlFromRuntime,
-  resolveRuntimeInfoPath,
-  verifyAgentTokenHeader,
-  writeRuntimeInfo,
-  type AgentRuntimeInfo,
+  AGENT_TOKEN_HEADER, assertLoopbackUrl, createAgentToken, createLocalAgentMiddleware,
+  isAgentTokenRouteAllowed, isLoopbackHostname, isSameMachineRequest, readRuntimeInfo,
+  removeRuntimeInfoIfOwned, resolveBaseUrlFromRuntime, resolveRuntimeInfoPath,
+  verifyAgentTokenHeader, writeRuntimeInfo, type AgentRuntimeInfo,
 } from './agent-bridge-auth.js'
+export { HarnessPool, type HarnessPoolOptions, type NodeCheckResult, type NodeProbeOutcome } from './harness-pool.js'
 export {
-  HarnessPool,
-  type HarnessPoolOptions,
-  type NodeCheckResult,
-  type NodeProbeOutcome,
-} from './harness-pool.js'
-export {
-  buildBlindReviewPacket,
-  computeFrozenContractsHash,
-  computeWorktreeArtifactHash,
-  evaluateCircuitBreaker,
-  evaluatePathPolicy,
-  evaluateTestBaseline,
-  hashFailureFingerprint,
-  normalizeFailureFingerprint,
-  runMechanicalGate,
-  scanAntiCheatAddedLines,
-  scanUntrackedFilesAntiCheat,
-  type CircuitBreakerState,
-  type EvaluatePathPolicyOptions,
-  type MechanicalGateEvaluationInput,
+  buildBlindReviewPacket, computeFrozenContractsHash, computeWorktreeArtifactHash,
+  evaluateCircuitBreaker, evaluatePathPolicy, evaluateTestBaseline, hashFailureFingerprint,
+  normalizeFailureFingerprint, runMechanicalGate, scanAntiCheatAddedLines, scanUntrackedFilesAntiCheat,
+  type CircuitBreakerState, type EvaluatePathPolicyOptions, type MechanicalGateEvaluationInput,
   type MechanicalGateEvaluationResult,
 } from './mechanical-gate.js'
 export {
-  HttpMemoryArchiveTransport,
-  MemoryOutboxWorker,
-  buildTestFingerprintPayload,
-  hashContentSha256,
-  redactPayload,
-  redactSensitiveText,
-  type MemoryArchiveTransport,
-  type MemoryOutboxWorkerOptions,
-  type MemoryTransportResult,
-  type OutboxFlushReport,
+  HttpMemoryArchiveTransport, MemoryOutboxWorker, buildTestFingerprintPayload, hashContentSha256,
+  redactPayload, redactSensitiveText, type MemoryArchiveTransport, type MemoryOutboxWorkerOptions,
+  type MemoryTransportResult, type OutboxFlushReport,
 } from './memory-outbox-worker.js'
 export {
-  allowedPathsOverlap,
-  assertSubstepAllowedForProject,
-  assertValidGitRef,
-  bindProjectDirectory,
-  captureDirectorySnapshot,
-  countDirtyEntries,
-  diffDirectorySnapshots,
-  matchesAllowedPattern,
-  normalizeRepoRelPath,
-  parsePorcelainZ,
-  probeProjectDirectory,
-  readGitHeadSha,
-  resolveCanonicalPath,
-  runGit,
-  runGitAsync,
-  type DirectorySnapshot,
-  type DirectorySnapshotDiff,
+  allowedPathsOverlap, assertSubstepAllowedForProject, assertValidGitRef, bindProjectDirectory,
+  captureDirectorySnapshot, countDirtyEntries, diffDirectorySnapshots, matchesAllowedPattern,
+  normalizeRepoRelPath, parsePorcelainZ, probeProjectDirectory, readGitHeadSha, resolveCanonicalPath,
+  runGit, runGitAsync, type DirectorySnapshot, type DirectorySnapshotDiff,
 } from './project-binder.js'
 export { TaskBoardEventBus, formatSseFrame, parseEventCursor } from './sse-bus.js'
 export { TaskBoardStore, type TaskBoardStoreOptions } from './store.js'
 export {
-  DshModelDiscovery,
-  type DshAgentDefaultModelLike,
-  type DshLlmLike,
-  type DshModelDiscoveryOptions,
-  type ModelBinding,
+  DshModelDiscovery, type DshAgentDefaultModelLike, type DshLlmLike,
+  type DshModelDiscoveryOptions, type ModelBinding,
 } from './dsh-model-discovery.js'
 export {
-  DshSessionOrchestrator,
-  type DshSessionControllerLike,
-  type DshSessionOrchestratorOptions,
-  type DshWorkspaceRegistryLike,
-  type OrchestratorStatus,
+  DshSessionOrchestrator, type DshFileUploadsLike, type DshSessionControllerLike,
+  type DshSessionOrchestratorOptions, type DshWorkspaceRegistryLike, type OrchestratorStatus,
+  type PromptContentPart,
 } from './dsh-session-orchestrator.js'
+export * from './attachment-security.js'
+export * from './store-attachments.js'
+export { handleAttachmentRoute, type AttachmentRouteDeps, type DshAttachmentsLike } from './http-routes-attachments.js'
+export * from './store-approvals.js'
 export {
-  addSubstepDependency,
-  createSubstep,
-  deleteTaskWorktreeRecord,
-  enqueueFinalArchive,
-  getTaskWorktree,
-  listSubsteps,
-  markSubstepIntegrated,
-  recordTaskFailureAttempt,
-  resetTaskCircuitBreaker,
-  updateSubstepStatus,
-  updateTaskWorktreeHash,
-  upsertTaskWorktree,
+  addSubstepDependency, createSubstep, deleteTaskWorktreeRecord, enqueueFinalArchive,
+  getTaskWorktree, listSubsteps, markSubstepIntegrated, recordTaskFailureAttempt,
+  resetTaskCircuitBreaker, updateSubstepStatus, updateTaskWorktreeHash, upsertTaskWorktree,
   type TaskWorktreeRecord,
 } from './store-slice2.js'
 export {
-  TASK_BRANCH_PREFIX,
-  assertInsideOrEqualRoot,
-  assertInsideRoot,
-  assertOutsideRepo,
-  assertWorktreeAllowedPaths,
-  buildTaskBranchName,
-  collectWorktreeChangedPaths,
-  createSubstepWorktree,
-  createTaskWorktree,
-  detachNtfsJunctions,
-  removeTaskWorktree,
-  resolveTaskWorktreePath,
-  resolveWorktreesRoot,
-  sanitizePathSegment,
-  type AllowedPathsCheckResult,
-  type CreatedWorktreeResult,
-  type RemoveWorktreeResult,
+  TASK_BRANCH_PREFIX, assertInsideOrEqualRoot, assertInsideRoot, assertOutsideRepo,
+  assertWorktreeAllowedPaths, buildTaskBranchName, collectWorktreeChangedPaths,
+  createSubstepWorktree, createTaskWorktree, detachNtfsJunctions, removeTaskWorktree,
+  resolveTaskWorktreePath, resolveWorktreesRoot, sanitizePathSegment,
+  type AllowedPathsCheckResult, type CreatedWorktreeResult, type RemoveWorktreeResult,
 } from './worktree-manager.js'
+export { CURRENT_SCHEMA_VERSION, applyOwnerOnlyAcl, resolveDefaultDbPath, resolveWindowsUserSid } from './schema.js'
 export {
-  CURRENT_SCHEMA_VERSION,
-  applyOwnerOnlyAcl,
-  resolveDefaultDbPath,
-  resolveWindowsUserSid,
-} from './schema.js'
-export {
-  assertCanPause,
-  assertCanResume,
-  assertDistinctReviewSession,
-  assertLegalStageTransition,
-  assertSpecVersionFence,
-  assertSubstepWriteAllowed,
-  assertSubstepsJoinBarrier,
-  canTransitionStage,
-  detectPauseIntent,
-  isTaskActive,
-  normalizeTextHash,
+  assertCanPause, assertCanResume, assertDistinctReviewSession, assertLegalStageTransition,
+  assertSpecVersionFence, assertSubstepWriteAllowed, assertSubstepsJoinBarrier,
+  canTransitionStage, detectPauseIntent, isTaskActive, normalizeTextHash,
 } from './state-machine.js'
 export {
-  DEFAULT_IDLE_TIMEOUT_MS,
-  DEFAULT_MAX_ACTIVE_PREVIEWS,
-  PreviewManager,
-  hashCapToken,
-  verifyCapTokenHash,
-  type OrphanReclaimReport,
-  type PreviewManagerOptions,
-  type RegisterPreviewInput,
+  DEFAULT_IDLE_TIMEOUT_MS, DEFAULT_MAX_ACTIVE_PREVIEWS, PreviewManager, hashCapToken,
+  verifyCapTokenHash, type OrphanReclaimReport, type PreviewManagerOptions, type RegisterPreviewInput,
 } from './preview-manager.js'
 export {
-  buildForwardRequestHeaders,
-  buildSandboxSecurityHeaders,
-  createPreviewSandboxMiddleware,
-  filterUpstreamResponseHeaders,
-  rewriteUpstreamRedirectLocation,
-  sanitizeSandboxSubpath,
-  type SandboxSecurityHeaderOptions,
-  type WebServerRequestMiddleware,
+  buildForwardRequestHeaders, buildSandboxSecurityHeaders, createPreviewSandboxMiddleware,
+  filterUpstreamResponseHeaders, rewriteUpstreamRedirectLocation, sanitizeSandboxSubpath,
+  type SandboxSecurityHeaderOptions, type WebServerRequestMiddleware,
 } from './preview-sandbox-proxy.js'
 export {
-  buildSafeContentDisposition,
-  executeCliRunner,
-  getMimeType,
-  prepareShadowDshHome,
-  resolvePreviewAccessUrl,
-  resolvePreviewHomesRoot,
-  resolveSafeStaticFile,
-  validateAndBuildCliArgv,
-  validateCliPreviewCommand,
-  type SafeStaticFileResult,
+  buildSafeContentDisposition, executeCliRunner, getMimeType, prepareShadowDshHome,
+  resolvePreviewAccessUrl, resolvePreviewHomesRoot, resolveSafeStaticFile,
+  validateAndBuildCliArgv, validateCliPreviewCommand, type SafeStaticFileResult,
 } from './preview-deliverables.js'
 export {
-  batchQueryProcessStartTimes,
-  buildMinimalEnvWhitelist,
-  defaultProcessControlAdapter,
-  isLoopbackPortOpen,
-  isSameProcess,
-  killProcessTree,
-  queryProcessStartTimeMs,
-  resolveManagedNodeExecutable,
-  sanitizeBrowserEnv,
-  waitForPortReleased,
-  type KillProcessTreeResult,
-  type ManagedNodeResolution,
-  type MinimalEnvOptions,
+  batchQueryProcessStartTimes, buildMinimalEnvWhitelist, defaultProcessControlAdapter,
+  isLoopbackPortOpen, isSameProcess, killProcessTree, queryProcessStartTimeMs,
+  resolveManagedNodeExecutable, sanitizeBrowserEnv, waitForPortReleased,
+  type KillProcessTreeResult, type ManagedNodeResolution, type MinimalEnvOptions,
   type ProcessControlAdapter,
 } from './process-manager.js'
 export {
-  acquireRepoMergeLock,
-  assertPrPushAllowed,
-  finalizeTaskAndCleanup,
-  listPendingCleanups,
-  normalizeRepoLockKey,
-  reclaimPendingCleanups,
-  rehearseShadowMerge,
-  releaseRepoMergeLock,
-  resolveArchivesRoot,
-  runPreflightChecks,
-  submitTestingVerdict,
-  type FinalizeTaskInput,
-  type RehearseShadowMergeInput,
-  type RunPreflightInput,
-  type ShadowMergeCommandSpec,
+  acquireRepoMergeLock, assertPrPushAllowed, finalizeTaskAndCleanup, listPendingCleanups,
+  normalizeRepoLockKey, reclaimPendingCleanups, rehearseShadowMerge, releaseRepoMergeLock,
+  resolveArchivesRoot, runPreflightChecks, submitTestingVerdict, type FinalizeTaskInput,
+  type RehearseShadowMergeInput, type RunPreflightInput, type ShadowMergeCommandSpec,
 } from './preflight-merge.js'
 export {
-  cancelMergeQueueItem,
-  claimNextMerge,
-  completeMergeQueueItem,
-  drainMergeQueue,
-  enqueueMerge,
-  failMergeQueueItem,
-  listMergeQueue,
-  type DrainMergeQueueResult,
-  type EnqueueMergeInput,
+  cancelMergeQueueItem, claimNextMerge, completeMergeQueueItem, drainMergeQueue,
+  enqueueMerge, failMergeQueueItem, listMergeQueue, type DrainMergeQueueResult, type EnqueueMergeInput,
 } from './merge-queue.js'
 export {
-  generateEvidenceBundle,
-  listDeliverySignoffs,
-  readEvidenceBundle,
-  recordDeliverySignoff,
-  resolveEvidenceRoot,
-  resolveTaskEvidenceDir,
-  verifyEvidenceBundle,
-  type GenerateEvidenceBundleInput,
+  generateEvidenceBundle, listDeliverySignoffs, readEvidenceBundle, recordDeliverySignoff,
+  resolveEvidenceRoot, resolveTaskEvidenceDir, verifyEvidenceBundle, type GenerateEvidenceBundleInput,
 } from './evidence-bundle.js'
 export * from './types.js'

@@ -1,4 +1,5 @@
 import { readEvidenceBundle, recordDeliverySignoff } from './evidence-bundle.js'
+import { linkAttachmentsToMessage } from './store-attachments.js'
 import type { TaskBoardStore } from './store.js'
 import {
   BoardDomainError,
@@ -93,6 +94,7 @@ export function submitTestingVerdict(
       content: formatTestingFeedbackMessage(input),
       attachments: input.attachments ?? [],
     })
+    linkAttachmentsToMessage(store, task.id, msg.id, msg.attachments)
     messageId = msg.id
   }
 

@@ -8,6 +8,7 @@ import type {
   TaskRecord,
 } from '../types-client.js'
 import type { UseTaskBoardState } from '../use-task-board.js'
+import { AttachmentUploader } from './attachment-uploader.js'
 import { IconClose, NodeGlyph } from './icons.js'
 import { PreflightModal, ReassignModal, SessionTimelineModal, SettingsModal } from './modals-ops.js'
 import { TbPortal } from './portal.js'
@@ -209,6 +210,7 @@ function CreateTaskModal({
   const [title, setTitle] = useState(prefillText ?? '')
   const [summary, setSummary] = useState('')
   const [deviceTarget, setDeviceTarget] = useState<DeviceTestTarget>('both')
+  const [pendingFiles, setPendingFiles] = useState<File[]>([])
   const [submitting, setSubmitting] = useState(false)
 
   const submit = async () => {
@@ -220,6 +222,11 @@ function CreateTaskModal({
       summary: summary.trim(),
       deviceTestTarget: deviceTarget,
     })
+    if (created && pendingFiles.length > 0) {
+      for (const file of pendingFiles) {
+        await board.uploadTaskAttachment(created.id, file)
+      }
+    }
     setSubmitting(false)
     if (created) onClose()
   }
@@ -270,6 +277,15 @@ function CreateTaskModal({
             <option value="pc_only">仅限电脑实测</option>
             <option value="mobile_only">仅限手机实测</option>
           </select>
+        </div>
+        <div>
+          <label className="tb-label">初始参考图/文本附件（可选）</label>
+          <AttachmentUploader
+            api={board.api}
+            pendingFiles={pendingFiles}
+            disabled={submitting || board.connectionState !== 'connected'}
+            onPendingFilesChange={setPendingFiles}
+          />
         </div>
       </div>
       <div className="tb-modal-foot">

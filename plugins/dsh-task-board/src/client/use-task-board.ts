@@ -25,6 +25,7 @@ import type {
   PreviewRegistrationDetail,
   ProjectRecord,
   QueuedOfflineMessage,
+  TaskAttachmentRecord,
   TaskMessageRecord,
   TaskRecord,
   TaskRunRecord,
@@ -48,6 +49,7 @@ export interface UseTaskBoardState extends ReturnType<typeof useTaskBoardActions
   outbox: MemoryOutboxRecord[]
   pendingCleanups: PendingCleanupRecord[]
   messagesByTask: Record<string, TaskMessageRecord[]>
+  attachmentsByTask: Record<string, TaskAttachmentRecord[]>
   runsByTask: Record<string, TaskRunRecord[]>
   substepsByTask: Record<string, TaskSubstepRecord[]>
   gatesByTask: Record<string, GateStatusSnapshot | undefined>
@@ -85,6 +87,8 @@ const BOARD_SSE_EVENT_TYPE_MAP: Record<BoardEventType, true> = {
   'task.reassigned': true,
   'task.cancelled': true,
   'task.message_added': true,
+  'task.attachment_added': true,
+  'task.attachment_deleted': true,
   'task.run_registered': true,
   'task.run_completed': true,
   'task.run_rejected_stale_spec': true,
@@ -145,6 +149,9 @@ export function useTaskBoard(
   const [messagesByTask, setMessagesByTask] = useState<Record<string, TaskMessageRecord[]>>(
     initialCache?.messagesByTask ?? {},
   )
+  const [attachmentsByTask, setAttachmentsByTask] = useState<
+    Record<string, TaskAttachmentRecord[]>
+  >({})
   const [runsByTask, setRunsByTask] = useState<Record<string, TaskRunRecord[]>>(
     initialCache?.runsByTask ?? {},
   )
@@ -307,6 +314,9 @@ export function useTaskBoard(
         setTasks((prev) => upsertById(prev, detail.task, true))
         setMessagesByTask((prev) => ({ ...prev, [taskId]: detail.messages }))
         setRunsByTask((prev) => ({ ...prev, [taskId]: detail.runs }))
+        if (Array.isArray(detail.attachments)) {
+          setAttachmentsByTask((prev) => ({ ...prev, [taskId]: detail.attachments! }))
+        }
         setSubstepsByTask((prev) => ({ ...prev, [taskId]: subRes.substeps }))
       } catch {
         // Keep cached messages intact when offline
@@ -359,6 +369,26 @@ export function useTaskBoard(
           if (cur.some((m) => m.id === incoming.id)) return prev
           return { ...prev, [ev.taskId as string]: [...cur, incoming] }
         })
+        return
+      }
+
+      if (ev.type === 'task.attachment_added' && ev.taskId && ev.payload.attachment) {
+        const att = ev.payload.attachment as TaskAttachmentRecord
+        setAttachmentsByTask((prev) => ({
+          ...prev,
+          [ev.taskId as string]: upsertById(prev[ev.taskId as string] ?? [], att),
+        }))
+        return
+      }
+
+      if (ev.type === 'task.attachment_deleted' && ev.taskId) {
+        const removedId = typeof ev.payload.attachmentId === 'string' ? ev.payload.attachmentId : null
+        setAttachmentsByTask((prev) => ({
+          ...prev,
+          [ev.taskId as string]: removedId
+            ? (prev[ev.taskId as string] ?? []).filter((a) => a.id !== removedId)
+            : [],
+        }))
         return
       }
 
@@ -637,6 +667,7 @@ export function useTaskBoard(
     setProjects,
     setTasks,
     setMessagesByTask,
+    setAttachmentsByTask,
     setGatesByTask,
     setOfflineQueue,
     setSpecPromptsByTask,
@@ -666,6 +697,7 @@ export function useTaskBoard(
     outbox,
     pendingCleanups,
     messagesByTask,
+    attachmentsByTask,
     runsByTask,
     substepsByTask,
     gatesByTask,

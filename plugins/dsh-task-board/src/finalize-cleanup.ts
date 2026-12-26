@@ -14,6 +14,7 @@ import { assertValidGitRef, readGitHeadSha, resolveCanonicalPath, runGit } from 
 import { assertLegalStageTransition } from './state-machine.js'
 import type { TaskBoardStore } from './store.js'
 import { decodePendingCleanupRow, decodeProjectRow, decodeTaskRow } from './store-decoders.js'
+import { cleanupCancelledTaskAttachments } from './store-attachments.js'
 import { enqueueFinalArchive } from './store-slice2.js'
 import {
   assertInsideOrEqualRoot,
@@ -101,6 +102,7 @@ export async function finalizeTaskAndCleanup(
     if (task.stage !== 'cancelled' && task.stage !== 'done') {
       finalStage = store.cancelTask(task.id, 'finalized_cancelled').stage
     }
+    cleanupCancelledTaskAttachments(store, task.id, deps.dshHome)
     cleanupStepsExecuted.push('merge_or_pr')
   } else {
     assertPrPushAllowed({ force: input.forcePush })

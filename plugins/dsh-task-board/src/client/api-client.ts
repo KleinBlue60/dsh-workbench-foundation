@@ -15,6 +15,7 @@ import type {
   ProjectRecord,
   QueuedOfflineMessage,
   TaskAcceptanceItem,
+  TaskAttachmentRecord,
   TaskDetailPayload,
   TaskMessageRecord,
   TaskRecord,
@@ -353,6 +354,59 @@ export function createTaskBoardApi(apiPrefix = DEFAULT_PREFIX) {
         `/tasks/${encodeURIComponent(taskId)}/messages`,
         { method: 'POST', body: JSON.stringify(input) },
       ),
+    listAttachments: (taskId: string) =>
+      requestJson<{ ok: true; attachments: TaskAttachmentRecord[] }>(
+        p,
+        `/tasks/${encodeURIComponent(taskId)}/attachments`,
+      ),
+    uploadAttachment: async (
+      taskId: string,
+      file: File,
+    ): Promise<{ ok: true; attachment: TaskAttachmentRecord }> => {
+      const resp = await fetch(`${p}/tasks/${encodeURIComponent(taskId)}/attachments`, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          Accept: 'application/json',
+          'Content-Type': 'application/octet-stream',
+          'X-File-Name': encodeURIComponent(file.name || 'attachment'),
+          'X-File-Mime': file.type || 'application/octet-stream',
+        },
+        body: file,
+      })
+      const text = await resp.text()
+      let parsed: Record<string, unknown> = {}
+      if (text) {
+        try {
+          parsed = JSON.parse(text) as Record<string, unknown>
+        } catch {
+          parsed = { error: text }
+        }
+      }
+      if (!resp.ok || parsed.ok === false) {
+        const msg =
+          typeof parsed.error === 'string' && parsed.error
+            ? parsed.error
+            : `上传失败 (${resp.status})`
+        throw new ApiClientError(
+          msg,
+          resp.status,
+          typeof parsed.code === 'string' ? parsed.code : undefined,
+          parsed.details && typeof parsed.details === 'object'
+            ? (parsed.details as Record<string, unknown>)
+            : undefined,
+        )
+      }
+      return parsed as { ok: true; attachment: TaskAttachmentRecord }
+    },
+    deleteAttachment: (taskId: string, attId: string) =>
+      requestJson<{ ok: true; deleted: TaskAttachmentRecord }>(
+        p,
+        `/tasks/${encodeURIComponent(taskId)}/attachments/${encodeURIComponent(attId)}`,
+        { method: 'DELETE' },
+      ),
+    getAttachmentUrl: (taskId: string, attId: string, variant: 'thumb' | 'raw' = 'raw') =>
+      `${p}/tasks/${encodeURIComponent(taskId)}/attachments/${encodeURIComponent(attId)}?variant=${variant}`,
     evaluateGate: (taskId: string, input: Record<string, unknown> = {}) =>
       requestJson<{
         ok: true

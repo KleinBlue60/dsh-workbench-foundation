@@ -161,7 +161,11 @@ declare module 'react' {
     step?: number | string
     name?: string
     accept?: string
+    capture?: boolean | 'user' | 'environment'
     multiple?: boolean
+    src?: string
+    alt?: string
+    loading?: 'lazy' | 'eager'
     htmlFor?: string
     key?: Key | null
   }

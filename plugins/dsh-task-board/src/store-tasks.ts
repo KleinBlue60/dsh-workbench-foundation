@@ -10,6 +10,7 @@ import {
   normalizeTextHash,
 } from './state-machine.js'
 import { enqueueOutboxRow } from './store-aux.js'
+import { supersedeApprovalsTx } from './store-approvals.js'
 import {
   assertNonEmptyString,
   decodeSubstepRow,
@@ -113,6 +114,8 @@ export function lockSpecTx(
     )
     .run(ts, task.id, nextVersion)
 
+  supersedeApprovalsTx(deps.db, { taskId: task.id, reason: 'task_spec_locked', nowMs: ts })
+
   deps
     .stmt(
       `UPDATE tasks
@@ -197,6 +200,8 @@ export function bumpSpecVersionTx(
       )
       .run(ts, task.id, nextVersion)
   }
+
+  supersedeApprovalsTx(deps.db, { taskId: task.id, reason: `task_spec_bumped:${reason}`, nowMs: ts })
 
   const nextSpecText = input.newSpecText !== undefined ? input.newSpecText : task.lockedSpecText
   const nextSpecHash =
@@ -377,6 +382,11 @@ export function pauseTaskTx(
   deps
     .stmt('UPDATE tasks SET paused = 1, paused_at = ?, updated_at = ? WHERE id = ?;')
     .run(ts, ts, task.id)
+  supersedeApprovalsTx(deps.db, {
+    taskId: task.id,
+    reason: reason ? `task_paused:${reason}` : 'task_paused',
+    nowMs: ts,
+  })
   deps.touchProject(task.projectId, ts)
   const updated = deps.requireTask(task.id)
   emit({
@@ -500,6 +510,11 @@ export function cancelTaskTx(
       `UPDATE task_runs SET status = 'failed', summary = COALESCE(summary, 'Task cancelled'), finished_at = ? WHERE task_id = ? AND status = 'running';`,
     )
     .run(ts, task.id)
+  supersedeApprovalsTx(deps.db, {
+    taskId: task.id,
+    reason: reason ? `task_cancelled:${reason}` : 'task_cancelled',
+    nowMs: ts,
+  })
   deps.touchProject(task.projectId, ts)
   const updated = deps.requireTask(task.id)
   emit({

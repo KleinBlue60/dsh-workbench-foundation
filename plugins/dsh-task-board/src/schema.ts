@@ -371,7 +371,8 @@ CREATE TABLE IF NOT EXISTS approvals (
   expires_at_ms INTEGER NOT NULL,
   decided_at_ms INTEGER,
   executed_at_ms INTEGER,
-  execution_error TEXT
+  execution_error TEXT,
+  manifest_fingerprint TEXT
 ) STRICT;
 CREATE INDEX IF NOT EXISTS idx_approvals_pending_expiry
   ON approvals(expires_at_ms ASC, id ASC)
@@ -443,6 +444,13 @@ CREATE INDEX IF NOT EXISTS idx_delivery_signoffs_task_spec
   ON delivery_signoffs(task_id, spec_version, signed_at DESC);
 `
 
+function hasTable(db: DatabaseSync, table: string): boolean {
+  const row = db
+    .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?;")
+    .get(table) as Record<string, unknown> | undefined
+  return Boolean(row)
+}
+
 function hasColumn(db: DatabaseSync, table: string, column: string): boolean {
   const rows = db.prepare(`PRAGMA table_info(${table});`).all() as Record<string, unknown>[]
   return rows.some((r) => String(r.name) === column)
@@ -494,6 +502,7 @@ function applyMigrationV5(db: DatabaseSync): void {
   addColumnIfMissing(db, 'repo_merge_locks', 'holder_pid', 'holder_pid INTEGER')
   addColumnIfMissing(db, 'repo_merge_locks', 'lease_expires_at', 'lease_expires_at INTEGER NOT NULL DEFAULT 0')
   db.exec(MIGRATION_V5_INDEXES_AND_TABLES_SQL)
+  addColumnIfMissing(db, 'approvals', 'manifest_fingerprint', 'manifest_fingerprint TEXT')
 }
 
 const MIGRATIONS: ReadonlyArray<{ version: number; apply: (db: DatabaseSync) => void }> = [
@@ -635,6 +644,11 @@ export function initializeDatabase(
         { targetVersion: step.version, previousVersion: maxVersion },
       )
     }
+  }
+
+  // Idempotently ensure v5 incremental columns exist on already-v5 databases
+  if (hasTable(db, 'approvals')) {
+    addColumnIfMissing(db, 'approvals', 'manifest_fingerprint', 'manifest_fingerprint TEXT')
   }
 
   const fkViolations = db.prepare('PRAGMA foreign_key_check;').all() as Record<string, unknown>[]

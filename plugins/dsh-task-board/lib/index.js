@@ -3,8 +3,8 @@ const require = __dshCreateRequire(import.meta.url);
 
 // src/index.ts
 import http2 from "node:http";
-import { homedir as homedir9 } from "node:os";
-import { join as join12 } from "node:path";
+import { homedir as homedir10 } from "node:os";
+import { join as join14 } from "node:path";
 
 // src/agent-bridge-auth.ts
 import { timingSafeEqual, randomBytes } from "node:crypto";
@@ -425,7 +425,8 @@ CREATE TABLE IF NOT EXISTS approvals (
   expires_at_ms INTEGER NOT NULL,
   decided_at_ms INTEGER,
   executed_at_ms INTEGER,
-  execution_error TEXT
+  execution_error TEXT,
+  manifest_fingerprint TEXT
 ) STRICT;
 CREATE INDEX IF NOT EXISTS idx_approvals_pending_expiry
   ON approvals(expires_at_ms ASC, id ASC)
@@ -496,6 +497,10 @@ CREATE TABLE IF NOT EXISTS delivery_signoffs (
 CREATE INDEX IF NOT EXISTS idx_delivery_signoffs_task_spec
   ON delivery_signoffs(task_id, spec_version, signed_at DESC);
 `;
+function hasTable(db, table) {
+  const row = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?;").get(table);
+  return Boolean(row);
+}
 function hasColumn(db, table, column) {
   const rows = db.prepare(`PRAGMA table_info(${table});`).all();
   return rows.some((r) => String(r.name) === column);
@@ -541,6 +546,7 @@ function applyMigrationV5(db) {
   addColumnIfMissing(db, "repo_merge_locks", "holder_pid", "holder_pid INTEGER");
   addColumnIfMissing(db, "repo_merge_locks", "lease_expires_at", "lease_expires_at INTEGER NOT NULL DEFAULT 0");
   db.exec(MIGRATION_V5_INDEXES_AND_TABLES_SQL);
+  addColumnIfMissing(db, "approvals", "manifest_fingerprint", "manifest_fingerprint TEXT");
 }
 var MIGRATIONS = [
   { version: 1, apply: applyMigrationV1 },
@@ -651,6 +657,9 @@ function initializeDatabase(db, isMemory, dbPath) {
         { targetVersion: step.version, previousVersion: maxVersion }
       );
     }
+  }
+  if (hasTable(db, "approvals")) {
+    addColumnIfMissing(db, "approvals", "manifest_fingerprint", "manifest_fingerprint TEXT");
   }
   const fkViolations = db.prepare("PRAGMA foreign_key_check;").all();
   if (fkViolations.length > 0) {
@@ -2064,10 +2073,6 @@ var DshModelDiscovery = class {
   }
 };
 
-// src/dsh-session-orchestrator.ts
-import { randomUUID as randomUUID2 } from "node:crypto";
-import { existsSync as existsSync7 } from "node:fs";
-
 // src/dsh-orchestrator-helpers.ts
 import { existsSync as existsSync3, mkdirSync as mkdirSync4, symlinkSync, writeFileSync as writeFileSync2 } from "node:fs";
 import { join as join4, resolve as resolve3 } from "node:path";
@@ -2250,13 +2255,15 @@ function attachWorkspaceNodeModulesJunctions(repoRoot, worktreePath) {
   return count;
 }
 
-// src/dsh-orchestrator-verify.ts
-import { existsSync as existsSync6 } from "node:fs";
+// src/dsh-orchestrator-session.ts
+import { randomUUID as randomUUID2 } from "node:crypto";
+import { createReadStream, existsSync as existsSync6, readFileSync as readFileSync3 } from "node:fs";
 
-// src/mechanical-gate.ts
-import { createHash as createHash2 } from "node:crypto";
-import { existsSync as existsSync5, lstatSync as lstatSync3, readdirSync as readdirSync4, readFileSync as readFileSync3 } from "node:fs";
-import { isAbsolute as isAbsolute3, join as join6, relative as relative3, resolve as resolve5 } from "node:path";
+// src/store-attachments.ts
+import { randomUUID } from "node:crypto";
+import { existsSync as existsSync5, mkdirSync as mkdirSync6, rmSync, unlinkSync as unlinkSync4 } from "node:fs";
+import { homedir as homedir5 } from "node:os";
+import { join as join6, posix, resolve as resolve5 } from "node:path";
 
 // src/worktree-manager.ts
 import { existsSync as existsSync4, lstatSync as lstatSync2, mkdirSync as mkdirSync5, readdirSync as readdirSync3, rmdirSync, unlinkSync as unlinkSync3 } from "node:fs";
@@ -2544,7 +2551,588 @@ function removeTaskWorktree(input) {
   return { removed: true, status: "removed", detachedJunctions };
 }
 
+// src/store-attachments.ts
+var MAX_ATTACHMENTS_PER_TASK = 20;
+var MAX_ATTACHMENT_TOTAL_BYTES_PER_TASK = 50 * 1024 * 1024;
+var DEFAULT_STAGED_ATTACHMENT_TTL_MS = 24 * 60 * 60 * 1e3;
+function resolveAttachmentsRoot(dshHome) {
+  const baseHome = dshHome?.trim() || process.env.DSH_HOME?.trim() || join6(homedir5(), ".dsh");
+  return resolve5(baseHome, "task-board", "attachments");
+}
+function resolveTaskAttachmentsDir(taskId, dshHome) {
+  const root = resolveAttachmentsRoot(dshHome);
+  const safeTask = sanitizePathSegment(taskId, "taskId");
+  return assertInsideRoot(resolve5(root, safeTask), root, "taskAttachmentsDir");
+}
+function ensureTaskAttachmentsDir(taskId, dshHome) {
+  const root = resolveAttachmentsRoot(dshHome);
+  mkdirSync6(root, { recursive: true });
+  const dir = resolveTaskAttachmentsDir(taskId, dshHome);
+  mkdirSync6(dir, { recursive: true });
+  return dir;
+}
+function resolveAttachmentDiskPath(storedRelPath, dshHome) {
+  const cleaned = storedRelPath.trim().replace(/\\/g, "/");
+  if (!cleaned || cleaned.startsWith("/") || cleaned.includes("\0") || cleaned.includes(":") || cleaned.split("/").some((seg) => !seg || seg === "." || seg === "..")) {
+    throw new BoardDomainError(
+      "WORKTREE_BOUNDARY_VIOLATION",
+      "Attachment relative path escapes attachments root",
+      403
+    );
+  }
+  const root = resolveAttachmentsRoot(dshHome);
+  const segments = cleaned.split("/");
+  return assertInsideRoot(resolve5(root, ...segments), root, "attachmentDiskPath");
+}
+function buildAttachmentRelPath(taskId, fileName) {
+  const safeTask = sanitizePathSegment(taskId, "taskId");
+  const safeFile = sanitizePathSegment(fileName, "attachmentFile");
+  return posix.join(safeTask, safeFile);
+}
+function decodeAttachmentRow(row) {
+  return {
+    id: String(row.id),
+    taskId: String(row.task_id),
+    messageId: row.message_id == null ? null : String(row.message_id),
+    originalName: String(row.original_name),
+    storedRelPath: String(row.stored_rel_path),
+    thumbRelPath: row.thumb_rel_path == null ? null : String(row.thumb_rel_path),
+    mimeType: String(row.mime_type),
+    sizeBytes: Number(row.size_bytes),
+    width: row.width == null ? null : Number(row.width),
+    height: row.height == null ? null : Number(row.height),
+    sha256: String(row.sha256),
+    state: String(row.state),
+    createdAt: Number(row.created_at),
+    expiresAt: row.expires_at == null ? null : Number(row.expires_at)
+  };
+}
+function reserveAndInsertAttachment(store, input) {
+  const maxFiles = input.maxFilesPerTask ?? MAX_ATTACHMENTS_PER_TASK;
+  const maxTotalBytes = input.maxTotalBytesPerTask ?? MAX_ATTACHMENT_TOTAL_BYTES_PER_TASK;
+  const stagedTtlMs = input.stagedTtlMs ?? DEFAULT_STAGED_ATTACHMENT_TTL_MS;
+  const id = input.id?.trim() || `att_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
+  return store.writeControlTx((db, emit, now) => {
+    const taskRow = db.prepare("SELECT id, project_id, stage, spec_version FROM tasks WHERE id = ?;").get(input.taskId);
+    if (!taskRow) {
+      throw new BoardDomainError("NOT_FOUND", `Task "${input.taskId}" not found`, 404);
+    }
+    const stage = String(taskRow.stage);
+    if (stage === "cancelled") {
+      throw new BoardDomainError(
+        "CONFLICT",
+        `Cannot attach files to cancelled task "${input.taskId}"`,
+        409
+      );
+    }
+    const quotaRow = db.prepare(
+      `SELECT COUNT(*) AS cnt, COALESCE(SUM(size_bytes), 0) AS total_bytes
+         FROM task_attachments
+         WHERE task_id = ? AND state IN ('staged', 'linked');`
+    ).get(input.taskId);
+    const currentCount = Number(quotaRow?.cnt ?? 0);
+    const currentBytes = Number(quotaRow?.total_bytes ?? 0);
+    if (currentCount + 1 > maxFiles || currentBytes + input.sizeBytes > maxTotalBytes) {
+      throw new BoardDomainError(
+        "ATTACHMENT_QUOTA_EXCEEDED",
+        `Task "${input.taskId}" attachment quota exceeded (${currentCount}/${maxFiles} files, ${currentBytes + input.sizeBytes}/${maxTotalBytes} B)`,
+        507,
+        {
+          taskId: input.taskId,
+          currentCount,
+          currentBytes,
+          requestedBytes: input.sizeBytes,
+          maxFiles,
+          maxTotalBytes
+        }
+      );
+    }
+    const ts = now();
+    const state = input.messageId ? "linked" : "staged";
+    const expiresAt = state === "staged" ? ts + stagedTtlMs : null;
+    db.prepare(
+      `INSERT INTO task_attachments (
+        id, task_id, message_id, original_name, stored_rel_path, thumb_rel_path,
+        mime_type, size_bytes, width, height, sha256, state, created_at, expires_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`
+    ).run(
+      id,
+      input.taskId,
+      input.messageId ?? null,
+      input.originalName,
+      input.storedRelPath,
+      input.thumbRelPath ?? null,
+      input.mimeType,
+      input.sizeBytes,
+      input.width ?? null,
+      input.height ?? null,
+      input.sha256,
+      state,
+      ts,
+      expiresAt
+    );
+    db.prepare("UPDATE tasks SET updated_at = ? WHERE id = ?;").run(ts, input.taskId);
+    db.prepare("UPDATE projects SET updated_at = ? WHERE id = ?;").run(ts, String(taskRow.project_id));
+    const inserted = db.prepare("SELECT * FROM task_attachments WHERE id = ?;").get(id);
+    const record = decodeAttachmentRow(inserted);
+    emit({
+      type: "task.attachment_added",
+      projectId: String(taskRow.project_id),
+      taskId: input.taskId,
+      specVersion: Number(taskRow.spec_version),
+      payload: { attachment: record }
+    });
+    return record;
+  });
+}
+function getTaskAttachment(store, taskId, attachmentId, options = {}) {
+  return store.readControl((db) => {
+    const row = db.prepare("SELECT * FROM task_attachments WHERE id = ? AND task_id = ?;").get(attachmentId, taskId);
+    if (!row) return null;
+    const decoded = decodeAttachmentRow(row);
+    if (!options.includeDeleted && decoded.state === "deleted") return null;
+    return decoded;
+  });
+}
+function listTaskAttachments(store, taskId, options = {}) {
+  return store.readControl((db) => {
+    const sql = options.includeDeleted ? "SELECT * FROM task_attachments WHERE task_id = ? ORDER BY created_at ASC, id ASC;" : "SELECT * FROM task_attachments WHERE task_id = ? AND state IN ('staged', 'linked') ORDER BY created_at ASC, id ASC;";
+    const rows = db.prepare(sql).all(taskId);
+    return rows.map(decodeAttachmentRow);
+  });
+}
+function linkAttachmentsToMessage(store, taskId, messageId, attachmentRefs) {
+  if (!attachmentRefs.length) return 0;
+  return store.writeControlTx((db) => {
+    let linked = 0;
+    const stmt = db.prepare(
+      `UPDATE task_attachments
+       SET state = 'linked', message_id = ?, expires_at = NULL
+       WHERE id = ? AND task_id = ? AND state = 'staged';`
+    );
+    for (const ref of attachmentRefs) {
+      const clean = ref.trim();
+      if (!clean) continue;
+      const res = stmt.run(messageId, clean, taskId);
+      linked += Number(res.changes ?? 0);
+    }
+    return linked;
+  });
+}
+function resolveMessageAttachments(store, taskId, rawAttachments) {
+  if (!rawAttachments.length) return [];
+  const byId = /* @__PURE__ */ new Map();
+  for (const att of listTaskAttachments(store, taskId)) {
+    byId.set(att.id, att);
+  }
+  return rawAttachments.map((entry) => {
+    const found = byId.get(entry);
+    return found ? { kind: "attachment", id: found.id, attachment: found } : { kind: "legacy", name: entry };
+  });
+}
+function safeUnlinkAttachmentFiles(record, dshHome) {
+  const rels = [record.storedRelPath, record.thumbRelPath].filter(
+    (v) => typeof v === "string" && v.length > 0
+  );
+  for (const rel of new Set(rels)) {
+    try {
+      const abs = resolveAttachmentDiskPath(rel, dshHome);
+      if (existsSync5(abs)) unlinkSync4(abs);
+    } catch {
+    }
+  }
+}
+function deleteStagedAttachment(store, taskId, attachmentId, dshHome) {
+  const deleted = store.writeControlTx((db, emit) => {
+    const taskRow = db.prepare("SELECT id, project_id, stage, spec_version FROM tasks WHERE id = ?;").get(taskId);
+    if (!taskRow) {
+      throw new BoardDomainError("NOT_FOUND", `Task "${taskId}" not found`, 404);
+    }
+    if (String(taskRow.stage) === "done") {
+      throw new BoardDomainError("CONFLICT", "Cannot delete attachments on completed task history", 409);
+    }
+    const row = db.prepare("SELECT * FROM task_attachments WHERE id = ? AND task_id = ?;").get(attachmentId, taskId);
+    if (!row) {
+      throw new BoardDomainError("ATTACHMENT_NOT_FOUND", `Attachment "${attachmentId}" not found`, 404);
+    }
+    const existing = decodeAttachmentRow(row);
+    if (existing.state === "deleted") {
+      throw new BoardDomainError("ATTACHMENT_NOT_FOUND", `Attachment "${attachmentId}" not found`, 404);
+    }
+    if (existing.state !== "staged") {
+      throw new BoardDomainError("CONFLICT", "Only staged attachments can be deleted directly", 409);
+    }
+    db.prepare("UPDATE task_attachments SET state = 'deleted', expires_at = NULL WHERE id = ?;").run(
+      existing.id
+    );
+    const updated = { ...existing, state: "deleted", expiresAt: null };
+    emit({
+      type: "task.attachment_deleted",
+      projectId: String(taskRow.project_id),
+      taskId,
+      specVersion: Number(taskRow.spec_version),
+      payload: { attachmentId: existing.id, reason: "staged_removed" }
+    });
+    return updated;
+  });
+  safeUnlinkAttachmentFiles(deleted, dshHome);
+  return deleted;
+}
+function cleanupCancelledTaskAttachments(store, taskId, dshHome) {
+  const { skipped, records } = store.writeControlTx((db, emit) => {
+    const taskRow = db.prepare("SELECT id, project_id, stage, spec_version FROM tasks WHERE id = ?;").get(taskId);
+    if (!taskRow || String(taskRow.stage) !== "cancelled") {
+      return { skipped: true, records: [] };
+    }
+    const rows = db.prepare("SELECT * FROM task_attachments WHERE task_id = ? AND state != 'deleted';").all(taskId);
+    const decoded = rows.map(decodeAttachmentRow);
+    if (decoded.length > 0) {
+      db.prepare("UPDATE task_attachments SET state = 'deleted', expires_at = NULL WHERE task_id = ?;").run(
+        taskId
+      );
+      emit({
+        type: "task.attachment_deleted",
+        projectId: String(taskRow.project_id),
+        taskId,
+        specVersion: Number(taskRow.spec_version),
+        payload: { count: decoded.length, reason: "task_cancelled" }
+      });
+    }
+    return { skipped: false, records: decoded };
+  });
+  if (skipped) {
+    return { skipped: true, deletedCount: 0, detachedJunctions: [] };
+  }
+  let detachedJunctions = [];
+  try {
+    const root = resolveAttachmentsRoot(dshHome);
+    const taskDir = resolveTaskAttachmentsDir(taskId, dshHome);
+    if (existsSync5(taskDir)) {
+      detachedJunctions = detachNtfsJunctions(taskDir, root);
+      rmSync(taskDir, { recursive: true, force: true });
+    }
+  } catch {
+    for (const rec of records) safeUnlinkAttachmentFiles(rec, dshHome);
+  }
+  return { skipped: false, deletedCount: records.length, detachedJunctions };
+}
+function cleanupExpiredStagedAttachments(store, options = {}) {
+  const limit = Math.max(1, Math.min(options.limit ?? 200, 1e3));
+  const expired = store.writeControlTx((db, emit, now) => {
+    const cutoff = options.nowMs ?? now();
+    const rows = db.prepare(
+      `SELECT a.*, t.project_id, t.spec_version, t.stage
+         FROM task_attachments a
+         INNER JOIN tasks t ON t.id = a.task_id
+         WHERE a.state = 'staged' AND a.expires_at IS NOT NULL AND a.expires_at <= ?
+           AND t.stage != 'done'
+         ORDER BY a.expires_at ASC
+         LIMIT ?;`
+    ).all(cutoff, limit);
+    const records = [];
+    const markDel = db.prepare(
+      "UPDATE task_attachments SET state = 'deleted', expires_at = NULL WHERE id = ? AND state = 'staged';"
+    );
+    for (const row of rows) {
+      const rec = decodeAttachmentRow(row);
+      const res = markDel.run(rec.id);
+      if (Number(res.changes ?? 0) === 1) {
+        records.push(rec);
+        emit({
+          type: "task.attachment_deleted",
+          projectId: String(row.project_id),
+          taskId: rec.taskId,
+          specVersion: Number(row.spec_version),
+          payload: { attachmentId: rec.id, reason: "staged_expired" }
+        });
+      }
+    }
+    return records;
+  });
+  for (const rec of expired) {
+    safeUnlinkAttachmentFiles(rec, options.dshHome);
+  }
+  return { deletedIds: expired.map((r) => r.id) };
+}
+
+// src/dsh-orchestrator-session.ts
+var MAX_PROMOTED_ATTACHMENTS = 10;
+var MAX_INLINE_IMAGE_BYTES = 4 * 1024 * 1024;
+var MAX_INLINE_TEXT_BYTES = 16 * 1024;
+function safeCancelOrchestratorSession(sc, sessionId) {
+  if (!sessionId || typeof sc.cancel !== "function") return;
+  void Promise.resolve().then(() => sc.cancel?.({ sessionId })).catch(() => {
+  });
+}
+async function pickOrchestratorNodeId(deps) {
+  const { store, discovery, task, role, forbidNodeId } = deps;
+  if (role === "review") {
+    if (task.reviewerNodeId && task.reviewerNodeId !== forbidNodeId) {
+      const node = store.getNode(task.reviewerNodeId);
+      if (node && node.connState === "active_online") return node.id;
+    }
+    if (discovery) {
+      return discovery.getDistinctReviewerNodeId(forbidNodeId ?? "");
+    }
+  }
+  if (task.assignedNodeId && task.assignedNodeId !== forbidNodeId) {
+    const assigned = store.getNode(task.assignedNodeId);
+    if (assigned && assigned.connState === "active_online") return assigned.id;
+  }
+  if (discovery) {
+    const def = discovery.getDefaultNodeId();
+    if (def) return def;
+    await discovery.syncModels().catch(() => {
+    });
+    return discovery.getDefaultNodeId();
+  }
+  const online = store.listNodes().find((n) => n.kind === "dsh_local" && n.connState === "active_online");
+  return online?.id ?? null;
+}
+async function ensureSessionModelAndTitle(deps) {
+  if (deps.nodeId !== "dsh:default") {
+    const binding = deps.discovery?.getModelBinding(deps.nodeId);
+    if (binding && typeof deps.sc.selectModel === "function") {
+      try {
+        await deps.sc.selectModel(
+          { sessionId: deps.sessionId, provider: binding.provider, model: binding.model },
+          deps.signal
+        );
+      } catch (err) {
+        deps.logger?.warn?.(`dsh-task-board: selectModel failed for ${deps.nodeId}:`, err);
+      }
+    }
+  }
+  if (typeof deps.sc.rename === "function") {
+    try {
+      await deps.sc.rename({ sessionId: deps.sessionId, title: deps.title }, deps.signal);
+    } catch {
+    }
+  }
+}
+async function createRealOrchestratorSession(deps) {
+  let workspaceId;
+  if (deps.attachWorkspaceName) {
+    if (typeof deps.workspaceRegistry?.findByMainDirectory === "function") {
+      try {
+        const existing = await deps.workspaceRegistry.findByMainDirectory(deps.cwd);
+        workspaceId = existing?.[0]?.id;
+      } catch {
+        workspaceId = void 0;
+      }
+    }
+    if (!workspaceId && typeof deps.workspaceRegistry?.create === "function") {
+      try {
+        const ws = await deps.workspaceRegistry.create(deps.cwd, deps.attachWorkspaceName);
+        workspaceId = ws?.id;
+      } catch {
+        workspaceId = void 0;
+      }
+    }
+  }
+  const created = await deps.sc.create(
+    workspaceId ? { workspaceId } : { cwd: deps.cwd },
+    deps.signal
+  );
+  await ensureSessionModelAndTitle({
+    sc: deps.sc,
+    discovery: deps.discovery,
+    sessionId: created.sessionId,
+    nodeId: deps.nodeId,
+    title: deps.title,
+    signal: deps.signal,
+    logger: deps.logger
+  });
+  return created.sessionId;
+}
+function extractReceiptId(raw) {
+  if (typeof raw === "string" && raw.trim()) return raw.trim();
+  if (raw && typeof raw === "object" && typeof raw.receiptId === "string" && raw.receiptId.trim()) {
+    return raw.receiptId.trim();
+  }
+  return null;
+}
+function formatReadOnlyImageFallback(att, diskPath) {
+  const dims = att.width && att.height ? `, ${att.width}x${att.height}` : "";
+  return `[\u53EA\u8BFB\u9644\u4EF6\u53E5\u67C4] ${att.originalName} (id=${att.id}, mime=${att.mimeType}${dims}, size=${att.sizeBytes}B, path=${diskPath}) \u2014 \u5F53\u524D\u6A21\u578B\u4E0D\u652F\u6301\u56FE\u50CF\u8F93\u5165\uFF0C\u5DF2\u81EA\u52A8\u964D\u7EA7\u4E3A\u53EA\u8BFB\u6587\u4EF6\u8BF4\u660E\u3002`;
+}
+async function promoteTaskAttachmentsToPromptParts(input) {
+  const attachments = listTaskAttachments(input.store, input.taskId).slice(0, MAX_PROMOTED_ATTACHMENTS);
+  if (attachments.length === 0) {
+    return { parts: [], degradedParts: [], hasImageParts: false };
+  }
+  const parts = [];
+  const degradedParts = [];
+  let hasImageParts = false;
+  for (const att of attachments) {
+    let diskPath;
+    try {
+      diskPath = resolveAttachmentDiskPath(att.storedRelPath, input.dshHome);
+    } catch {
+      continue;
+    }
+    if (!existsSync6(diskPath)) continue;
+    if (att.mimeType.startsWith("image/")) {
+      const fallbackNote = {
+        type: "text",
+        text: formatReadOnlyImageFallback(att, diskPath)
+      };
+      let promoted = false;
+      if (typeof input.fileUploads?.uploadImageStream === "function") {
+        try {
+          const uploaded = await input.fileUploads.uploadImageStream(
+            {
+              sessionId: input.sessionId,
+              stream: createReadStream(diskPath),
+              filename: att.originalName,
+              mimeType: att.mimeType,
+              sizeBytes: att.sizeBytes
+            },
+            input.signal
+          );
+          const receiptId = extractReceiptId(uploaded);
+          if (receiptId) {
+            parts.push({
+              type: "file",
+              receiptId,
+              name: att.originalName,
+              mimeType: att.mimeType
+            });
+            hasImageParts = true;
+            promoted = true;
+          }
+        } catch (err) {
+          input.logger?.warn?.("dsh-task-board: uploadImageStream failed, falling back inline:", err);
+        }
+      }
+      if (!promoted) {
+        if (att.sizeBytes <= MAX_INLINE_IMAGE_BYTES) {
+          const data = readFileSync3(diskPath).toString("base64");
+          parts.push({ type: "image", data, mimeType: att.mimeType });
+          hasImageParts = true;
+        } else {
+          parts.push(fallbackNote);
+        }
+      }
+      degradedParts.push(fallbackNote);
+      continue;
+    }
+    if (att.mimeType === "text/plain") {
+      let promoted = false;
+      if (typeof input.fileUploads?.uploadStream === "function") {
+        try {
+          const uploaded = await input.fileUploads.uploadStream(
+            {
+              sessionId: input.sessionId,
+              stream: createReadStream(diskPath),
+              filename: att.originalName,
+              mimeType: att.mimeType,
+              sizeBytes: att.sizeBytes
+            },
+            input.signal
+          );
+          const receiptId = extractReceiptId(uploaded);
+          if (receiptId) {
+            const filePart = {
+              type: "file",
+              receiptId,
+              name: att.originalName,
+              mimeType: att.mimeType
+            };
+            parts.push(filePart);
+            degradedParts.push(filePart);
+            promoted = true;
+          }
+        } catch (err) {
+          input.logger?.warn?.("dsh-task-board: uploadStream failed, falling back inline text:", err);
+        }
+      }
+      if (!promoted) {
+        const raw = readFileSync3(diskPath);
+        const truncated = raw.length > MAX_INLINE_TEXT_BYTES;
+        const body = raw.subarray(0, MAX_INLINE_TEXT_BYTES).toString("utf8");
+        const textPart = {
+          type: "text",
+          text: `[\u9644\u4EF6: ${att.originalName} (${att.sizeBytes} B${truncated ? ", \u5DF2\u622A\u65AD\u81F3 16 KiB" : ""})]
+${body}`
+        };
+        parts.push(textPart);
+        degradedParts.push(textPart);
+      }
+    }
+  }
+  return { parts, degradedParts, hasImageParts };
+}
+function isModelImagesUnsupportedError(err) {
+  if (!err) return false;
+  if (typeof err === "object" && "code" in err && String(err.code) === "MODEL_DOES_NOT_SUPPORT_IMAGES") {
+    return true;
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  return /MODEL_DOES_NOT_SUPPORT_IMAGES/i.test(msg);
+}
+async function runOrchestratorTurn(deps) {
+  const baseTextPart = { type: "text", text: deps.promptText };
+  const initialContent = deps.promoted && deps.promoted.parts.length > 0 ? [baseTextPart, ...deps.promoted.parts] : [baseTextPart];
+  let imageDegraded = false;
+  let promptRes;
+  try {
+    promptRes = await deps.sc.prompt(
+      {
+        sessionId: deps.sessionId,
+        requestId: `tb_${randomUUID2().slice(0, 12)}`,
+        content: initialContent,
+        mode: "queue"
+      },
+      deps.signal
+    );
+  } catch (err) {
+    if (deps.promoted?.hasImageParts && isModelImagesUnsupportedError(err)) {
+      deps.logger?.warn?.(
+        "dsh-task-board: model rejected images (MODEL_DOES_NOT_SUPPORT_IMAGES), retrying with read-only file handles"
+      );
+      imageDegraded = true;
+      const fallbackContent = [baseTextPart, ...deps.promoted.degradedParts];
+      promptRes = await deps.sc.prompt(
+        {
+          sessionId: deps.sessionId,
+          requestId: `tb_${randomUUID2().slice(0, 12)}`,
+          content: fallbackContent,
+          mode: "queue"
+        },
+        deps.signal
+      );
+    } else {
+      throw err;
+    }
+  }
+  if (promptRes && promptRes.accepted === false) {
+    throw new Error("DSH session rejected prompt");
+  }
+  const waited = await deps.sc.wait(
+    {
+      sessionId: deps.sessionId,
+      afterSeq: deps.afterSeq,
+      timeoutMs: deps.turnTimeoutMs,
+      maxMessages: 24
+    },
+    deps.signal
+  );
+  if (waited.reason === "timeout" || waited.state?.running === true) {
+    throw new Error(`DSH turn incomplete: reason=${waited.reason}`);
+  }
+  const text = extractAssistantTextFromWaitOutput(waited.output?.records);
+  const cursor = typeof waited.state?.cursor === "number" ? waited.state.cursor : deps.afterSeq;
+  return { text, cursor, reason: waited.reason, imageDegraded };
+}
+
+// src/dsh-orchestrator-verify.ts
+import { existsSync as existsSync8 } from "node:fs";
+
 // src/mechanical-gate.ts
+import { createHash as createHash2 } from "node:crypto";
+import { existsSync as existsSync7, lstatSync as lstatSync3, readdirSync as readdirSync4, readFileSync as readFileSync4 } from "node:fs";
+import { isAbsolute as isAbsolute3, join as join7, relative as relative3, resolve as resolve6 } from "node:path";
 var MAX_HASH_FILE_BYTES = 16 * 1024 * 1024;
 var MAX_ANTICHEAT_SCAN_BYTES = 1 * 1024 * 1024;
 var HARD_BLOCK_PATTERNS = [
@@ -2705,7 +3293,7 @@ function scanAntiCheatAddedLines(addedDiffText) {
   return violations;
 }
 function scanUntrackedFilesAntiCheat(worktreePath) {
-  const absWt = resolve5(worktreePath);
+  const absWt = resolve6(worktreePath);
   const untrackedRes = runGit(absWt, ["ls-files", "--others", "--exclude-standard", "-z"]);
   if (!untrackedRes.ok || !untrackedRes.stdout) return [];
   const violations = [];
@@ -2713,11 +3301,11 @@ function scanUntrackedFilesAntiCheat(worktreePath) {
   for (const rel of files) {
     let full;
     try {
-      full = assertInsideRoot(join6(absWt, rel), absWt, "untrackedFile");
+      full = assertInsideRoot(join7(absWt, rel), absWt, "untrackedFile");
     } catch {
       continue;
     }
-    if (!existsSync5(full)) continue;
+    if (!existsSync7(full)) continue;
     let st;
     try {
       st = lstatSync3(full);
@@ -2727,7 +3315,7 @@ function scanUntrackedFilesAntiCheat(worktreePath) {
     if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_ANTICHEAT_SCAN_BYTES) continue;
     let buf;
     try {
-      buf = readFileSync3(full);
+      buf = readFileSync4(full);
     } catch {
       continue;
     }
@@ -2819,7 +3407,7 @@ function hashFileOrDir(hasher, worktreeRoot, absTarget) {
       );
     }
     const rel = normalizeRepoRelPath(relative3(worktreeRoot, absTarget));
-    const bytes = readFileSync3(absTarget);
+    const bytes = readFileSync4(absTarget);
     hasher.update(`FILE:${rel}:${bytes.byteLength}
 `);
     hasher.update(bytes);
@@ -2829,16 +3417,16 @@ function hashFileOrDir(hasher, worktreeRoot, absTarget) {
   if (st.isDirectory()) {
     const names = readdirSync4(absTarget).sort((a, b) => a.localeCompare(b));
     for (const name2 of names) {
-      hashFileOrDir(hasher, worktreeRoot, join6(absTarget, name2));
+      hashFileOrDir(hasher, worktreeRoot, join7(absTarget, name2));
     }
   }
 }
 function computeFrozenContractsHash(repoRoot) {
-  const absRoot = resolve5(repoRoot);
+  const absRoot = resolve6(repoRoot);
   const targets = ["tests/contracts", "scripts/check-arch.mjs", ".devflow/config.json", ".githooks"];
   const files = [];
   const walk = (absTarget) => {
-    if (!existsSync5(absTarget)) return;
+    if (!existsSync7(absTarget)) return;
     let st;
     try {
       st = lstatSync3(absTarget);
@@ -2849,19 +3437,19 @@ function computeFrozenContractsHash(repoRoot) {
     if (st.isFile()) {
       if (st.size > MAX_HASH_FILE_BYTES) return;
       const rel = normalizeRepoRelPath(relative3(absRoot, absTarget));
-      const sha256 = createHash2("sha256").update(readFileSync3(absTarget)).digest("hex");
+      const sha256 = createHash2("sha256").update(readFileSync4(absTarget)).digest("hex");
       files.push({ path: rel, sha256 });
       return;
     }
     if (st.isDirectory()) {
       const entries = readdirSync4(absTarget).sort((a, b) => a.localeCompare(b));
       for (const name2 of entries) {
-        walk(join6(absTarget, name2));
+        walk(join7(absTarget, name2));
       }
     }
   };
   for (const relTarget of targets) {
-    walk(join6(absRoot, relTarget));
+    walk(join7(absRoot, relTarget));
   }
   files.sort((a, b) => a.path.localeCompare(b.path));
   const rootHasher = createHash2("sha256");
@@ -2872,7 +3460,7 @@ function computeFrozenContractsHash(repoRoot) {
   return { rootSha256: rootHasher.digest("hex"), files };
 }
 function computeWorktreeArtifactHash(worktreePath, artifactPaths = [], options = {}) {
-  const absWt = resolve5(worktreePath);
+  const absWt = resolve6(worktreePath);
   const hasher = createHash2("sha256");
   if (options.baseHeadSha?.trim()) {
     hasher.update("TARGET_BASE_SHA\n");
@@ -2909,8 +3497,8 @@ function computeWorktreeArtifactHash(worktreePath, artifactPaths = [], options =
     const untracked = untrackedRes.stdout.split("\0").map(normalizeRepoRelPath).filter(Boolean).sort();
     hasher.update("UNTRACKED\n");
     for (const rel of untracked) {
-      const full = assertInsideRoot(join6(absWt, rel), absWt, "untrackedFile");
-      if (existsSync5(full)) {
+      const full = assertInsideRoot(join7(absWt, rel), absWt, "untrackedFile");
+      if (existsSync7(full)) {
         hashFileOrDir(hasher, absWt, full);
       }
     }
@@ -2925,8 +3513,8 @@ function computeWorktreeArtifactHash(worktreePath, artifactPaths = [], options =
           403
         );
       }
-      const full = assertInsideRoot(join6(absWt, rawArt), absWt, "artifactPath");
-      if (existsSync5(full)) {
+      const full = assertInsideRoot(join7(absWt, rawArt), absWt, "artifactPath");
+      if (existsSync7(full)) {
         hashFileOrDir(hasher, absWt, full);
       } else {
         hasher.update(`MISSING:${rawArt}
@@ -2946,7 +3534,7 @@ function runMechanicalGate(input) {
   const untrackedAntiCheat = [];
   const allowedPathViolations = [];
   if (input.worktreePath) {
-    const absWt = resolve5(input.worktreePath);
+    const absWt = resolve6(input.worktreePath);
     const baseRef = input.baseRef?.trim() ? assertValidGitRef(input.baseRef, "baseRef") : void 0;
     if (!input.changedPaths) {
       changedPaths = collectWorktreeChangedPaths(absWt, baseRef);
@@ -2971,8 +3559,8 @@ function runMechanicalGate(input) {
       if ((rel === "package.json" || rel.endsWith("/package.json")) && !pkgComparisons[rel]) {
         const refForBase = baseRef ?? "HEAD";
         const beforeRes = runGit(absWt, ["show", `${refForBase}:${rel}`]);
-        const full = resolve5(absWt, rel);
-        const after = existsSync5(full) ? readFileSync3(full, "utf8") : null;
+        const full = resolve6(absWt, rel);
+        const after = existsSync7(full) ? readFileSync4(full, "utf8") : null;
         pkgComparisons[rel] = {
           before: beforeRes.ok ? beforeRes.stdout : null,
           after
@@ -3038,7 +3626,7 @@ function buildBlindReviewPacket(input) {
 }
 
 // src/store-slice2.ts
-import { randomUUID } from "node:crypto";
+import { randomUUID as randomUUID3 } from "node:crypto";
 
 // src/memory-outbox-worker.ts
 import { createHash as createHash3 } from "node:crypto";
@@ -3724,7 +4312,7 @@ function assertNoSubstepCycle(existingEdges, substepId, newDeps) {
 function createSubstep(store, input) {
   const taskId = assertNonEmptyString(input.taskId, "substep.taskId");
   const title = assertNonEmptyString(input.title, "substep.title");
-  const id = input.id?.trim() || `sub_${randomUUID().slice(0, 8)}`;
+  const id = input.id?.trim() || `sub_${randomUUID3().slice(0, 8)}`;
   const allowedPaths = (input.allowedPaths ?? []).map(normalizeRepoRelPath).filter(Boolean);
   const dependsOn = Array.from(
     new Set((input.dependsOnSubstepIds ?? []).map((d) => String(d).trim()).filter(Boolean))
@@ -4168,7 +4756,7 @@ async function executeVerifyAndReview(deps, taskId, implSummary, explicitImplSes
   const project = deps.resolveProject(task.projectId);
   if (!project) return;
   const wt = project.isGitRepo ? getTaskWorktree(store, task.id) : null;
-  const wtPath = wt && existsSync6(wt.worktreePath) ? wt.worktreePath : void 0;
+  const wtPath = wt && existsSync8(wt.worktreePath) ? wt.worktreePath : void 0;
   const activeSubsteps = listSubsteps(store, task.id).filter(
     (s) => s.kind === "write_code" && s.allowedPaths.length > 0
   );
@@ -4379,6 +4967,211 @@ async function executeVerifyAndReview(deps, taskId, implSummary, explicitImplSes
   }
 }
 
+// src/dsh-orchestrator-worktree.ts
+import { existsSync as existsSync9 } from "node:fs";
+function prepareTaskExecutionWorktree(deps) {
+  if (!deps.project.isGitRepo) {
+    return { execCwd: deps.project.rootPath, branchName: null, baseHeadSha: null };
+  }
+  const existingWt = getTaskWorktree(deps.store, deps.task.id);
+  if (existingWt && existsSync9(existingWt.worktreePath)) {
+    return {
+      execCwd: existingWt.worktreePath,
+      branchName: existingWt.branchName,
+      baseHeadSha: existingWt.baseHeadSha
+    };
+  }
+  const wt = createTaskWorktree({
+    projectRoot: deps.project.rootPath,
+    projectId: deps.project.id,
+    taskId: deps.task.id,
+    dshHome: deps.dshHome
+  });
+  upsertTaskWorktree(deps.store, {
+    taskId: deps.task.id,
+    projectId: deps.project.id,
+    worktreePath: wt.worktreePath,
+    branchName: wt.branchName,
+    baseHeadSha: wt.baseHeadSha
+  });
+  attachWorkspaceNodeModulesJunctions(deps.project.rootPath, wt.worktreePath);
+  return { execCwd: wt.worktreePath, branchName: wt.branchName, baseHeadSha: wt.baseHeadSha };
+}
+function commitWorktreeChangesIfClean(input) {
+  if (!input.isGitRepo || !input.branchName) return false;
+  const preGate = runMechanicalGate({ worktreePath: input.execCwd, baseRef: input.baseHeadSha ?? void 0 });
+  if (preGate.pathPolicy.status === "blocked") return false;
+  const st = runGit(input.execCwd, ["status", "--porcelain=v1"]);
+  if (!st.ok || st.stdout.trim().length === 0) return false;
+  const addRes = runGit(input.execCwd, ["add", "-A", "--", ".", ":!node_modules"]);
+  if (!addRes.ok) {
+    input.logger?.warn?.("dsh-task-board: worktree git add failed:", addRes.stderr);
+    return false;
+  }
+  const commitRes = runGit(input.execCwd, [
+    "-c",
+    "user.name=DSH Task Board",
+    "-c",
+    "user.email=tb@local.invalid",
+    "commit",
+    "-m",
+    `feat(task): ${input.task.title.slice(0, 60)} (v${input.task.specVersion})`
+  ]);
+  if (!commitRes.ok) {
+    input.logger?.warn?.("dsh-task-board: worktree git commit failed:", commitRes.stderr);
+    return false;
+  }
+  return true;
+}
+async function executeImplementPhase(deps, task0, project) {
+  const abort = new AbortController();
+  deps.setInFlight(task0.id, { role: "implement", specVersion: task0.specVersion, sessionId: "", abort });
+  let runId = null;
+  let implSessionId = "";
+  let implSummary = "";
+  let nodeId = "";
+  try {
+    const picked = await pickOrchestratorNodeId({
+      store: deps.store,
+      discovery: deps.discovery,
+      task: task0,
+      role: "implement"
+    });
+    if (!picked) {
+      deps.store.markStoppedOffline(task0.id, task0.assignedNodeId || "dsh:default", "\u672C\u673A\u6682\u65E0\u5728\u7EBF DSH \u6A21\u578B\u8282\u70B9");
+      return null;
+    }
+    nodeId = picked;
+    if (abort.signal.aborted || deps.isStopped()) return null;
+    let current = task0;
+    if (current.stage === "queued") {
+      current = deps.harnessPool.dispatchOrClaimTask({
+        taskId: current.id,
+        nodeId,
+        expectedSpecVersion: current.specVersion
+      });
+    }
+    const wt = prepareTaskExecutionWorktree({ store: deps.store, task: current, project, dshHome: deps.dshHome });
+    implSessionId = await createRealOrchestratorSession({
+      sc: deps.sc,
+      workspaceRegistry: deps.workspaceRegistry,
+      discovery: deps.discovery,
+      cwd: wt.execCwd,
+      title: `[\u5F00\u53D1] ${current.title.slice(0, 28)}`,
+      nodeId,
+      signal: abort.signal,
+      logger: deps.logger
+    });
+    if (abort.signal.aborted || deps.isStopped()) {
+      safeCancelOrchestratorSession(deps.sc, implSessionId);
+      return null;
+    }
+    deps.setInFlight(task0.id, { role: "implement", specVersion: current.specVersion, sessionId: implSessionId, abort });
+    const run = deps.store.registerRun({
+      taskId: current.id,
+      specVersion: current.specVersion,
+      role: "implement",
+      nodeId,
+      sessionId: implSessionId
+    });
+    runId = run.id;
+    deps.store.appendMessage({
+      taskId: current.id,
+      senderKind: "ai",
+      senderId: nodeId,
+      senderSessionId: implSessionId,
+      content: project.isGitRepo ? `\u5DF2\u521B\u5EFA\u4ED3\u5916\u9694\u79BB\u526F\u672C\uFF08\u5206\u652F \`${wt.branchName}\`\uFF09\u5E76\u62C9\u8D77\u672C\u673A DSH \u4F1A\u8BDD\u5F00\u59CB\u5B9E\u73B0\u3002\u4F60\u53EF\u4EE5\u70B9\u51FB\u300C\u67E5\u770B AI \u6267\u884C\u8FC7\u7A0B\u300D\u5B9E\u65F6\u56F4\u89C2\u3002` : "\u5DF2\u62C9\u8D77\u672C\u673A DSH \u4F1A\u8BDD\u5728\u76EE\u5F55\u5185\u4E32\u884C\u5B9E\u73B0\uFF08\u975E Git \u6587\u4EF6\u5939\u65E0\u5206\u652F\u9694\u79BB\uFF09\u3002"
+    });
+    const prompt = buildImplementPrompt({
+      task: current,
+      execCwd: wt.execCwd,
+      isGitWorktree: project.isGitRepo,
+      recentMessages: deps.store.listMessages(current.id)
+    });
+    const promoted = await promoteTaskAttachmentsToPromptParts({
+      store: deps.store,
+      taskId: current.id,
+      sessionId: implSessionId,
+      dshHome: deps.dshHome,
+      fileUploads: deps.fileUploads,
+      signal: abort.signal,
+      logger: deps.logger
+    });
+    const turnRes = await runOrchestratorTurn({
+      sc: deps.sc,
+      turnTimeoutMs: deps.turnTimeoutMs,
+      sessionId: implSessionId,
+      promptText: prompt,
+      afterSeq: -1,
+      signal: abort.signal,
+      promoted,
+      logger: deps.logger
+    });
+    implSummary = turnRes.text || "\u5F00\u53D1\u4F1A\u8BDD\u5DF2\u5B8C\u6210\u6267\u884C\u3002";
+    if (!deps.isTaskStillValid(task0.id, current.specVersion, abort.signal)) {
+      deps.store.completeRun({
+        runId: run.id,
+        submittedSpecVersion: current.specVersion,
+        outcome: "failed",
+        summary: "Cancelled or fenced by newer specVersion"
+      });
+      return null;
+    }
+    commitWorktreeChangesIfClean({
+      execCwd: wt.execCwd,
+      branchName: wt.branchName,
+      baseHeadSha: wt.baseHeadSha,
+      isGitRepo: project.isGitRepo,
+      task: current,
+      logger: deps.logger
+    });
+    deps.store.completeRun({
+      runId: run.id,
+      submittedSpecVersion: current.specVersion,
+      outcome: "accepted",
+      summary: implSummary.slice(0, 400)
+    });
+    deps.store.transitionStage({
+      taskId: current.id,
+      toStage: "verifying",
+      expectedSpecVersion: current.specVersion,
+      reason: "implement_completed"
+    });
+    deps.store.appendMessage({
+      taskId: current.id,
+      senderKind: "ai",
+      senderId: nodeId,
+      senderSessionId: implSessionId,
+      content: `\u5F00\u53D1\u5DF2\u5B8C\u6210\uFF0C\u51C6\u5907\u8FDB\u5165\u53CC\u5173\u81EA\u52A8\u68C0\u67E5\uFF1A
+${implSummary.slice(0, 600)}`
+    });
+    return { implSummary, implSessionId, nodeId };
+  } catch (err) {
+    if (runId) {
+      try {
+        deps.store.completeRun({
+          runId,
+          submittedSpecVersion: task0.specVersion,
+          outcome: "failed",
+          summary: err instanceof Error ? err.message : String(err)
+        });
+      } catch {
+      }
+    }
+    if (!abort.signal.aborted && !deps.isStopped()) {
+      deps.store.appendMessage({
+        taskId: task0.id,
+        senderKind: "system",
+        senderId: "orchestrator",
+        content: `\u5F00\u53D1\u4F1A\u8BDD\u5F02\u5E38\u4E2D\u65AD\uFF1A${err instanceof Error ? err.message : String(err)}`
+      });
+    }
+    return null;
+  } finally {
+    deps.clearInFlight(task0.id, abort);
+  }
+}
+
 // src/dsh-session-orchestrator.ts
 var DshSessionOrchestrator = class {
   store;
@@ -4387,6 +5180,8 @@ var DshSessionOrchestrator = class {
   previewManager;
   sc;
   workspaceRegistry;
+  fileUploads;
+  getFileUploads;
   modelDiscovery;
   getModelDiscovery;
   dshHome;
@@ -4403,6 +5198,8 @@ var DshSessionOrchestrator = class {
     this.previewManager = options.previewManager;
     this.sc = options.sessionController;
     this.workspaceRegistry = options.workspaceRegistry;
+    this.fileUploads = options.fileUploads;
+    this.getFileUploads = options.getFileUploads;
     this.modelDiscovery = options.modelDiscovery;
     this.getModelDiscovery = options.getModelDiscovery;
     this.dshHome = options.dshHome;
@@ -4411,9 +5208,7 @@ var DshSessionOrchestrator = class {
   }
   start() {
     if (this.unsubBus || this.stopped) return;
-    this.unsubBus = this.bus.subscribe((ev) => {
-      this.handleEvent(ev);
-    });
+    this.unsubBus = this.bus.subscribe((ev) => this.handleEvent(ev));
   }
   stop() {
     this.stopped = true;
@@ -4423,14 +5218,9 @@ var DshSessionOrchestrator = class {
     }
     for (const [taskId, turn] of this.inFlight) {
       turn.abort.abort();
-      this.safeCancelSession(turn.sessionId);
+      safeCancelOrchestratorSession(this.sc, turn.sessionId);
       this.inFlight.delete(taskId);
     }
-  }
-  safeCancelSession(sessionId) {
-    if (!sessionId || typeof this.sc.cancel !== "function") return;
-    void Promise.resolve().then(() => this.sc.cancel?.({ sessionId })).catch(() => {
-    });
   }
   getStatus() {
     return {
@@ -4468,9 +5258,7 @@ var DshSessionOrchestrator = class {
     if (this.stopped) return;
     queueMicrotask(() => {
       if (this.stopped) return;
-      void work().catch((err) => {
-        this.logger?.warn?.("dsh-task-board: orchestrator task error:", err);
-      });
+      void work().catch((err) => this.logger?.warn?.("dsh-task-board: orchestrator task error:", err));
     });
   }
   handleEvent(ev) {
@@ -4482,25 +5270,19 @@ var DshSessionOrchestrator = class {
     }
     if (ev.type === "task.created") {
       const task = this.store.getTask(taskId);
-      if (task && task.stage === "confirm" && !task.paused) {
-        this.schedule(() => this.runExploreTurn(taskId));
-      }
+      if (task && task.stage === "confirm" && !task.paused) this.schedule(() => this.runExploreTurn(taskId));
       return;
     }
     if (ev.type === "task.message_added") {
       const msg = ev.payload.message;
       if (msg?.senderKind !== "human") return;
       const task = this.store.getTask(taskId);
-      if (task && task.stage === "confirm" && !task.paused) {
-        this.schedule(() => this.runExploreTurn(taskId));
-      }
+      if (task && task.stage === "confirm" && !task.paused) this.schedule(() => this.runExploreTurn(taskId));
       return;
     }
     if (ev.type === "task.spec_locked") {
       const task = this.store.getTask(taskId);
-      if (task && task.stage === "queued" && !task.paused) {
-        this.schedule(() => this.runImplementAndVerify(taskId));
-      }
+      if (task && task.stage === "queued" && !task.paused) this.schedule(() => this.runImplementAndVerify(taskId));
       return;
     }
     if (ev.type === "task.stage_changed") {
@@ -4525,28 +5307,22 @@ var DshSessionOrchestrator = class {
     }
     if (ev.type === "task.testing_verdict") {
       const verdict = String(ev.payload.verdict ?? "");
-      if (verdict === "partial_pass" || verdict === "reject_impl") {
-        this.schedule(() => this.runImplementAndVerify(taskId));
-      } else if (verdict === "reject_spec") {
-        this.schedule(() => this.runExploreTurn(taskId));
-      }
+      if (verdict === "partial_pass" || verdict === "reject_impl") this.schedule(() => this.runImplementAndVerify(taskId));
+      else if (verdict === "reject_spec") this.schedule(() => this.runExploreTurn(taskId));
       return;
     }
     if (ev.type === "task.resumed") {
       const task = this.store.getTask(taskId);
       if (!task) return;
-      if (task.stage === "developing" || task.stage === "queued") {
-        this.schedule(() => this.runImplementAndVerify(taskId));
-      } else if (task.stage === "verifying") {
-        this.schedule(() => this.runVerifyAndReview(taskId, ""));
-      }
+      if (task.stage === "developing" || task.stage === "queued") this.schedule(() => this.runImplementAndVerify(taskId));
+      else if (task.stage === "verifying") this.schedule(() => this.runVerifyAndReview(taskId, ""));
     }
   }
   abortTask(taskId) {
     const active = this.inFlight.get(taskId);
     if (!active) return;
     active.abort.abort();
-    this.safeCancelSession(active.sessionId);
+    safeCancelOrchestratorSession(this.sc, active.sessionId);
     this.inFlight.delete(taskId);
   }
   isTaskStillValid(taskId, expectedSpecVersion, signal) {
@@ -4556,136 +5332,34 @@ var DshSessionOrchestrator = class {
     if (latest.specVersion !== expectedSpecVersion) return null;
     return latest;
   }
-  resolveProject(projectId) {
-    return this.store.getProject(projectId);
-  }
   resolveDiscovery() {
     return this.getModelDiscovery?.() ?? this.modelDiscovery ?? null;
   }
-  async pickNodeId(task, role, forbidNodeId) {
-    const discovery = this.resolveDiscovery();
-    if (role === "review") {
-      if (task.reviewerNodeId && task.reviewerNodeId !== forbidNodeId) {
-        const node = this.store.getNode(task.reviewerNodeId);
-        if (node && node.connState === "active_online") return node.id;
-      }
-      if (discovery) {
-        return discovery.getDistinctReviewerNodeId(forbidNodeId ?? "");
-      }
-    }
-    if (task.assignedNodeId && task.assignedNodeId !== forbidNodeId) {
-      const assigned = this.store.getNode(task.assignedNodeId);
-      if (assigned && assigned.connState === "active_online") return assigned.id;
-    }
-    if (discovery) {
-      const def = discovery.getDefaultNodeId();
-      if (def) return def;
-      await discovery.syncModels().catch(() => {
-      });
-      return discovery.getDefaultNodeId();
-    }
-    const online = this.store.listNodes().find(
-      (n) => n.kind === "dsh_local" && n.connState === "active_online"
-    );
-    return online?.id ?? null;
-  }
-  async ensureModelAndTitle(sessionId, nodeId, title, signal) {
-    if (nodeId !== "dsh:default") {
-      const binding = this.resolveDiscovery()?.getModelBinding(nodeId);
-      if (binding && typeof this.sc.selectModel === "function") {
-        try {
-          await this.sc.selectModel(
-            { sessionId, provider: binding.provider, model: binding.model },
-            signal
-          );
-        } catch (err) {
-          this.logger?.warn?.(`dsh-task-board: selectModel failed for ${nodeId}:`, err);
-        }
-      }
-    }
-    if (typeof this.sc.rename === "function") {
-      try {
-        await this.sc.rename({ sessionId, title }, signal);
-      } catch {
-      }
-    }
-  }
-  async createRealSession(cwd, title, nodeId, signal, attachWorkspaceName) {
-    let workspaceId;
-    if (attachWorkspaceName) {
-      if (typeof this.workspaceRegistry?.findByMainDirectory === "function") {
-        try {
-          const existing = await this.workspaceRegistry.findByMainDirectory(cwd);
-          workspaceId = existing?.[0]?.id;
-        } catch {
-          workspaceId = void 0;
-        }
-      }
-      if (!workspaceId && typeof this.workspaceRegistry?.create === "function") {
-        try {
-          const ws = await this.workspaceRegistry.create(cwd, attachWorkspaceName);
-          workspaceId = ws?.id;
-        } catch {
-          workspaceId = void 0;
-        }
-      }
-    }
-    const created = await this.sc.create(
-      workspaceId ? { workspaceId } : { cwd },
-      signal
-    );
-    const sessionId = created.sessionId;
-    await this.ensureModelAndTitle(sessionId, nodeId, title, signal);
-    return sessionId;
-  }
-  async runTurn(sessionId, promptText, afterSeq, signal) {
-    const requestId = `tb_${randomUUID2().slice(0, 12)}`;
-    const promptRes = await this.sc.prompt(
-      {
-        sessionId,
-        requestId,
-        content: [{ type: "text", text: promptText }],
-        mode: "queue"
-      },
-      signal
-    );
-    if (promptRes && promptRes.accepted === false) {
-      throw new Error("DSH session rejected prompt");
-    }
-    const waited = await this.sc.wait(
-      {
-        sessionId,
-        afterSeq,
-        timeoutMs: this.turnTimeoutMs,
-        maxMessages: 24
-      },
-      signal
-    );
-    if (waited.reason === "timeout" || waited.state?.running === true) {
-      throw new Error(`DSH turn incomplete: reason=${waited.reason}`);
-    }
-    const text = extractAssistantTextFromWaitOutput(waited.output?.records);
-    const cursor = typeof waited.state?.cursor === "number" ? waited.state.cursor : afterSeq;
-    return { text, cursor, reason: waited.reason };
+  resolveFileUploads() {
+    return this.getFileUploads?.() ?? this.fileUploads;
   }
   isExternalNode(nodeId) {
     if (!nodeId) return false;
-    const node = this.store.getNode(nodeId);
-    return node?.kind === "external_agent";
+    return this.store.getNode(nodeId)?.kind === "external_agent";
   }
   async runExploreTurn(taskId) {
     if (this.stopped || this.inFlight.has(taskId)) return;
     const task = this.store.getTask(taskId);
     if (!task || task.paused || task.stage !== "confirm") return;
     if (this.isExternalNode(task.assignedNodeId) || this.isExternalNode(task.claimedByNodeId)) return;
-    const project = this.resolveProject(task.projectId);
+    const project = this.store.getProject(task.projectId);
     if (!project) return;
     const abort = new AbortController();
     this.inFlight.set(taskId, { role: "explore", specVersion: task.specVersion, sessionId: "", abort });
     let sessionId = "";
     let runId = null;
     try {
-      const nodeId = await this.pickNodeId(task, "explore");
+      const nodeId = await pickOrchestratorNodeId({
+        store: this.store,
+        discovery: this.resolveDiscovery(),
+        task,
+        role: "explore"
+      });
       if (!nodeId) {
         this.store.markStoppedOffline(task.id, task.assignedNodeId || "dsh:default", "\u672C\u673A\u6682\u65E0\u5728\u7EBF DSH \u6A21\u578B\u8282\u70B9");
         return;
@@ -4697,16 +5371,20 @@ var DshSessionOrchestrator = class {
         sessionId = cached.sessionId;
         afterSeq = cached.lastCursor;
       } else {
-        sessionId = await this.createRealSession(
-          project.rootPath,
-          `[\u6478\u5E95] ${task.title.slice(0, 28)}`,
+        sessionId = await createRealOrchestratorSession({
+          sc: this.sc,
+          workspaceRegistry: this.workspaceRegistry,
+          discovery: this.resolveDiscovery(),
+          cwd: project.rootPath,
+          title: `[\u6478\u5E95] ${task.title.slice(0, 28)}`,
           nodeId,
-          abort.signal,
-          project.name
-        );
+          signal: abort.signal,
+          attachWorkspaceName: project.name,
+          logger: this.logger
+        });
       }
       if (abort.signal.aborted || this.stopped) {
-        this.safeCancelSession(sessionId);
+        safeCancelOrchestratorSession(this.sc, sessionId);
         return;
       }
       this.inFlight.set(taskId, { role: "explore", specVersion: task.specVersion, sessionId, abort });
@@ -4724,10 +5402,27 @@ var DshSessionOrchestrator = class {
         projectName: project.name,
         recentMessages: this.store.listMessages(task.id)
       });
-      const result = await this.runTurn(sessionId, prompt, afterSeq, abort.signal);
+      const promoted = await promoteTaskAttachmentsToPromptParts({
+        store: this.store,
+        taskId: task.id,
+        sessionId,
+        dshHome: this.dshHome,
+        fileUploads: this.resolveFileUploads(),
+        signal: abort.signal,
+        logger: this.logger
+      });
+      const result = await runOrchestratorTurn({
+        sc: this.sc,
+        turnTimeoutMs: this.turnTimeoutMs,
+        sessionId,
+        promptText: prompt,
+        afterSeq,
+        signal: abort.signal,
+        promoted,
+        logger: this.logger
+      });
       this.exploreSessionByTask.set(taskId, { sessionId, lastCursor: result.cursor });
-      const still = this.isTaskStillValid(taskId, task.specVersion, abort.signal);
-      if (!still) {
+      if (!this.isTaskStillValid(taskId, task.specVersion, abort.signal)) {
         this.store.completeRun({
           runId: run.id,
           submittedSpecVersion: task.specVersion,
@@ -4737,19 +5432,8 @@ var DshSessionOrchestrator = class {
         return;
       }
       const replyText = result.text || "\uFF08\u672C\u673A DSH \u4F1A\u8BDD\u5DF2\u5B8C\u6210\u6478\u5E95\u4F46\u672A\u8FD4\u56DE\u6587\u672C\uFF0C\u53EF\u70B9\u51FB\u300C\u67E5\u770B AI \u6267\u884C\u8FC7\u7A0B\u300D\u67E5\u770B\u5B8C\u6574\u8F68\u8FF9\u3002\uFF09";
-      this.store.completeRun({
-        runId: run.id,
-        submittedSpecVersion: task.specVersion,
-        outcome: "accepted",
-        summary: replyText.slice(0, 300)
-      });
-      this.store.appendMessage({
-        taskId: task.id,
-        senderKind: "ai",
-        senderId: nodeId,
-        senderSessionId: sessionId,
-        content: replyText
-      });
+      this.store.completeRun({ runId: run.id, submittedSpecVersion: task.specVersion, outcome: "accepted", summary: replyText.slice(0, 300) });
+      this.store.appendMessage({ taskId: task.id, senderKind: "ai", senderId: nodeId, senderSessionId: sessionId, content: replyText });
     } catch (err) {
       if (runId) {
         try {
@@ -4771,9 +5455,7 @@ var DshSessionOrchestrator = class {
         });
       }
     } finally {
-      if (this.inFlight.get(taskId)?.abort === abort) {
-        this.inFlight.delete(taskId);
-      }
+      if (this.inFlight.get(taskId)?.abort === abort) this.inFlight.delete(taskId);
     }
   }
   async runImplementAndVerify(taskId) {
@@ -4781,183 +5463,32 @@ var DshSessionOrchestrator = class {
     const task0 = this.store.getTask(taskId);
     if (!task0 || task0.paused || task0.stage !== "queued" && task0.stage !== "developing") return;
     if (this.isExternalNode(task0.assignedNodeId) || this.isExternalNode(task0.claimedByNodeId)) return;
-    const project = this.resolveProject(task0.projectId);
+    const project = this.store.getProject(task0.projectId);
     if (!project) return;
-    const abort = new AbortController();
-    this.inFlight.set(taskId, { role: "implement", specVersion: task0.specVersion, sessionId: "", abort });
-    let runId = null;
-    let implSessionId = "";
-    let implSummary = "";
-    let nodeId = "";
-    let execCwd = project.rootPath;
-    let branchName = null;
-    let baseHeadSha = null;
-    try {
-      const picked = await this.pickNodeId(task0, "implement");
-      if (!picked) {
-        this.store.markStoppedOffline(task0.id, task0.assignedNodeId || "dsh:default", "\u672C\u673A\u6682\u65E0\u5728\u7EBF DSH \u6A21\u578B\u8282\u70B9");
-        return;
-      }
-      nodeId = picked;
-      if (abort.signal.aborted || this.stopped) return;
-      let current = task0;
-      if (current.stage === "queued") {
-        current = this.harnessPool.dispatchOrClaimTask({
-          taskId: current.id,
-          nodeId,
-          expectedSpecVersion: current.specVersion
-        });
-      }
-      if (project.isGitRepo) {
-        const existingWt = getTaskWorktree(this.store, current.id);
-        if (existingWt && existsSync7(existingWt.worktreePath)) {
-          execCwd = existingWt.worktreePath;
-          branchName = existingWt.branchName;
-          baseHeadSha = existingWt.baseHeadSha;
-        } else {
-          const wt = createTaskWorktree({
-            projectRoot: project.rootPath,
-            projectId: project.id,
-            taskId: current.id,
-            dshHome: this.dshHome
-          });
-          upsertTaskWorktree(this.store, {
-            taskId: current.id,
-            projectId: project.id,
-            worktreePath: wt.worktreePath,
-            branchName: wt.branchName,
-            baseHeadSha: wt.baseHeadSha
-          });
-          attachWorkspaceNodeModulesJunctions(project.rootPath, wt.worktreePath);
-          execCwd = wt.worktreePath;
-          branchName = wt.branchName;
-          baseHeadSha = wt.baseHeadSha;
-        }
-      }
-      implSessionId = await this.createRealSession(
-        execCwd,
-        `[\u5F00\u53D1] ${current.title.slice(0, 28)}`,
-        nodeId,
-        abort.signal
-      );
-      if (abort.signal.aborted || this.stopped) {
-        this.safeCancelSession(implSessionId);
-        return;
-      }
-      this.inFlight.set(taskId, {
-        role: "implement",
-        specVersion: current.specVersion,
-        sessionId: implSessionId,
-        abort
-      });
-      const run = this.store.registerRun({
-        taskId: current.id,
-        specVersion: current.specVersion,
-        role: "implement",
-        nodeId,
-        sessionId: implSessionId
-      });
-      runId = run.id;
-      this.store.appendMessage({
-        taskId: current.id,
-        senderKind: "ai",
-        senderId: nodeId,
-        senderSessionId: implSessionId,
-        content: project.isGitRepo ? `\u5DF2\u521B\u5EFA\u4ED3\u5916\u9694\u79BB\u526F\u672C\uFF08\u5206\u652F \`${branchName}\`\uFF09\u5E76\u62C9\u8D77\u672C\u673A DSH \u4F1A\u8BDD\u5F00\u59CB\u5B9E\u73B0\u3002\u4F60\u53EF\u4EE5\u70B9\u51FB\u300C\u67E5\u770B AI \u6267\u884C\u8FC7\u7A0B\u300D\u5B9E\u65F6\u56F4\u89C2\u3002` : "\u5DF2\u62C9\u8D77\u672C\u673A DSH \u4F1A\u8BDD\u5728\u76EE\u5F55\u5185\u4E32\u884C\u5B9E\u73B0\uFF08\u975E Git \u6587\u4EF6\u5939\u65E0\u5206\u652F\u9694\u79BB\uFF09\u3002"
-      });
-      const prompt = buildImplementPrompt({
-        task: current,
-        execCwd,
-        isGitWorktree: project.isGitRepo,
-        recentMessages: this.store.listMessages(current.id)
-      });
-      const turnRes = await this.runTurn(implSessionId, prompt, -1, abort.signal);
-      implSummary = turnRes.text || "\u5F00\u53D1\u4F1A\u8BDD\u5DF2\u5B8C\u6210\u6267\u884C\u3002";
-      const still = this.isTaskStillValid(taskId, current.specVersion, abort.signal);
-      if (!still) {
-        this.store.completeRun({
-          runId: run.id,
-          submittedSpecVersion: current.specVersion,
-          outcome: "failed",
-          summary: "Cancelled or fenced by newer specVersion"
-        });
-        return;
-      }
-      if (project.isGitRepo && branchName) {
-        const preGate = runMechanicalGate({
-          worktreePath: execCwd,
-          baseRef: baseHeadSha ?? void 0
-        });
-        if (preGate.pathPolicy.status !== "blocked") {
-          const st = runGit(execCwd, ["status", "--porcelain=v1"]);
-          if (st.ok && st.stdout.trim().length > 0) {
-            const addRes = runGit(execCwd, ["add", "-A", "--", ".", ":!node_modules"]);
-            if (!addRes.ok) {
-              this.logger?.warn?.("dsh-task-board: worktree git add failed:", addRes.stderr);
-            } else {
-              const commitRes = runGit(execCwd, [
-                "-c",
-                "user.name=DSH Task Board",
-                "-c",
-                "user.email=tb@local.invalid",
-                "commit",
-                "-m",
-                `feat(task): ${current.title.slice(0, 60)} (v${current.specVersion})`
-              ]);
-              if (!commitRes.ok) {
-                this.logger?.warn?.("dsh-task-board: worktree git commit failed:", commitRes.stderr);
-              }
-            }
-          }
-        }
-      }
-      this.store.completeRun({
-        runId: run.id,
-        submittedSpecVersion: current.specVersion,
-        outcome: "accepted",
-        summary: implSummary.slice(0, 400)
-      });
-      this.store.transitionStage({
-        taskId: current.id,
-        toStage: "verifying",
-        expectedSpecVersion: current.specVersion,
-        reason: "implement_completed"
-      });
-      this.store.appendMessage({
-        taskId: current.id,
-        senderKind: "ai",
-        senderId: nodeId,
-        senderSessionId: implSessionId,
-        content: `\u5F00\u53D1\u5DF2\u5B8C\u6210\uFF0C\u51C6\u5907\u8FDB\u5165\u53CC\u5173\u81EA\u52A8\u68C0\u67E5\uFF1A
-${implSummary.slice(0, 600)}`
-      });
-    } catch (err) {
-      if (runId) {
-        try {
-          this.store.completeRun({
-            runId,
-            submittedSpecVersion: task0.specVersion,
-            outcome: "failed",
-            summary: err instanceof Error ? err.message : String(err)
-          });
-        } catch {
-        }
-      }
-      if (!abort.signal.aborted && !this.stopped) {
-        this.store.appendMessage({
-          taskId: task0.id,
-          senderKind: "system",
-          senderId: "orchestrator",
-          content: `\u5F00\u53D1\u4F1A\u8BDD\u5F02\u5E38\u4E2D\u65AD\uFF1A${err instanceof Error ? err.message : String(err)}`
-        });
-      }
-      return;
-    } finally {
-      if (this.inFlight.get(taskId)?.abort === abort) {
-        this.inFlight.delete(taskId);
-      }
+    const handoff = await executeImplementPhase(
+      {
+        store: this.store,
+        harnessPool: this.harnessPool,
+        sc: this.sc,
+        workspaceRegistry: this.workspaceRegistry,
+        discovery: this.resolveDiscovery(),
+        fileUploads: this.resolveFileUploads(),
+        dshHome: this.dshHome,
+        turnTimeoutMs: this.turnTimeoutMs,
+        isStopped: () => this.stopped,
+        setInFlight: (id, turn) => this.inFlight.set(id, turn),
+        clearInFlight: (id, abort) => {
+          if (this.inFlight.get(id)?.abort === abort) this.inFlight.delete(id);
+        },
+        isTaskStillValid: (id, specV, sig) => this.isTaskStillValid(id, specV, sig),
+        logger: this.logger
+      },
+      task0,
+      project
+    );
+    if (handoff) {
+      await this.runVerifyAndReview(taskId, handoff.implSummary, handoff.implSessionId, handoff.nodeId);
     }
-    await this.runVerifyAndReview(taskId, implSummary, implSessionId, nodeId);
   }
   async runVerifyAndReview(taskId, implSummary, explicitImplSessionId, explicitImplNodeId) {
     await executeVerifyAndReview(
@@ -4971,11 +5502,34 @@ ${implSummary.slice(0, 600)}`
         clearInFlight: (id, abort) => {
           if (this.inFlight.get(id)?.abort === abort) this.inFlight.delete(id);
         },
-        resolveProject: (pid) => this.resolveProject(pid),
-        pickNodeId: (t, role, forbid) => this.pickNodeId(t, role, forbid),
-        createRealSession: (cwd, title, nodeId, sig) => this.createRealSession(cwd, title, nodeId, sig),
-        cancelSession: (sid) => this.safeCancelSession(sid),
-        runTurn: (sid, prompt, afterSeq, sig) => this.runTurn(sid, prompt, afterSeq, sig),
+        resolveProject: (pid) => this.store.getProject(pid),
+        pickNodeId: (t, role, forbid) => pickOrchestratorNodeId({
+          store: this.store,
+          discovery: this.resolveDiscovery(),
+          task: t,
+          role,
+          forbidNodeId: forbid
+        }),
+        createRealSession: (cwd, title, nodeId, sig) => createRealOrchestratorSession({
+          sc: this.sc,
+          workspaceRegistry: this.workspaceRegistry,
+          discovery: this.resolveDiscovery(),
+          cwd,
+          title,
+          nodeId,
+          signal: sig,
+          logger: this.logger
+        }),
+        cancelSession: (sid) => safeCancelOrchestratorSession(this.sc, sid),
+        runTurn: (sid, prompt, afterSeq, sig) => runOrchestratorTurn({
+          sc: this.sc,
+          turnTimeoutMs: this.turnTimeoutMs,
+          sessionId: sid,
+          promptText: prompt,
+          afterSeq,
+          signal: sig,
+          logger: this.logger
+        }),
         isTaskStillValid: (id, specV, sig) => this.isTaskStillValid(id, specV, sig),
         logWarn: (msg, err) => this.logger?.warn?.(msg, err)
       },
@@ -4986,6 +5540,1019 @@ ${implSummary.slice(0, 600)}`
     );
   }
 };
+
+// src/http-routes-attachments.ts
+import { createHash as createHash5, randomUUID as randomUUID4 } from "node:crypto";
+import {
+  createReadStream as createReadStream2,
+  createWriteStream,
+  existsSync as existsSync10,
+  readFileSync as readFileSync5,
+  renameSync as renameSync2,
+  statSync as statSync3,
+  unlinkSync as unlinkSync5,
+  writeFileSync as writeFileSync3
+} from "node:fs";
+import { join as join8 } from "node:path";
+
+// src/attachment-security.ts
+var MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+var MAX_IMAGE_DIMENSION = 8192;
+var MAX_IMAGE_PIXELS = 335e5;
+var MAX_GIF_DIMENSION = 4096;
+var MAX_PNG_METADATA_BYTES = 256 * 1024;
+var MIME_TO_EXT = {
+  "image/png": "png",
+  "image/jpeg": "jpg",
+  "image/webp": "webp",
+  "image/gif": "gif",
+  "text/plain": "txt"
+};
+var FORBIDDEN_MIMES = /* @__PURE__ */ new Set([
+  "image/svg+xml",
+  "text/html",
+  "application/xhtml+xml",
+  "application/javascript",
+  "text/javascript",
+  "application/ecmascript",
+  "text/ecmascript",
+  "application/x-javascript"
+]);
+var FORBIDDEN_EXTENSIONS = /* @__PURE__ */ new Set([
+  ".svg",
+  ".svgz",
+  ".html",
+  ".htm",
+  ".xhtml",
+  ".js",
+  ".mjs",
+  ".cjs"
+]);
+var PNG_MAGIC = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+var PNG_METADATA_CHUNKS = /* @__PURE__ */ new Set(["zTXt", "iCCP", "iTXt", "tEXt"]);
+var UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });
+function rejectMime(message, details) {
+  throw new BoardDomainError("ATTACHMENT_MIME_MISMATCH", message, 415, details);
+}
+function normalizeDeclaredMime(raw) {
+  if (!raw) return "";
+  const base = raw.split(";", 1)[0]?.trim().toLowerCase() ?? "";
+  if (base === "image/jpg") return "image/jpeg";
+  return base;
+}
+function sanitizeAttachmentFilename(rawName) {
+  const raw = (rawName ?? "").replace(/[\x00-\x1f\x7f]/g, "").trim();
+  const base = raw.split(/[\\/]/).pop()?.trim() ?? "";
+  const cleaned = base.replace(/[:<>|?*"]/g, "_").replace(/\.\.+/g, ".").replace(/^\.+/, "").trim().slice(0, 120);
+  return cleaned || "attachment";
+}
+function buildAttachmentContentDisposition(filename, disposition) {
+  const safe = sanitizeAttachmentFilename(filename);
+  const asciiFallback = safe.replace(/[^\x20-\x7e]/g, "_").replace(/["\\;]/g, "_") || "attachment";
+  const encoded = encodeURIComponent(safe).replace(
+    /[!'()*]/g,
+    (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`
+  );
+  return `${disposition}; filename="${asciiFallback}"; filename*=UTF-8''${encoded}`;
+}
+function assertDimensionsWithinCap(width, height, maxDim, format) {
+  if (!Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0) {
+    rejectMime(`Invalid ${format} image dimensions`, { format, width, height });
+  }
+  if (width > maxDim || height > maxDim) {
+    rejectMime(`${format} dimensions ${width}x${height} exceed ${maxDim}x${maxDim} limit`, {
+      reason: "PIXEL_BOMB",
+      format,
+      width,
+      height,
+      maxDim
+    });
+  }
+  if (width * height > MAX_IMAGE_PIXELS) {
+    rejectMime(
+      `${format} total pixel count (${width * height}) exceeds ${MAX_IMAGE_PIXELS} limit`,
+      { reason: "PIXEL_BOMB", format, width, height, maxPixels: MAX_IMAGE_PIXELS }
+    );
+  }
+}
+function inspectPng(buf) {
+  if (buf.length < 33) {
+    rejectMime("Truncated PNG image");
+  }
+  let offset = 8;
+  let width = 0;
+  let height = 0;
+  let sawIhdr = false;
+  let sawIend = false;
+  let cumulativeMetadataBytes = 0;
+  while (offset < buf.length) {
+    if (offset + 12 > buf.length) {
+      rejectMime("Truncated PNG chunk header");
+    }
+    const chunkLen = buf.readUInt32BE(offset);
+    const chunkType = buf.subarray(offset + 4, offset + 8).toString("latin1");
+    const dataStart = offset + 8;
+    const chunkEnd = dataStart + chunkLen + 4;
+    if (chunkLen > 2147483647 || chunkEnd > buf.length) {
+      rejectMime(`Malformed PNG chunk "${chunkType}" extends beyond file boundary`);
+    }
+    if (!sawIhdr) {
+      if (chunkType !== "IHDR" || chunkLen !== 13) {
+        rejectMime("PNG must begin with a valid 13-byte IHDR chunk");
+      }
+      width = buf.readUInt32BE(dataStart);
+      height = buf.readUInt32BE(dataStart + 4);
+      assertDimensionsWithinCap(width, height, MAX_IMAGE_DIMENSION, "PNG");
+      sawIhdr = true;
+    } else if (PNG_METADATA_CHUNKS.has(chunkType)) {
+      cumulativeMetadataBytes += chunkLen;
+      if (cumulativeMetadataBytes > MAX_PNG_METADATA_BYTES) {
+        rejectMime(
+          `PNG metadata chunks (${cumulativeMetadataBytes} B) exceed ${MAX_PNG_METADATA_BYTES} B limit`,
+          { reason: "PNG_METADATA_BOMB", metadataBytes: cumulativeMetadataBytes }
+        );
+      }
+    }
+    if (chunkType === "IEND") {
+      if (chunkLen !== 0) {
+        rejectMime("PNG IEND chunk must have zero length");
+      }
+      if (chunkEnd < buf.length) {
+        rejectMime("Trailing bytes detected after PNG IEND chunk (polyglot payload rejected)", {
+          reason: "TRAILING_BYTES_POLYGLOT",
+          format: "PNG",
+          trailingBytes: buf.length - chunkEnd
+        });
+      }
+      sawIend = true;
+      break;
+    }
+    offset = chunkEnd;
+  }
+  if (!sawIhdr || !sawIend) {
+    rejectMime("PNG image missing required IHDR or IEND chunk");
+  }
+  return { width, height };
+}
+var JPEG_SOF_MARKERS = /* @__PURE__ */ new Set([
+  192,
+  193,
+  194,
+  195,
+  197,
+  198,
+  199,
+  201,
+  202,
+  203,
+  205,
+  206,
+  207
+]);
+function inspectJpeg(buf) {
+  if (buf.length < 4 || buf[0] !== 255 || buf[1] !== 216) {
+    rejectMime("Malformed JPEG header");
+  }
+  let pos = 2;
+  let width = 0;
+  let height = 0;
+  let sawSof = false;
+  let sawEoi = false;
+  while (pos < buf.length) {
+    if (buf[pos] !== 255) {
+      rejectMime("Malformed JPEG marker alignment");
+    }
+    while (pos < buf.length && buf[pos] === 255) pos += 1;
+    if (pos >= buf.length) {
+      rejectMime("Truncated JPEG marker");
+    }
+    const marker = buf[pos];
+    pos += 1;
+    if (marker === 217) {
+      if (pos < buf.length) {
+        rejectMime("Trailing bytes detected after JPEG EOI marker (polyglot payload rejected)", {
+          reason: "TRAILING_BYTES_POLYGLOT",
+          format: "JPEG",
+          trailingBytes: buf.length - pos
+        });
+      }
+      sawEoi = true;
+      break;
+    }
+    if (marker === 1 || marker >= 208 && marker <= 215) {
+      continue;
+    }
+    if (pos + 2 > buf.length) {
+      rejectMime("Truncated JPEG segment length");
+    }
+    const segLen = buf.readUInt16BE(pos);
+    if (segLen < 2 || pos + segLen > buf.length) {
+      rejectMime("Invalid JPEG segment length");
+    }
+    if (JPEG_SOF_MARKERS.has(marker)) {
+      if (segLen < 7) rejectMime("Truncated JPEG SOF segment");
+      height = buf.readUInt16BE(pos + 3);
+      width = buf.readUInt16BE(pos + 5);
+      assertDimensionsWithinCap(width, height, MAX_IMAGE_DIMENSION, "JPEG");
+      sawSof = true;
+    }
+    pos += segLen;
+    if (marker === 218) {
+      let foundNextMarker = false;
+      while (pos < buf.length) {
+        if (buf[pos] !== 255) {
+          pos += 1;
+          continue;
+        }
+        const markerStart = pos;
+        while (pos < buf.length && buf[pos] === 255) pos += 1;
+        if (pos >= buf.length) {
+          rejectMime("Truncated JPEG entropy scan data");
+        }
+        const nextByte = buf[pos];
+        if (nextByte === 0 || nextByte >= 208 && nextByte <= 215) {
+          pos += 1;
+          continue;
+        }
+        pos = markerStart;
+        foundNextMarker = true;
+        break;
+      }
+      if (!foundNextMarker) {
+        rejectMime("JPEG image missing EOI marker");
+      }
+    }
+  }
+  if (!sawSof || !sawEoi) {
+    rejectMime("JPEG image missing required SOF frame dimensions or EOI marker");
+  }
+  return { width, height };
+}
+function inspectWebp(buf) {
+  if (buf.length < 21) rejectMime("Truncated WebP image");
+  const riffSize = buf.readUInt32LE(4);
+  const expectedLen = 8 + riffSize;
+  if (expectedLen < buf.length) {
+    rejectMime("Trailing bytes detected after WebP RIFF container (polyglot payload rejected)", {
+      reason: "TRAILING_BYTES_POLYGLOT",
+      format: "WebP",
+      trailingBytes: buf.length - expectedLen
+    });
+  }
+  if (expectedLen > buf.length) {
+    rejectMime("Truncated WebP RIFF container");
+  }
+  const chunk = buf.subarray(12, 16).toString("latin1");
+  let width = 0;
+  let height = 0;
+  if (chunk === "VP8X") {
+    if (buf.length < 30) rejectMime("Truncated WebP VP8X header");
+    width = 1 + (buf[24] | buf[25] << 8 | buf[26] << 16);
+    height = 1 + (buf[27] | buf[28] << 8 | buf[29] << 16);
+  } else if (chunk === "VP8 ") {
+    if (buf.length < 30 || buf[23] !== 157 || buf[24] !== 1 || buf[25] !== 42) {
+      rejectMime("Malformed WebP VP8 keyframe header");
+    }
+    width = buf.readUInt16LE(26) & 16383;
+    height = buf.readUInt16LE(28) & 16383;
+  } else if (chunk === "VP8L") {
+    if (buf.length < 25 || buf[20] !== 47) {
+      rejectMime("Malformed WebP VP8L header");
+    }
+    const bits = buf.readUInt32LE(21);
+    width = (bits & 16383) + 1;
+    height = (bits >> 14 & 16383) + 1;
+  } else {
+    rejectMime(`Unsupported WebP chunk "${chunk}"`);
+  }
+  assertDimensionsWithinCap(width, height, MAX_IMAGE_DIMENSION, "WebP");
+  return { width, height };
+}
+function inspectGif(buf) {
+  if (buf.length < 14) rejectMime("Truncated GIF image");
+  const width = buf.readUInt16LE(6);
+  const height = buf.readUInt16LE(8);
+  assertDimensionsWithinCap(width, height, MAX_GIF_DIMENSION, "GIF");
+  if (buf[buf.length - 1] !== 59) {
+    rejectMime("GIF image missing trailer byte or contains trailing polyglot bytes", {
+      reason: "TRAILING_BYTES_POLYGLOT",
+      format: "GIF"
+    });
+  }
+  return { width, height };
+}
+var ACTIVE_TEXT_PATTERNS = [
+  /^\s*(?:<\?xml[\s\S]{0,400}?)?<svg\b/i,
+  /<svg\b[^>]*xmlns\s*=\s*['"]http:\/\/www\.w3\.org\/2000\/svg['"]/i,
+  /^\s*<!doctype\s+html\b/i,
+  /^\s*<html\b/i,
+  /<script\b/i,
+  /<iframe\b/i,
+  /<object\b/i,
+  /<embed\b/i
+];
+function inspectPlainUtf8Text(buf) {
+  if (buf.includes(0)) {
+    rejectMime("Binary NUL byte (0x00) rejected in plain text attachment", {
+      reason: "NUL_BYTE_IN_TEXT"
+    });
+  }
+  let decoded;
+  try {
+    decoded = UTF8_DECODER.decode(buf);
+  } catch {
+    rejectMime("Unsupported binary file or invalid UTF-8 text", { reason: "INVALID_UTF8" });
+  }
+  const sample = decoded.replace(/^\ufeff/, "").slice(0, 8192);
+  for (const pat of ACTIVE_TEXT_PATTERNS) {
+    if (pat.test(sample)) {
+      rejectMime("Active SVG/HTML/script markup is forbidden in attachments", {
+        reason: "ACTIVE_MARKUP_FORBIDDEN"
+      });
+    }
+  }
+}
+function getLowerExtension(filename) {
+  const safe = sanitizeAttachmentFilename(filename);
+  const dot = safe.lastIndexOf(".");
+  return dot >= 0 ? safe.slice(dot).toLowerCase() : "";
+}
+function assertDeclaredCompatibility(sniffed, declaredMime, originalName) {
+  if (declaredMime && declaredMime !== "application/octet-stream") {
+    if (FORBIDDEN_MIMES.has(declaredMime)) {
+      rejectMime(`Forbidden attachment MIME type "${declaredMime}"`, { declaredMime });
+    }
+    if (declaredMime !== sniffed) {
+      rejectMime(`Declared MIME "${declaredMime}" does not match sniffed "${sniffed}"`, {
+        declaredMime,
+        sniffedMime: sniffed
+      });
+    }
+  }
+  const ext = getLowerExtension(originalName);
+  if (ext && FORBIDDEN_EXTENSIONS.has(ext)) {
+    rejectMime(`Forbidden attachment file extension "${ext}"`, { extension: ext });
+  }
+  if (sniffed === "text/plain" && (ext === ".png" || ext === ".jpg" || ext === ".jpeg" || ext === ".webp" || ext === ".gif")) {
+    rejectMime(`Image file extension "${ext}" does not match plain text content`, {
+      extension: ext,
+      sniffedMime: sniffed
+    });
+  }
+}
+function sniffAndValidateAttachment(buf, options = {}) {
+  if (buf.length > MAX_ATTACHMENT_BYTES) {
+    throw new BoardDomainError(
+      "ATTACHMENT_TOO_LARGE",
+      `Attachment size (${buf.length} B) exceeds ${MAX_ATTACHMENT_BYTES} B limit`,
+      413,
+      { sizeBytes: buf.length, maxBytes: MAX_ATTACHMENT_BYTES }
+    );
+  }
+  if (buf.length === 0) {
+    throw new BoardDomainError("INVALID_INPUT", "Attachment payload must not be empty", 400);
+  }
+  const declaredMime = normalizeDeclaredMime(options.declaredMime);
+  if (declaredMime && FORBIDDEN_MIMES.has(declaredMime)) {
+    rejectMime(`Forbidden attachment MIME type "${declaredMime}"`, { declaredMime });
+  }
+  const ext = getLowerExtension(options.originalName);
+  if (ext && FORBIDDEN_EXTENSIONS.has(ext)) {
+    rejectMime(`Forbidden attachment file extension "${ext}"`, { extension: ext });
+  }
+  if (buf.length >= 8 && buf.subarray(0, 8).equals(PNG_MAGIC)) {
+    const { width, height } = inspectPng(buf);
+    assertDeclaredCompatibility("image/png", declaredMime, options.originalName);
+    return {
+      mimeType: "image/png",
+      extension: MIME_TO_EXT["image/png"],
+      width,
+      height,
+      sizeBytes: buf.length
+    };
+  }
+  if (buf.length >= 3 && buf[0] === 255 && buf[1] === 216 && buf[2] === 255) {
+    const { width, height } = inspectJpeg(buf);
+    assertDeclaredCompatibility("image/jpeg", declaredMime, options.originalName);
+    return {
+      mimeType: "image/jpeg",
+      extension: MIME_TO_EXT["image/jpeg"],
+      width,
+      height,
+      sizeBytes: buf.length
+    };
+  }
+  if (buf.length >= 12 && buf.subarray(0, 4).toString("latin1") === "RIFF" && buf.subarray(8, 12).toString("latin1") === "WEBP") {
+    const { width, height } = inspectWebp(buf);
+    assertDeclaredCompatibility("image/webp", declaredMime, options.originalName);
+    return {
+      mimeType: "image/webp",
+      extension: MIME_TO_EXT["image/webp"],
+      width,
+      height,
+      sizeBytes: buf.length
+    };
+  }
+  if (buf.length >= 6 && (buf.subarray(0, 6).toString("latin1") === "GIF87a" || buf.subarray(0, 6).toString("latin1") === "GIF89a")) {
+    const { width, height } = inspectGif(buf);
+    assertDeclaredCompatibility("image/gif", declaredMime, options.originalName);
+    return {
+      mimeType: "image/gif",
+      extension: MIME_TO_EXT["image/gif"],
+      width,
+      height,
+      sizeBytes: buf.length
+    };
+  }
+  inspectPlainUtf8Text(buf);
+  assertDeclaredCompatibility("text/plain", declaredMime, options.originalName);
+  return {
+    mimeType: "text/plain",
+    extension: MIME_TO_EXT["text/plain"],
+    width: null,
+    height: null,
+    sizeBytes: buf.length
+  };
+}
+
+// src/http-routes-attachments.ts
+var MAX_THUMBNAIL_BYTES = 256 * 1024;
+var SMALL_IMAGE_THUMB_FALLBACK_BYTES = 200 * 1024;
+var MAX_MULTIPART_HEADER_BYTES = 64 * 1024;
+function safeUnlink(path) {
+  if (!path) return;
+  try {
+    if (existsSync10(path)) unlinkSync5(path);
+  } catch {
+  }
+}
+function decodeHeaderFilename(rawHeader) {
+  const raw = Array.isArray(rawHeader) ? rawHeader[0] : rawHeader;
+  if (!raw) return "attachment";
+  try {
+    return sanitizeAttachmentFilename(decodeURIComponent(raw));
+  } catch {
+    return sanitizeAttachmentFilename(raw);
+  }
+}
+function readSingleHeader2(req, name2) {
+  const v = req.headers[name2];
+  if (typeof v === "string") return v.trim();
+  if (Array.isArray(v) && typeof v[0] === "string") return v[0].trim();
+  return "";
+}
+function extractMultipartBoundary(contentType) {
+  const m = /boundary=(?:"([^"]+)"|([^;\s]+))/i.exec(contentType);
+  const boundary = (m?.[1] ?? m?.[2] ?? "").trim();
+  if (!boundary || boundary.length > 128) return null;
+  return boundary;
+}
+function parsePartHeaderMeta(headerBlock) {
+  let filename = null;
+  let mimeType = "";
+  for (const line of headerBlock.split(/\r?\n/)) {
+    const colon = line.indexOf(":");
+    if (colon < 0) continue;
+    const k = line.slice(0, colon).trim().toLowerCase();
+    const v = line.slice(colon + 1).trim();
+    if (k === "content-disposition") {
+      const extMatch = /filename\*=(?:UTF-8''|utf-8'')([^;\r\n]+)/i.exec(v);
+      if (extMatch?.[1]) {
+        try {
+          filename = sanitizeAttachmentFilename(decodeURIComponent(extMatch[1].trim()));
+        } catch {
+          filename = sanitizeAttachmentFilename(extMatch[1].trim());
+        }
+      } else {
+        const plainMatch = /filename="([^"]*)"|filename=([^;\s]+)/i.exec(v);
+        const rawName = plainMatch?.[1] ?? plainMatch?.[2];
+        if (rawName !== void 0) filename = sanitizeAttachmentFilename(rawName);
+      }
+    } else if (k === "content-type") {
+      mimeType = v.split(";", 1)[0]?.trim().toLowerCase() ?? "";
+    }
+  }
+  return { filename, mimeType };
+}
+async function destroyWriteStreamAndUnlink(ws, tempPath) {
+  ws.on("error", () => {
+  });
+  if (!ws.closed) {
+    await new Promise((resolveClose) => {
+      const done = () => resolveClose();
+      ws.once("close", done);
+      ws.destroy();
+      if (ws.closed) resolveClose();
+    });
+  }
+  safeUnlink(tempPath);
+}
+async function closeWriteStream(ws) {
+  if (ws.closed || ws.destroyed) return;
+  await new Promise((resolveEnd, rejectEnd) => {
+    ws.once("finish", resolveEnd);
+    ws.once("error", rejectEnd);
+    ws.end();
+  });
+}
+async function streamOctetBodyToTemp(req, tempPath, originalName, declaredMime) {
+  const rawContentLen = Number(readSingleHeader2(req, "content-length"));
+  if (Number.isFinite(rawContentLen) && rawContentLen > MAX_ATTACHMENT_BYTES) {
+    throw new BoardDomainError(
+      "ATTACHMENT_TOO_LARGE",
+      `Attachment exceeds ${MAX_ATTACHMENT_BYTES} B limit`,
+      413,
+      { contentLength: rawContentLen, maxBytes: MAX_ATTACHMENT_BYTES }
+    );
+  }
+  const ws = createWriteStream(tempPath, { flags: "wx", mode: 384 });
+  const hash = createHash5("sha256");
+  let totalBytes = 0;
+  try {
+    await new Promise((resolveRead, rejectRead) => {
+      let settled = false;
+      const cleanup = () => {
+        req.off("data", onData);
+        req.off("end", onEnd);
+        req.off("error", onErr);
+        ws.off("error", onErr);
+      };
+      const fail = (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        rejectRead(err);
+      };
+      const onErr = (err) => fail(err);
+      const onEnd = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolveRead();
+      };
+      const onData = (rawChunk) => {
+        if (settled) return;
+        const buf = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
+        totalBytes += buf.byteLength;
+        if (totalBytes > MAX_ATTACHMENT_BYTES) {
+          req.pause();
+          fail(
+            new BoardDomainError(
+              "ATTACHMENT_TOO_LARGE",
+              `Attachment upload aborted past ${MAX_ATTACHMENT_BYTES} B limit`,
+              413,
+              { sizeBytes: totalBytes, maxBytes: MAX_ATTACHMENT_BYTES }
+            )
+          );
+          return;
+        }
+        hash.update(buf);
+        if (!ws.write(buf)) {
+          req.pause();
+          ws.once("drain", () => {
+            if (!settled) req.resume();
+          });
+        }
+      };
+      req.on("data", onData);
+      req.once("end", onEnd);
+      req.once("error", onErr);
+      ws.once("error", onErr);
+    });
+    await closeWriteStream(ws);
+    return {
+      tempPath,
+      sizeBytes: totalBytes,
+      sha256: hash.digest("hex"),
+      originalName,
+      declaredMime
+    };
+  } catch (err) {
+    await destroyWriteStreamAndUnlink(ws, tempPath);
+    throw err;
+  }
+}
+async function streamMultipartFileToTemp(req, tempPath, boundary, fallbackName, fallbackMime) {
+  const openMarker = Buffer.from(`--${boundary}`);
+  const bodyBoundary = Buffer.from(`\r
+--${boundary}`);
+  const headerSep = Buffer.from("\r\n\r\n");
+  const ws = createWriteStream(tempPath, { flags: "wx", mode: 384 });
+  const hash = createHash5("sha256");
+  let state = "FIND_PART";
+  let carry = Buffer.alloc(0);
+  let totalFileBytes = 0;
+  let fileName = fallbackName;
+  let partMime = fallbackMime;
+  try {
+    await new Promise((resolveRead, rejectRead) => {
+      let settled = false;
+      const cleanup = () => {
+        req.off("data", onData);
+        req.off("end", onEnd);
+        req.off("error", onErr);
+        ws.off("error", onErr);
+      };
+      const fail = (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        rejectRead(err);
+      };
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolveRead();
+      };
+      const onErr = (err) => fail(err);
+      const onEnd = () => {
+        if (state !== "DONE") {
+          fail(new BoardDomainError("INVALID_INPUT", "Truncated or missing multipart file boundary", 400));
+          return;
+        }
+        done();
+      };
+      const appendFileBytes = (slice) => {
+        if (slice.length === 0) return true;
+        totalFileBytes += slice.length;
+        if (totalFileBytes > MAX_ATTACHMENT_BYTES) {
+          req.pause();
+          fail(
+            new BoardDomainError(
+              "ATTACHMENT_TOO_LARGE",
+              `Multipart attachment aborted past ${MAX_ATTACHMENT_BYTES} B limit`,
+              413,
+              { sizeBytes: totalFileBytes, maxBytes: MAX_ATTACHMENT_BYTES }
+            )
+          );
+          return false;
+        }
+        hash.update(slice);
+        if (!ws.write(slice)) {
+          req.pause();
+          ws.once("drain", () => {
+            if (!settled) req.resume();
+          });
+        }
+        return true;
+      };
+      const onData = (rawChunk) => {
+        if (settled || state === "DONE") return;
+        const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
+        carry = carry.length > 0 ? Buffer.concat([carry, chunk]) : chunk;
+        while (state === "FIND_PART" || state === "SKIP_FIELD") {
+          if (state === "SKIP_FIELD") {
+            const nextIdx = carry.indexOf(bodyBoundary);
+            if (nextIdx < 0) {
+              if (carry.length > MAX_MULTIPART_HEADER_BYTES) {
+                fail(new BoardDomainError("INVALID_INPUT", "Multipart text field exceeds 64 KiB", 400));
+              }
+              return;
+            }
+            carry = carry.subarray(nextIdx + 2);
+            state = "FIND_PART";
+            continue;
+          }
+          const bIdx = carry.indexOf(openMarker);
+          if (bIdx < 0) {
+            if (carry.length > MAX_MULTIPART_HEADER_BYTES) {
+              fail(new BoardDomainError("INVALID_INPUT", "Malformed multipart upload boundary", 400));
+            }
+            return;
+          }
+          const afterBoundary = bIdx + openMarker.length;
+          if (carry.length < afterBoundary + 2) return;
+          if (carry[afterBoundary] === 45 && carry[afterBoundary + 1] === 45) {
+            fail(new BoardDomainError("INVALID_INPUT", "Multipart form contains no file part", 400));
+            return;
+          }
+          const headerStart = carry[afterBoundary] === 13 && carry[afterBoundary + 1] === 10 ? afterBoundary + 2 : afterBoundary;
+          const sepIdx = carry.indexOf(headerSep, headerStart);
+          if (sepIdx < 0) {
+            if (carry.length - headerStart > MAX_MULTIPART_HEADER_BYTES) {
+              fail(new BoardDomainError("INVALID_INPUT", "Multipart part headers exceed 64 KiB", 400));
+            }
+            return;
+          }
+          const headerText = carry.subarray(headerStart, sepIdx).toString("utf8");
+          const meta = parsePartHeaderMeta(headerText);
+          carry = carry.subarray(sepIdx + headerSep.length);
+          if (meta.filename !== null) {
+            fileName = meta.filename;
+            partMime = meta.mimeType || partMime;
+            state = "STREAM_FILE";
+            break;
+          }
+          state = "SKIP_FIELD";
+        }
+        if (state === "STREAM_FILE") {
+          const endIdx = carry.indexOf(bodyBoundary);
+          if (endIdx >= 0) {
+            if (!appendFileBytes(carry.subarray(0, endIdx))) return;
+            state = "DONE";
+            carry = Buffer.alloc(0);
+            req.resume();
+            done();
+            return;
+          }
+          const safeFlushLen = Math.max(0, carry.length - bodyBoundary.length);
+          if (safeFlushLen > 0) {
+            if (!appendFileBytes(carry.subarray(0, safeFlushLen))) return;
+            carry = carry.subarray(safeFlushLen);
+          }
+        }
+      };
+      req.on("data", onData);
+      req.once("end", onEnd);
+      req.once("error", onErr);
+      ws.once("error", onErr);
+    });
+    await closeWriteStream(ws);
+    return {
+      tempPath,
+      sizeBytes: totalFileBytes,
+      sha256: hash.digest("hex"),
+      originalName: fileName,
+      declaredMime: partMime
+    };
+  } catch (err) {
+    await destroyWriteStreamAndUnlink(ws, tempPath);
+    throw err;
+  }
+}
+async function generateOptionalThumbnail(svc, buf, mimeType) {
+  if (!svc || !mimeType.startsWith("image/")) return null;
+  try {
+    const raw = typeof svc.createThumbnail === "function" ? await svc.createThumbnail({ buffer: buf, mimeType, maxDimension: 320 }) : typeof svc.normalizeImage === "function" ? await svc.normalizeImage({ buffer: buf, mimeType, maxDimension: 320 }) : null;
+    if (!raw) return null;
+    const thumbBuf = Buffer.isBuffer(raw) ? raw : raw.buffer;
+    if (!Buffer.isBuffer(thumbBuf) || thumbBuf.length === 0 || thumbBuf.length > MAX_THUMBNAIL_BYTES) {
+      return null;
+    }
+    const thumbMime = !Buffer.isBuffer(raw) && raw.mimeType || mimeType;
+    const ext = thumbMime === "image/webp" ? "webp" : thumbMime === "image/jpeg" ? "jpg" : thumbMime === "image/gif" ? "gif" : "png";
+    return { buffer: thumbBuf, ext };
+  } catch {
+    return null;
+  }
+}
+function parseByteRange(rangeHeader, totalSize) {
+  const m = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader.trim());
+  if (!m) return null;
+  const [, rawStart, rawEnd] = m;
+  if (!rawStart && !rawEnd) return "unsatisfiable";
+  let start;
+  let end;
+  if (!rawStart) {
+    const suffix = Number(rawEnd);
+    if (!Number.isInteger(suffix) || suffix <= 0) return "unsatisfiable";
+    start = Math.max(0, totalSize - suffix);
+    end = totalSize - 1;
+  } else {
+    start = Number(rawStart);
+    end = rawEnd ? Number(rawEnd) : totalSize - 1;
+    if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || start >= totalSize || end < start) {
+      return "unsatisfiable";
+    }
+    end = Math.min(end, totalSize - 1);
+  }
+  return { start, end };
+}
+function assertCleanPathSegment(raw, label) {
+  if (raw.includes("..") || raw.includes("/") || raw.includes("\\") || raw.includes("\0")) {
+    throw new BoardDomainError("WORKTREE_BOUNDARY_VIOLATION", `Invalid ${label} path segment`, 403);
+  }
+  return sanitizePathSegment(raw, label);
+}
+async function handleAttachmentRoute(deps, method, subPath, url, req, res) {
+  if (subPath.includes("/attachments") && (/(?:^|\/)\.\.(?:\/|$)/.test(subPath) || /%2e%2e/i.test(req.url ?? ""))) {
+    deps.sendJson(res, 403, {
+      ok: false,
+      code: "WORKTREE_BOUNDARY_VIOLATION",
+      error: "Path traversal in attachment route is forbidden"
+    });
+    return true;
+  }
+  const listOrUploadMatch = /^\/tasks\/([^/]+)\/attachments$/.exec(subPath);
+  if (listOrUploadMatch?.[1]) {
+    const taskId = assertCleanPathSegment(deps.safeDecodeParam(listOrUploadMatch[1]), "taskId");
+    if (method === "GET") {
+      const task = deps.store.getTask(taskId);
+      if (!task) {
+        deps.sendJson(res, 404, { ok: false, code: "NOT_FOUND", error: `Task "${taskId}" not found` });
+        return true;
+      }
+      deps.sendJson(res, 200, { ok: true, attachments: listTaskAttachments(deps.store, taskId) });
+      return true;
+    }
+    if (method === "POST") {
+      const task = deps.store.getTask(taskId);
+      if (!task) {
+        deps.sendJson(res, 404, { ok: false, code: "NOT_FOUND", error: `Task "${taskId}" not found` });
+        return true;
+      }
+      if (task.stage === "cancelled") {
+        deps.sendJson(res, 409, {
+          ok: false,
+          code: "CONFLICT",
+          error: `Cannot upload attachment to cancelled task "${taskId}"`
+        });
+        return true;
+      }
+      const taskDir = ensureTaskAttachmentsDir(taskId, deps.dshHome);
+      const uuid = randomUUID4();
+      const tempPath = assertInsideRoot(join8(taskDir, `.tmp-${uuid}`), taskDir, "tempAttachment");
+      const contentType = readSingleHeader2(req, "content-type");
+      const headerName = decodeHeaderFilename(req.headers["x-file-name"]);
+      const headerMime = readSingleHeader2(req, "x-file-mime") || contentType.split(";", 1)[0]?.trim() || "";
+      let finalPath = null;
+      let thumbPath = null;
+      try {
+        const boundary = contentType.toLowerCase().startsWith("multipart/form-data") ? extractMultipartBoundary(contentType) : null;
+        if (contentType.toLowerCase().startsWith("multipart/form-data") && !boundary) {
+          throw new BoardDomainError("INVALID_INPUT", "Missing multipart/form-data boundary", 400);
+        }
+        const streamed = boundary ? await streamMultipartFileToTemp(req, tempPath, boundary, headerName, readSingleHeader2(req, "x-file-mime")) : await streamOctetBodyToTemp(req, tempPath, headerName, headerMime);
+        const rawBuf = readFileSync5(streamed.tempPath);
+        const meta = sniffAndValidateAttachment(rawBuf, {
+          declaredMime: streamed.declaredMime,
+          originalName: streamed.originalName
+        });
+        const storedFileName = `${uuid}.${meta.extension}`;
+        const storedRelPath = buildAttachmentRelPath(taskId, storedFileName);
+        finalPath = resolveAttachmentDiskPath(storedRelPath, deps.dshHome);
+        renameSync2(streamed.tempPath, finalPath);
+        let thumbRelPath = null;
+        if (meta.mimeType.startsWith("image/")) {
+          const generated = await generateOptionalThumbnail(
+            deps.getAttachmentsService?.(),
+            rawBuf,
+            meta.mimeType
+          );
+          if (generated) {
+            const thumbFileName = `${uuid}.thumb.${generated.ext}`;
+            thumbRelPath = buildAttachmentRelPath(taskId, thumbFileName);
+            thumbPath = resolveAttachmentDiskPath(thumbRelPath, deps.dshHome);
+            writeFileSync3(thumbPath, generated.buffer, { mode: 384 });
+          } else if (meta.sizeBytes <= SMALL_IMAGE_THUMB_FALLBACK_BYTES) {
+            thumbRelPath = storedRelPath;
+          }
+        }
+        const attachment = reserveAndInsertAttachment(deps.store, {
+          taskId,
+          originalName: sanitizeAttachmentFilename(streamed.originalName),
+          storedRelPath,
+          thumbRelPath,
+          mimeType: meta.mimeType,
+          sizeBytes: meta.sizeBytes,
+          width: meta.width,
+          height: meta.height,
+          sha256: streamed.sha256
+        });
+        deps.sendJson(res, 201, { ok: true, attachment });
+        return true;
+      } catch (err) {
+        safeUnlink(tempPath);
+        safeUnlink(finalPath);
+        safeUnlink(thumbPath);
+        if (err instanceof BoardDomainError && err.httpStatus === 413) {
+          const payload = Buffer.from(
+            JSON.stringify({
+              ok: false,
+              code: err.code,
+              error: err.message,
+              details: err.details
+            }),
+            "utf8"
+          );
+          if (!req.complete) {
+            const drainCap = setTimeout(() => {
+              if (!req.complete) req.socket?.destroy();
+            }, 2e3);
+            drainCap.unref?.();
+            req.once("end", () => clearTimeout(drainCap));
+            req.once("close", () => clearTimeout(drainCap));
+            req.resume();
+          }
+          res.writeHead(413, {
+            "Content-Type": "application/json; charset=utf-8",
+            "Cache-Control": "no-store",
+            "Content-Length": String(payload.byteLength)
+          });
+          res.end(payload);
+          return true;
+        }
+        throw err;
+      }
+    }
+  }
+  const itemMatch = /^\/tasks\/([^/]+)\/attachments\/([^/]+)$/.exec(subPath);
+  if (itemMatch?.[1] && itemMatch?.[2]) {
+    const taskId = assertCleanPathSegment(deps.safeDecodeParam(itemMatch[1]), "taskId");
+    const attId = assertCleanPathSegment(deps.safeDecodeParam(itemMatch[2]), "attId");
+    if (method === "DELETE") {
+      const deleted = deleteStagedAttachment(deps.store, taskId, attId, deps.dshHome);
+      deps.sendJson(res, 200, { ok: true, deleted });
+      return true;
+    }
+    if (method === "GET" || method === "HEAD") {
+      const att = getTaskAttachment(deps.store, taskId, attId);
+      if (!att) {
+        deps.sendJson(res, 404, {
+          ok: false,
+          code: "ATTACHMENT_NOT_FOUND",
+          error: `Attachment "${attId}" not found`
+        });
+        return true;
+      }
+      const rawVariant = url.searchParams.get("variant");
+      const variant = rawVariant === "thumb" ? "thumb" : "raw";
+      const chosenRel = variant === "thumb" && att.thumbRelPath ? att.thumbRelPath : att.storedRelPath;
+      const diskPath = resolveAttachmentDiskPath(chosenRel, deps.dshHome);
+      if (!existsSync10(diskPath)) {
+        deps.sendJson(res, 404, {
+          ok: false,
+          code: "ATTACHMENT_NOT_FOUND",
+          error: `Attachment binary for "${attId}" is missing`
+        });
+        return true;
+      }
+      const st = statSync3(diskPath);
+      const contentType = att.mimeType === "text/plain" ? "text/plain; charset=utf-8" : att.mimeType;
+      const commonHeaders = {
+        "Content-Type": contentType,
+        "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": "default-src 'none'; sandbox",
+        "Accept-Ranges": "bytes"
+      };
+      if (variant === "raw") {
+        commonHeaders["Cache-Control"] = "private, no-store";
+        commonHeaders["Content-Disposition"] = buildAttachmentContentDisposition(
+          att.originalName,
+          "attachment"
+        );
+      } else {
+        const etag = `"${att.sha256.slice(0, 24)}-thumb"`;
+        commonHeaders["Cache-Control"] = "private, no-cache";
+        commonHeaders.ETag = etag;
+        commonHeaders["Content-Disposition"] = buildAttachmentContentDisposition(
+          att.originalName,
+          "inline"
+        );
+        const inm = readSingleHeader2(req, "if-none-match");
+        if (inm === etag || inm === `W/${etag}`) {
+          res.writeHead(304, commonHeaders);
+          res.end();
+          return true;
+        }
+      }
+      const rangeHeader = readSingleHeader2(req, "range");
+      if (rangeHeader) {
+        const parsed = parseByteRange(rangeHeader, st.size);
+        if (parsed === "unsatisfiable") {
+          res.writeHead(416, { ...commonHeaders, "Content-Range": `bytes */${st.size}` });
+          res.end();
+          return true;
+        }
+        if (parsed) {
+          const chunkLen = parsed.end - parsed.start + 1;
+          res.writeHead(206, {
+            ...commonHeaders,
+            "Content-Range": `bytes ${parsed.start}-${parsed.end}/${st.size}`,
+            "Content-Length": String(chunkLen)
+          });
+          if (method === "HEAD") {
+            res.end();
+            return true;
+          }
+          await new Promise((resolveStream, rejectStream) => {
+            const rs = createReadStream2(diskPath, { start: parsed.start, end: parsed.end });
+            rs.on("error", rejectStream);
+            res.on("close", resolveStream);
+            res.on("finish", resolveStream);
+            rs.pipe(res);
+          });
+          return true;
+        }
+      }
+      res.writeHead(200, { ...commonHeaders, "Content-Length": String(st.size) });
+      if (method === "HEAD") {
+        res.end();
+        return true;
+      }
+      await new Promise((resolveStream, rejectStream) => {
+        const rs = createReadStream2(diskPath);
+        rs.on("error", rejectStream);
+        res.on("close", resolveStream);
+        res.on("finish", resolveStream);
+        rs.pipe(res);
+      });
+      return true;
+    }
+  }
+  return false;
+}
 
 // src/http-routes-control.ts
 function normPathCmp(p) {
@@ -5378,25 +6945,25 @@ async function handleControlPlaneRoute(deps, method, subPath, url, req, res) {
 }
 
 // src/evidence-bundle.ts
-import { createHash as createHash5 } from "node:crypto";
+import { createHash as createHash6 } from "node:crypto";
 import {
   copyFileSync,
-  existsSync as existsSync8,
+  existsSync as existsSync11,
   lstatSync as lstatSync4,
-  mkdirSync as mkdirSync6,
-  readFileSync as readFileSync4,
-  writeFileSync as writeFileSync3
+  mkdirSync as mkdirSync7,
+  readFileSync as readFileSync6,
+  writeFileSync as writeFileSync4
 } from "node:fs";
-import { homedir as homedir5 } from "node:os";
-import { basename, join as join7, resolve as resolve6 } from "node:path";
+import { homedir as homedir6 } from "node:os";
+import { basename, join as join9, resolve as resolve7 } from "node:path";
 var MAX_EVIDENCE_SCREENSHOT_BYTES = 10 * 1024 * 1024;
 function resolveEvidenceRoot(dshHome) {
-  const baseHome = dshHome?.trim() || process.env.DSH_HOME?.trim() || join7(homedir5(), ".dsh");
-  return resolve6(baseHome, "task-board", "evidence");
+  const baseHome = dshHome?.trim() || process.env.DSH_HOME?.trim() || join9(homedir6(), ".dsh");
+  return resolve7(baseHome, "task-board", "evidence");
 }
 function resolveTaskEvidenceDir(projectId, taskId, specVersion, dshHome) {
   const root = resolveEvidenceRoot(dshHome);
-  const candidate = resolve6(
+  const candidate = resolve7(
     root,
     sanitizePathSegment(projectId, "projectId"),
     sanitizePathSegment(taskId, "taskId"),
@@ -5405,10 +6972,10 @@ function resolveTaskEvidenceDir(projectId, taskId, specVersion, dshHome) {
   return assertInsideRoot(candidate, root, "evidenceBundleDir");
 }
 function sha256Buffer(buf) {
-  return createHash5("sha256").update(buf).digest("hex");
+  return createHash6("sha256").update(buf).digest("hex");
 }
 function computeManifestRootSha256(params) {
-  const hasher = createHash5("sha256");
+  const hasher = createHash6("sha256");
   hasher.update(`TASK:${params.taskId}
 `);
   hasher.update(`PROJECT:${params.projectId}
@@ -5474,11 +7041,11 @@ function generateEvidenceBundle(store, input) {
   const savedWt = getTaskWorktree(store, task.id);
   const wtPath = input.worktreePath ?? savedWt?.worktreePath ?? void 0;
   const bundleDir = resolveTaskEvidenceDir(project.id, task.id, task.specVersion, input.dshHome);
-  mkdirSync6(bundleDir, { recursive: true });
+  mkdirSync7(bundleDir, { recursive: true });
   let baseHeadSha = savedWt?.baseHeadSha ?? null;
   let branchHeadSha = null;
   let diffText = "";
-  if (project.isGitRepo && wtPath && existsSync8(wtPath)) {
+  if (project.isGitRepo && wtPath && existsSync11(wtPath)) {
     branchHeadSha = readGitHeadSha(wtPath);
     const rawBase = input.baseRef?.trim() || savedWt?.baseHeadSha || project.defaultBranch || void 0;
     if (rawBase) {
@@ -5500,10 +7067,10 @@ function generateEvidenceBundle(store, input) {
   }
   const files = [];
   const writeBundleFile = (relPosix, content) => {
-    const absTarget = assertInsideRoot(join7(bundleDir, relPosix), bundleDir, "evidenceFile");
-    mkdirSync6(resolve6(absTarget, ".."), { recursive: true });
+    const absTarget = assertInsideRoot(join9(bundleDir, relPosix), bundleDir, "evidenceFile");
+    mkdirSync7(resolve7(absTarget, ".."), { recursive: true });
     const buf = Buffer.isBuffer(content) ? content : Buffer.from(content, "utf8");
-    writeFileSync3(absTarget, buf);
+    writeFileSync4(absTarget, buf);
     files.push({ path: relPosix, sizeBytes: buf.byteLength, sha256: sha256Buffer(buf) });
   };
   writeBundleFile("changes.diff", redactSensitiveText(diffText));
@@ -5536,22 +7103,22 @@ function generateEvidenceBundle(store, input) {
     });
   }
   writeBundleFile("commands-summary.json", JSON.stringify(summaryRows, null, 2));
-  const baseHome = input.dshHome?.trim() || process.env.DSH_HOME?.trim() || join7(homedir5(), ".dsh");
+  const baseHome = input.dshHome?.trim() || process.env.DSH_HOME?.trim() || join9(homedir6(), ".dsh");
   const allowedShotRoots = [
-    resolve6(baseHome, "task-board"),
+    resolve7(baseHome, "task-board"),
     project.rootPath,
     ...wtPath ? [wtPath] : [],
     ...input.allowedScreenshotRoots ?? []
   ];
   for (const shot of input.screenshots ?? []) {
     if (shot.producer !== "host_probe") continue;
-    if (!shot.path || !existsSync8(shot.path)) continue;
+    if (!shot.path || !existsSync11(shot.path)) continue;
     const safeSrc = assertScreenshotSafe(shot.path, allowedShotRoots);
     const shotRel = `screenshots/${sanitizePathSegment(shot.id, "shotId")}-${sanitizePathSegment(basename(safeSrc), "shotFile")}`;
-    const dest = assertInsideRoot(join7(bundleDir, shotRel), bundleDir, "screenshotDest");
-    mkdirSync6(resolve6(dest, ".."), { recursive: true });
+    const dest = assertInsideRoot(join9(bundleDir, shotRel), bundleDir, "screenshotDest");
+    mkdirSync7(resolve7(dest, ".."), { recursive: true });
     copyFileSync(safeSrc, dest);
-    const bytes = readFileSync4(dest);
+    const bytes = readFileSync6(dest);
     files.push({ path: shotRel, sizeBytes: bytes.byteLength, sha256: sha256Buffer(bytes) });
   }
   files.sort((a, b) => a.path.localeCompare(b.path));
@@ -5578,15 +7145,15 @@ function generateEvidenceBundle(store, input) {
     rootSha256,
     generatedAt: Date.now()
   };
-  writeFileSync3(join7(bundleDir, "manifest.json"), JSON.stringify(manifest, null, 2), "utf8");
+  writeFileSync4(join9(bundleDir, "manifest.json"), JSON.stringify(manifest, null, 2), "utf8");
   return { bundleDir, manifest };
 }
 function readEvidenceBundle(projectId, taskId, specVersion, dshHome) {
   const bundleDir = resolveTaskEvidenceDir(projectId, taskId, specVersion, dshHome);
-  const manifestPath = join7(bundleDir, "manifest.json");
-  if (!existsSync8(manifestPath)) return null;
+  const manifestPath = join9(bundleDir, "manifest.json");
+  if (!existsSync11(manifestPath)) return null;
   try {
-    const manifest = JSON.parse(readFileSync4(manifestPath, "utf8"));
+    const manifest = JSON.parse(readFileSync6(manifestPath, "utf8"));
     if (manifest?.schemaVersion !== 1 || typeof manifest.rootSha256 !== "string") return null;
     return { bundleDir, manifest };
   } catch {
@@ -5594,13 +7161,13 @@ function readEvidenceBundle(projectId, taskId, specVersion, dshHome) {
   }
 }
 function verifyEvidenceBundle(bundleDir) {
-  const manifestPath = join7(bundleDir, "manifest.json");
-  if (!existsSync8(manifestPath)) {
+  const manifestPath = join9(bundleDir, "manifest.json");
+  if (!existsSync11(manifestPath)) {
     return { valid: false, mismatches: ["manifest.json missing"], manifest: null };
   }
   let manifest;
   try {
-    manifest = JSON.parse(readFileSync4(manifestPath, "utf8"));
+    manifest = JSON.parse(readFileSync6(manifestPath, "utf8"));
   } catch {
     return { valid: false, mismatches: ["manifest.json is invalid JSON"], manifest: null };
   }
@@ -5608,16 +7175,16 @@ function verifyEvidenceBundle(bundleDir) {
   for (const entry of manifest.files ?? []) {
     let target;
     try {
-      target = assertInsideRoot(join7(bundleDir, entry.path), bundleDir, "bundleFile");
+      target = assertInsideRoot(join9(bundleDir, entry.path), bundleDir, "bundleFile");
     } catch {
       mismatches.push(`path_escape:${entry.path}`);
       continue;
     }
-    if (!existsSync8(target)) {
+    if (!existsSync11(target)) {
       mismatches.push(`missing:${entry.path}`);
       continue;
     }
-    const buf = readFileSync4(target);
+    const buf = readFileSync6(target);
     const actualSha = sha256Buffer(buf);
     if (actualSha !== entry.sha256 || buf.byteLength !== entry.sizeBytes) {
       mismatches.push(`checksum_mismatch:${entry.path}`);
@@ -5718,19 +7285,19 @@ function listDeliverySignoffs(store, taskId, specVersion) {
 }
 
 // src/preflight-merge.ts
-import { randomUUID as randomUUID5 } from "node:crypto";
-import { existsSync as existsSync12, readFileSync as readFileSync5 } from "node:fs";
-import { resolve as resolve9 } from "node:path";
+import { randomUUID as randomUUID7 } from "node:crypto";
+import { existsSync as existsSync15, readFileSync as readFileSync7 } from "node:fs";
+import { resolve as resolve10 } from "node:path";
 
 // src/finalize-cleanup.ts
-import { randomUUID as randomUUID3 } from "node:crypto";
-import { copyFileSync as copyFileSync2, existsSync as existsSync9, lstatSync as lstatSync5, mkdirSync as mkdirSync7, writeFileSync as writeFileSync4 } from "node:fs";
-import { homedir as homedir6 } from "node:os";
-import { basename as basename2, join as join8, resolve as resolve7 } from "node:path";
+import { randomUUID as randomUUID5 } from "node:crypto";
+import { copyFileSync as copyFileSync2, existsSync as existsSync12, lstatSync as lstatSync5, mkdirSync as mkdirSync8, writeFileSync as writeFileSync5 } from "node:fs";
+import { homedir as homedir7 } from "node:os";
+import { basename as basename2, join as join10, resolve as resolve8 } from "node:path";
 var MAX_ARCHIVE_SCREENSHOT_BYTES = 10 * 1024 * 1024;
 function resolveArchivesRoot(dshHome) {
-  const baseHome = dshHome?.trim() || process.env.DSH_HOME?.trim() || join8(homedir6(), ".dsh");
-  return resolve7(baseHome, "task-board", "archives");
+  const baseHome = dshHome?.trim() || process.env.DSH_HOME?.trim() || join10(homedir7(), ".dsh");
+  return resolve8(baseHome, "task-board", "archives");
 }
 async function finalizeTaskAndCleanup(deps, input) {
   const { store, previewManager, outboxWorker } = deps;
@@ -5750,6 +7317,7 @@ async function finalizeTaskAndCleanup(deps, input) {
     if (task.stage !== "cancelled" && task.stage !== "done") {
       finalStage = store.cancelTask(task.id, "finalized_cancelled").stage;
     }
+    cleanupCancelledTaskAttachments(store, task.id, deps.dshHome);
     cleanupStepsExecuted.push("merge_or_pr");
   } else {
     assertPrPushAllowed({ force: input.forcePush });
@@ -5830,7 +7398,7 @@ async function finalizeTaskAndCleanup(deps, input) {
   cleanupStepsExecuted.push("enqueue_outbox_archive");
   const archivesRoot = resolveArchivesRoot(deps.dshHome);
   const archiveBundleDir = assertInsideRoot(
-    join8(
+    join10(
       archivesRoot,
       sanitizePathSegment(project.id, "projectId"),
       sanitizePathSegment(task.id, "taskId")
@@ -5838,17 +7406,17 @@ async function finalizeTaskAndCleanup(deps, input) {
     archivesRoot,
     "archiveBundleDir"
   );
-  mkdirSync7(archiveBundleDir, { recursive: true });
-  const baseHome = deps.dshHome?.trim() || process.env.DSH_HOME?.trim() || join8(homedir6(), ".dsh");
+  mkdirSync8(archiveBundleDir, { recursive: true });
+  const baseHome = deps.dshHome?.trim() || process.env.DSH_HOME?.trim() || join10(homedir7(), ".dsh");
   const allowedShotRoots = [
-    resolve7(baseHome, "task-board"),
+    resolve8(baseHome, "task-board"),
     project.rootPath,
     ...input.worktreePath ? [input.worktreePath] : []
   ];
   const preservedScreenshots = [];
   for (const shot of input.screenshots ?? []) {
     if (shot.producer !== "host_probe") continue;
-    if (!shot.path || !existsSync9(shot.path)) continue;
+    if (!shot.path || !existsSync12(shot.path)) continue;
     const canonicalShot = resolveCanonicalPath(shot.path);
     const allowed = allowedShotRoots.some((root) => {
       try {
@@ -5881,7 +7449,7 @@ async function finalizeTaskAndCleanup(deps, input) {
       );
     }
     const dest = assertInsideRoot(
-      join8(
+      join10(
         archiveBundleDir,
         `${sanitizePathSegment(shot.id, "shotId")}-${sanitizePathSegment(basename2(canonicalShot), "shotFile")}`
       ),
@@ -5906,8 +7474,8 @@ async function finalizeTaskAndCleanup(deps, input) {
     outboxId: outbox.id,
     archivedAt: Date.now()
   });
-  writeFileSync4(
-    join8(archiveBundleDir, "archive-manifest.json"),
+  writeFileSync5(
+    join10(archiveBundleDir, "archive-manifest.json"),
     JSON.stringify(manifest, null, 2),
     "utf8"
   );
@@ -5928,7 +7496,7 @@ async function finalizeTaskAndCleanup(deps, input) {
     cleanupStepsExecuted.push("detach_ntfs_junctions", "remove_worktree");
     worktreeCleanupStatus = rmRes.status;
     if (rmRes.status === "cleanup_pending") {
-      pendingCleanupId = `cln_${randomUUID3().slice(0, 8)}`;
+      pendingCleanupId = `cln_${randomUUID5().slice(0, 8)}`;
       const errMsg = rmRes.error ?? "Windows file lock prevented worktree removal";
       store.writeControlTx((db, emit, now) => {
         const ts = now();
@@ -6079,6 +7647,7 @@ function submitTestingVerdict(store, input) {
       content: formatTestingFeedbackMessage(input),
       attachments: input.attachments ?? []
     });
+    linkAttachmentsToMessage(store, task.id, msg.id, msg.attachments);
     messageId = msg.id;
   }
   let finalStage = task.stage;
@@ -6148,15 +7717,15 @@ function submitTestingVerdict(store, input) {
 
 // src/shadow-merge.ts
 import { spawn } from "node:child_process";
-import { randomUUID as randomUUID4 } from "node:crypto";
-import { existsSync as existsSync11, mkdirSync as mkdirSync8, rmSync } from "node:fs";
-import { resolve as resolve8 } from "node:path";
+import { randomUUID as randomUUID6 } from "node:crypto";
+import { existsSync as existsSync14, mkdirSync as mkdirSync9, rmSync as rmSync2 } from "node:fs";
+import { resolve as resolve9 } from "node:path";
 
 // src/process-manager.ts
 import { execFile as execFile2 } from "node:child_process";
-import { existsSync as existsSync10 } from "node:fs";
+import { existsSync as existsSync13 } from "node:fs";
 import { createConnection } from "node:net";
-import { join as join9 } from "node:path";
+import { join as join11 } from "node:path";
 var MINIMAL_OS_ENV_KEYS = [
   "SYSTEMROOT",
   "COMSPEC",
@@ -6197,11 +7766,11 @@ function looksLikeElectron(exePath) {
 function resolveManagedNodeExecutable(options = {}) {
   const sourceEnv = options.sourceEnv ?? process.env;
   const override = options.overridePath?.trim();
-  if (override && existsSync10(override)) {
+  if (override && existsSync13(override)) {
     return { executable: override, source: "override", isElectron: looksLikeElectron(override) };
   }
   const fromEnv = sourceEnv.DSH_MANAGED_NODE?.trim();
-  if (fromEnv && existsSync10(fromEnv)) {
+  if (fromEnv && existsSync13(fromEnv)) {
     return { executable: fromEnv, source: "env", isElectron: looksLikeElectron(fromEnv) };
   }
   const candidates = [...options.extraCandidatePaths ?? []];
@@ -6210,7 +7779,7 @@ function resolveManagedNodeExecutable(options = {}) {
     const localAppData = sourceEnv.LOCALAPPDATA?.trim();
     if (localAppData) {
       candidates.push(
-        join9(
+        join11(
           localAppData,
           "DeepSeekHarness",
           "resources",
@@ -6225,7 +7794,7 @@ function resolveManagedNodeExecutable(options = {}) {
     }
   }
   for (const candidate of candidates) {
-    if (candidate && existsSync10(candidate)) {
+    if (candidate && existsSync13(candidate)) {
       return { executable: candidate, source: "managed_dsh", isElectron: looksLikeElectron(candidate) };
     }
   }
@@ -6304,7 +7873,7 @@ function buildMinimalEnvWhitelist(options = {}) {
   return out;
 }
 function runExecFile(file, args, timeoutMs = 5e3) {
-  return new Promise((resolve12) => {
+  return new Promise((resolve13) => {
     execFile2(
       file,
       [...args],
@@ -6316,11 +7885,11 @@ function runExecFile(file, args, timeoutMs = 5e3) {
       },
       (err, stdout, stderr) => {
         if (!err) {
-          resolve12({ ok: true, code: 0, stdout: String(stdout ?? ""), stderr: String(stderr ?? "") });
+          resolve13({ ok: true, code: 0, stdout: String(stdout ?? ""), stderr: String(stderr ?? "") });
           return;
         }
         const e = err;
-        resolve12({
+        resolve13({
           ok: false,
           code: typeof e.code === "number" ? e.code : null,
           stdout: String(stdout ?? ""),
@@ -6394,13 +7963,13 @@ function isLoopbackPortOpen(port, host = "127.0.0.1", timeoutMs = 400) {
   if (!Number.isInteger(port) || port <= 0 || port > 65535) {
     return Promise.resolve(false);
   }
-  return new Promise((resolve12) => {
+  return new Promise((resolve13) => {
     let settled = false;
     const done = (open) => {
       if (settled) return;
       settled = true;
       socket.destroy();
-      resolve12(open);
+      resolve13(open);
     };
     const socket = createConnection({ host, port });
     socket.setTimeout(timeoutMs);
@@ -6536,7 +8105,7 @@ async function runVerificationCommand(cwd, spec, defaultTimeoutMs, env) {
 }
 async function rehearseShadowMerge(input) {
   const startedAt = Date.now();
-  const repoRoot = resolve8(input.projectRoot);
+  const repoRoot = resolve9(input.projectRoot);
   const baseBranch = assertValidGitRef(input.baseBranch, "baseBranch");
   const branchName = assertValidGitRef(input.branchName, "branchName");
   const baseShaRes = runGit(repoRoot, ["rev-parse", baseBranch]);
@@ -6559,12 +8128,12 @@ async function rehearseShadowMerge(input) {
   const branchHeadSha = branchShaRes.stdout.trim();
   const worktreesRoot = resolveWorktreesRoot(input.dshHome);
   const shadowDir = assertInsideRoot(
-    resolve8(worktreesRoot, "_shadow", `rehearsal_${randomUUID4().slice(0, 12)}`),
+    resolve9(worktreesRoot, "_shadow", `rehearsal_${randomUUID6().slice(0, 12)}`),
     worktreesRoot,
     "shadowWorktreePath"
   );
   assertOutsideRepo(shadowDir, repoRoot);
-  mkdirSync8(resolve8(shadowDir, ".."), { recursive: true });
+  mkdirSync9(resolve9(shadowDir, ".."), { recursive: true });
   const addRes = runGit(repoRoot, ["worktree", "add", "--detach", shadowDir, baseHeadSha]);
   if (!addRes.ok) {
     throw new BoardDomainError(
@@ -6623,13 +8192,13 @@ ${mergeRes.stderr}`.trim();
     try {
       detachNtfsJunctions(shadowDir, worktreesRoot);
       const rmRes = runGit(repoRoot, ["worktree", "remove", "--force", shadowDir]);
-      if (!rmRes.ok && existsSync11(shadowDir)) {
-        rmSync(shadowDir, { recursive: true, force: true });
+      if (!rmRes.ok && existsSync14(shadowDir)) {
+        rmSync2(shadowDir, { recursive: true, force: true });
       }
       runGit(repoRoot, ["worktree", "prune"]);
-      shadowCleanedUp = !existsSync11(shadowDir);
+      shadowCleanedUp = !existsSync14(shadowDir);
     } catch {
-      shadowCleanedUp = !existsSync11(shadowDir);
+      shadowCleanedUp = !existsSync14(shadowDir);
     }
   }
 }
@@ -6637,12 +8206,12 @@ ${mergeRes.stderr}`.trim();
 // src/preflight-merge.ts
 var DEFAULT_MERGE_LOCK_LEASE_MS = 5 * 60 * 1e3;
 function normalizeRepoLockKey(repoRoot) {
-  const abs = resolve9(repoRoot);
+  const abs = resolve10(repoRoot);
   return process.platform === "win32" ? abs.toLowerCase() : abs;
 }
 function acquireRepoMergeLock(store, repoRoot, taskId, options = {}) {
   const repoLockKey = normalizeRepoLockKey(repoRoot);
-  const holderId = `lock_${randomUUID5().slice(0, 8)}`;
+  const holderId = `lock_${randomUUID7().slice(0, 8)}`;
   const leaseTtlMs = Math.max(100, options.leaseTtlMs ?? DEFAULT_MERGE_LOCK_LEASE_MS);
   const holderPid = options.holderPid ?? process.pid;
   let leaseExpiresAt = 0;
@@ -6811,7 +8380,7 @@ function runPreflightChecks(store, input) {
   let hashMatched = null;
   let pathPolicyStatus = null;
   let hardBlockedPaths = [];
-  if (input.worktreePath && existsSync12(input.worktreePath)) {
+  if (input.worktreePath && existsSync15(input.worktreePath)) {
     artifactChecked = true;
     currentArtifactHash = computeWorktreeArtifactHash(input.worktreePath, input.artifactPaths, {
       targetBaseRef: input.bindTargetBaseRef && targetBaseRef ? targetBaseRef : void 0
@@ -6836,8 +8405,8 @@ function runPreflightChecks(store, input) {
       if (rel === "package.json" || rel.endsWith("/package.json")) {
         const refForBase = targetBaseRef ?? "HEAD";
         const beforeRes = runGit(input.worktreePath, ["show", `${refForBase}:${rel}`]);
-        const full = resolve9(input.worktreePath, rel);
-        const after = existsSync12(full) ? readFileSync5(full, "utf8") : null;
+        const full = resolve10(input.worktreePath, rel);
+        const after = existsSync15(full) ? readFileSync7(full, "utf8") : null;
         pkgComparisons[rel] = {
           before: beforeRes.ok ? beforeRes.stdout : null,
           after
@@ -7364,9 +8933,9 @@ async function handlePipelineRoute(deps, method, subPath, url, req, res) {
 
 // src/preview-deliverables.ts
 import { spawn as spawn2 } from "node:child_process";
-import { existsSync as existsSync13, mkdirSync as mkdirSync9, realpathSync as realpathSync2, statSync as statSync3 } from "node:fs";
-import { homedir as homedir7 } from "node:os";
-import { extname, isAbsolute as isAbsolute4, join as join10, relative as relative4, resolve as resolve10 } from "node:path";
+import { existsSync as existsSync16, mkdirSync as mkdirSync10, realpathSync as realpathSync2, statSync as statSync4 } from "node:fs";
+import { homedir as homedir8 } from "node:os";
+import { extname, isAbsolute as isAbsolute4, join as join12, relative as relative4, resolve as resolve11 } from "node:path";
 var MIME_TYPES = {
   ".html": "text/html; charset=utf-8",
   ".htm": "text/html; charset=utf-8",
@@ -7393,14 +8962,14 @@ function getMimeType(filePath) {
   return MIME_TYPES[ext] ?? "application/octet-stream";
 }
 function resolvePreviewHomesRoot(dshHome) {
-  const baseHome = dshHome?.trim() || process.env.DSH_HOME?.trim() || join10(homedir7(), ".dsh");
-  return resolve10(baseHome, "task-board", "preview-homes");
+  const baseHome = dshHome?.trim() || process.env.DSH_HOME?.trim() || join12(homedir8(), ".dsh");
+  return resolve11(baseHome, "task-board", "preview-homes");
 }
 function prepareShadowDshHome(previewId, options = {}) {
   const root = resolvePreviewHomesRoot(options.dshHome);
   const safeSeg = sanitizePathSegment(previewId, "previewId");
-  const shadowDshHome = assertInsideRoot(resolve10(root, safeSeg), root, "shadowDshHome");
-  mkdirSync9(shadowDshHome, { recursive: true });
+  const shadowDshHome = assertInsideRoot(resolve11(root, safeSeg), root, "shadowDshHome");
+  mkdirSync10(shadowDshHome, { recursive: true });
   const env = buildMinimalEnvWhitelist({
     targetKind: "dsh_shadow",
     shadowDshHome,
@@ -7746,7 +9315,7 @@ function validateCliPreviewCommand(input) {
   }
   const safeCwd = resolveCanonicalPath(rawCwd);
   const isNode = isManagedNodeExecutable(exe);
-  const exeInsideRoot = isAbsolute4(exe) && existsSync13(exe) && isPathInsideAnyRoot(exe, roots);
+  const exeInsideRoot = isAbsolute4(exe) && existsSync16(exe) && isPathInsideAnyRoot(exe, roots);
   if (!isNode && !exeInsideRoot) {
     throw new BoardDomainError(
       "PREVIEW_COMMAND_FORBIDDEN",
@@ -7775,7 +9344,7 @@ function validateCliPreviewCommand(input) {
       );
     }
     if (isNode && !sawScriptArg && !arg.startsWith("-") && arg !== "--") {
-      const candidateScript = isAbsolute4(arg) ? arg : resolve10(safeCwd, arg);
+      const candidateScript = isAbsolute4(arg) ? arg : resolve11(safeCwd, arg);
       if (!isPathInsideAnyRoot(candidateScript, roots)) {
         throw new BoardDomainError(
           "PREVIEW_COMMAND_FORBIDDEN",
@@ -7801,12 +9370,12 @@ function validateCliPreviewCommand(input) {
   };
 }
 function resolveSafeStaticFile(rootDir, sanitizedSubpath) {
-  if (!existsSync13(rootDir)) {
+  if (!existsSync16(rootDir)) {
     throw new BoardDomainError("PREVIEW_UNAVAILABLE", "Preview static root is unavailable", 404);
   }
   const realRoot = realpathSync2(rootDir);
   const relCandidate = sanitizedSubpath.replace(/^\/+/, "") || "index.html";
-  let target = resolve10(realRoot, relCandidate);
+  let target = resolve11(realRoot, relCandidate);
   const checkWithinRealRoot = (absCandidate) => {
     const rel = relative4(realRoot, absCandidate);
     if (rel.startsWith("..") || isAbsolute4(rel)) {
@@ -7819,17 +9388,17 @@ function resolveSafeStaticFile(rootDir, sanitizedSubpath) {
     return absCandidate;
   };
   checkWithinRealRoot(target);
-  if (!existsSync13(target)) return null;
+  if (!existsSync16(target)) return null;
   let realTarget = realpathSync2(target);
   checkWithinRealRoot(realTarget);
-  const st = statSync3(realTarget);
+  const st = statSync4(realTarget);
   if (st.isDirectory()) {
-    target = join10(realTarget, "index.html");
-    if (!existsSync13(target)) return null;
+    target = join12(realTarget, "index.html");
+    if (!existsSync16(target)) return null;
     realTarget = realpathSync2(target);
     checkWithinRealRoot(realTarget);
   }
-  const finalStat = statSync3(realTarget);
+  const finalStat = statSync4(realTarget);
   if (!finalStat.isFile()) return null;
   return {
     filePath: realTarget,
@@ -8095,15 +9664,15 @@ async function handleSlice3Route(deps, method, subPath, url, req, res) {
 }
 
 // src/preview-manager.ts
-import { createHash as createHash6, randomBytes as randomBytes2, randomUUID as randomUUID6, timingSafeEqual as timingSafeEqual2 } from "node:crypto";
-import { existsSync as existsSync14, rmSync as rmSync2 } from "node:fs";
-import { homedir as homedir8 } from "node:os";
-import { join as join11, resolve as resolve11 } from "node:path";
+import { createHash as createHash7, randomBytes as randomBytes2, randomUUID as randomUUID8, timingSafeEqual as timingSafeEqual2 } from "node:crypto";
+import { existsSync as existsSync17, rmSync as rmSync3 } from "node:fs";
+import { homedir as homedir9 } from "node:os";
+import { join as join13, resolve as resolve12 } from "node:path";
 var DEFAULT_MAX_ACTIVE_PREVIEWS = 3;
 var DEFAULT_IDLE_TIMEOUT_MS = 30 * 60 * 1e3;
 var ACCESS_TOUCH_DEBOUNCE_MS = 3e4;
 function hashCapToken(capToken) {
-  return createHash6("sha256").update(capToken, "utf8").digest("hex");
+  return createHash7("sha256").update(capToken, "utf8").digest("hex");
 }
 function verifyCapTokenHash(capToken, expectedHashHex) {
   if (!capToken || !expectedHashHex) return false;
@@ -8118,8 +9687,8 @@ function verifyCapTokenHash(capToken, expectedHashHex) {
   return timingSafeEqual2(actualBuf, expectedBuf);
 }
 function resolveDshTaskBoardDir(dshHome) {
-  const baseHome = dshHome?.trim() || process.env.DSH_HOME?.trim() || join11(homedir8(), ".dsh");
-  return resolve11(baseHome, "task-board");
+  const baseHome = dshHome?.trim() || process.env.DSH_HOME?.trim() || join13(homedir9(), ".dsh");
+  return resolve12(baseHome, "task-board");
 }
 function assertInAnyRoot(candidate, roots, label, strictlyInside = false) {
   for (const root of roots) {
@@ -8182,8 +9751,8 @@ var PreviewManager = class {
   getAllowedRootsForTask(taskId) {
     const tbDir = resolveDshTaskBoardDir(this.dshHome);
     const worktreesRoot = resolveWorktreesRoot(this.dshHome);
-    const previewDocsRoot = resolve11(tbDir, "preview-docs");
-    const evidenceRoot = resolve11(tbDir, "evidence");
+    const previewDocsRoot = resolve12(tbDir, "preview-docs");
+    const evidenceRoot = resolve12(tbDir, "evidence");
     const homesRoot = resolvePreviewHomesRoot(this.dshHome);
     const projectRoot = this.store.readControl((db) => {
       const tRow = db.prepare("SELECT project_id FROM tasks WHERE id = ?;").get(taskId);
@@ -8259,7 +9828,7 @@ var PreviewManager = class {
     }
     const capToken = randomBytes2(32).toString("base64url");
     const capTokenHash = hashCapToken(capToken);
-    const id = input.id?.trim() || `prev_${randomUUID6().slice(0, 8)}`;
+    const id = input.id?.trim() || `prev_${randomUUID8().slice(0, 8)}`;
     const evictedPreviewIds = [];
     while (true) {
       const activeList = this.store.readControl((db) => {
@@ -8522,10 +10091,10 @@ var PreviewManager = class {
     } catch {
       return;
     }
-    if (!existsSync14(safeDir)) return;
+    if (!existsSync17(safeDir)) return;
     try {
       detachNtfsJunctions(safeDir, homesRoot);
-      rmSync2(resolveCanonicalPath(safeDir), { recursive: true, force: true });
+      rmSync3(resolveCanonicalPath(safeDir), { recursive: true, force: true });
     } catch {
     }
   }
@@ -8771,7 +10340,7 @@ var TaskBoardEventBus = class {
       );
     }
     const timeoutMs = Math.max(50, Math.min(options.timeoutMs ?? 25e3, 3e5));
-    return new Promise((resolve12) => {
+    return new Promise((resolve13) => {
       let settled = false;
       const cleanup = () => {
         clearTimeout(timer);
@@ -8783,7 +10352,7 @@ var TaskBoardEventBus = class {
         if (settled) return;
         settled = true;
         cleanup();
-        resolve12(res);
+        resolve13(res);
       };
       const onAbort = () => {
         finish({
@@ -9293,6 +10862,9 @@ function createTaskBoardHttpHandler(deps) {
         const projectId = safeDecodeParam(projectMatch[1]);
         const cascadeAction = url.searchParams.get("cascadeAction") === "cancel_active" ? "cancel_active" : void 0;
         const result = deps.store.removeProject(projectId, { cascadeAction });
+        for (const cancelledId of result.cancelledTaskIds) {
+          cleanupCancelledTaskAttachments(deps.store, cancelledId, deps.dshHome);
+        }
         sendJson(res, 200, { ok: true, ...result });
         return;
       }
@@ -9317,6 +10889,21 @@ function createTaskBoardHttpHandler(deps) {
         sendJson(res, 201, { ok: true, task });
         return;
       }
+      const handledAttachment = await handleAttachmentRoute(
+        {
+          store: deps.store,
+          dshHome: deps.dshHome,
+          getAttachmentsService: deps.getAttachmentsService,
+          safeDecodeParam,
+          sendJson
+        },
+        method,
+        subPath,
+        url,
+        req,
+        res
+      );
+      if (handledAttachment) return;
       const taskMatch = /^\/tasks\/([^/]+)(?:\/([^/]+))?$/.exec(subPath);
       if (taskMatch?.[1]) {
         const taskId = safeDecodeParam(taskMatch[1]);
@@ -9331,7 +10918,8 @@ function createTaskBoardHttpHandler(deps) {
             ok: true,
             task,
             messages: deps.store.listMessages(taskId),
-            runs: deps.store.listRuns(taskId)
+            runs: deps.store.listRuns(taskId),
+            attachments: listTaskAttachments(deps.store, taskId)
           });
           return;
         }
@@ -9403,6 +10991,7 @@ function createTaskBoardHttpHandler(deps) {
             taskId,
             typeof body.reason === "string" ? body.reason : void 0
           );
+          cleanupCancelledTaskAttachments(deps.store, task.id, deps.dshHome);
           enqueueFinalArchive(deps.store, task.id);
           outboxWorker.nudge();
           sendJson(res, 200, { ok: true, task });
@@ -9428,6 +11017,7 @@ function createTaskBoardHttpHandler(deps) {
             content: String(body.content ?? ""),
             attachments: asStringArray(body.attachments)
           });
+          linkAttachmentsToMessage(deps.store, taskId, message.id, message.attachments);
           sendJson(res, 201, { ok: true, message });
           return;
         }
@@ -9502,7 +11092,7 @@ function createTaskBoardHttpHandler(deps) {
 }
 
 // src/preview-sandbox-proxy.ts
-import { createReadStream } from "node:fs";
+import { createReadStream as createReadStream3 } from "node:fs";
 import http from "node:http";
 import { basename as basename3 } from "node:path";
 var DEFAULT_SANDBOX_CSP = [
@@ -9703,7 +11293,7 @@ function serveStaticFileResponse(res, rootDir, safeSubpath, preview, options = {
     );
   }
   res.writeHead(200, headers);
-  const stream = createReadStream(resolved.filePath);
+  const stream = createReadStream3(resolved.filePath);
   stream.on("error", () => {
     if (!res.headersSent) {
       sendSandboxedJson(res, 500, { ok: false, error: "Failed reading preview asset" });
@@ -9731,7 +11321,7 @@ function proxyToLoopbackUpstream(req, res, preview, safeSubpath, search, sandbox
     );
     return Promise.resolve();
   }
-  return new Promise((resolve12) => {
+  return new Promise((resolve13) => {
     let settled = false;
     const ac = new AbortController();
     const finish = () => {
@@ -9739,7 +11329,7 @@ function proxyToLoopbackUpstream(req, res, preview, safeSubpath, search, sandbox
       settled = true;
       clearTimeout(timer);
       req.off("close", onClientClose);
-      resolve12();
+      resolve13();
     };
     const upstreamReq = http.request(
       {
@@ -9944,11 +11534,475 @@ function createPreviewSandboxMiddleware(deps) {
   };
 }
 
+// src/approval-types.ts
+import { createHash as createHash8 } from "node:crypto";
+var MAX_JCS_DEPTH = 64;
+function compareUtf16CodeUnits(a, b) {
+  if (a === b) return 0;
+  return a < b ? -1 : 1;
+}
+function serializeJcsNode(value, depth, seen) {
+  if (depth > MAX_JCS_DEPTH) {
+    throw new Error(`JCS_MAX_DEPTH_EXCEEDED: nesting exceeds ${MAX_JCS_DEPTH}`);
+  }
+  if (value === null) return "null";
+  const kind = typeof value;
+  if (kind === "boolean") return value ? "true" : "false";
+  if (kind === "string") return JSON.stringify(value);
+  if (kind === "number") {
+    if (!Number.isFinite(value)) {
+      throw new Error("JCS_INVALID_NUMBER: non-finite numbers are forbidden by RFC 8785");
+    }
+    if (Object.is(value, -0)) return "0";
+    return JSON.stringify(value);
+  }
+  if (kind === "undefined" || kind === "bigint" || kind === "symbol" || kind === "function") {
+    throw new Error(`JCS_UNSUPPORTED_VALUE: cannot canonicalize value of type "${kind}"`);
+  }
+  const obj = value;
+  if (seen.has(obj)) {
+    throw new Error("JCS_CIRCULAR_REFERENCE: circular structures cannot be canonicalized");
+  }
+  if (typeof obj.toJSON === "function") {
+    const converted = obj.toJSON();
+    if (converted !== obj) return serializeJcsNode(converted, depth + 1, seen);
+  }
+  seen.add(obj);
+  try {
+    if (Array.isArray(obj)) {
+      return `[${obj.map(
+        (elem) => elem === void 0 || typeof elem === "function" || typeof elem === "symbol" ? "null" : serializeJcsNode(elem, depth + 1, seen)
+      ).join(",")}]`;
+    }
+    const keys = Object.keys(obj).sort(compareUtf16CodeUnits);
+    const pairs = [];
+    for (const key of keys) {
+      const propVal = obj[key];
+      if (propVal === void 0 || typeof propVal === "function" || typeof propVal === "symbol") {
+        continue;
+      }
+      pairs.push(`${JSON.stringify(key)}:${serializeJcsNode(propVal, depth + 1, seen)}`);
+    }
+    return `{${pairs.join(",")}}`;
+  } finally {
+    seen.delete(obj);
+  }
+}
+function canonicalizeJsonJcs(value) {
+  return serializeJcsNode(value, 0, /* @__PURE__ */ new Set());
+}
+function computeApprovalParamsSha256(params) {
+  return createHash8("sha256").update(canonicalizeJsonJcs(params), "utf8").digest("hex");
+}
+function resolveEstopScope(scope) {
+  const tenantId = scope?.tenantId?.trim() || "default";
+  const nodeId = scope?.nodeId?.trim() || null;
+  if (nodeId) return { scopeKey: `node:${tenantId}:${nodeId}`, tenantId, nodeId };
+  if (scope?.tenantId?.trim()) return { scopeKey: `tenant:${tenantId}`, tenantId, nodeId: null };
+  return { scopeKey: "global", tenantId: "default", nodeId: null };
+}
+
+// src/store-approvals.ts
+function decodeApprovalRow(row) {
+  return {
+    id: Number(row.id),
+    requestKey: String(row.request_key),
+    tenantId: String(row.tenant_id),
+    taskId: row.task_id == null ? null : String(row.task_id),
+    specVersion: Number(row.spec_version),
+    policyVersion: Number(row.policy_version),
+    nodeId: String(row.node_id),
+    method: String(row.method),
+    sideEffects: String(row.side_effects),
+    paramsSha256: String(row.params_sha256),
+    paramsSummaryJson: String(row.params_summary_json),
+    requesterPrincipal: String(row.requester_principal),
+    state: String(row.state),
+    decisionActor: row.decision_actor == null ? null : String(row.decision_actor),
+    decisionReason: row.decision_reason == null ? null : String(row.decision_reason),
+    createdAtMs: Number(row.created_at_ms),
+    expiresAtMs: Number(row.expires_at_ms),
+    decidedAtMs: row.decided_at_ms == null ? null : Number(row.decided_at_ms),
+    executedAtMs: row.executed_at_ms == null ? null : Number(row.executed_at_ms),
+    executionError: row.execution_error == null ? null : String(row.execution_error),
+    manifestFingerprint: row.manifest_fingerprint == null ? null : String(row.manifest_fingerprint)
+  };
+}
+function decodeEstopRow(row) {
+  return {
+    scopeKey: String(row.scope_key),
+    tenantId: String(row.tenant_id),
+    nodeId: row.node_id == null ? null : String(row.node_id),
+    latched: Number(row.latched) === 1,
+    reason: String(row.reason),
+    latchedBy: String(row.latched_by),
+    latchedAtMs: Number(row.latched_at_ms),
+    resetBy: row.reset_by == null ? null : String(row.reset_by),
+    resetAtMs: row.reset_at_ms == null ? null : Number(row.reset_at_ms)
+  };
+}
+var LIVE_TASK_FENCE_SQL = `(
+  task_id IS NULL OR EXISTS (
+    SELECT 1 FROM tasks t
+    WHERE t.id = approvals.task_id
+      AND t.spec_version = approvals.spec_version
+      AND t.paused = 0
+      AND t.stage NOT IN ('done', 'cancelled')
+  )
+)`;
+var ESTOP_CLEAR_SQL = `NOT EXISTS (
+  SELECT 1 FROM estop_latches e
+  WHERE e.latched = 1
+    AND (
+      e.scope_key = 'global'
+      OR e.scope_key = ('tenant:' || approvals.tenant_id)
+      OR e.scope_key = ('node:' || approvals.tenant_id || ':' || approvals.node_id)
+    )
+)`;
+function upsertEstopLatchTx(db, input) {
+  const { scopeKey, tenantId, nodeId } = resolveEstopScope(input.scope);
+  const reason = assertNonEmptyString(input.reason, "estop.reason");
+  const latchedBy = assertNonEmptyString(input.latchedBy, "estop.latchedBy");
+  db.prepare(
+    `INSERT INTO estop_latches (
+      scope_key, tenant_id, node_id, latched, reason, latched_by, latched_at_ms, reset_by, reset_at_ms
+    ) VALUES (?, ?, ?, 1, ?, ?, ?, NULL, NULL)
+    ON CONFLICT(scope_key) DO UPDATE SET
+      tenant_id = excluded.tenant_id, node_id = excluded.node_id, latched = 1,
+      reason = excluded.reason, latched_by = excluded.latched_by,
+      latched_at_ms = excluded.latched_at_ms, reset_by = NULL, reset_at_ms = NULL;`
+  ).run(scopeKey, tenantId, nodeId, reason, latchedBy, input.nowMs);
+  if (scopeKey === "global") {
+    supersedeApprovalsTx(db, { reason: `estop:${reason}`, nowMs: input.nowMs });
+  } else if (nodeId) {
+    supersedeApprovalsTx(db, { tenantId, nodeId, reason: `estop:${reason}`, nowMs: input.nowMs });
+  } else {
+    supersedeApprovalsTx(db, { tenantId, reason: `estop:${reason}`, nowMs: input.nowMs });
+  }
+  const row = db.prepare("SELECT * FROM estop_latches WHERE scope_key = ?;").get(scopeKey);
+  return decodeEstopRow(row);
+}
+function supersedeApprovalsTx(db, filter, fallbackNowMs) {
+  const clauses = ["state IN ('pending', 'approved')"];
+  const params = [];
+  if (filter.tenantId) {
+    clauses.push("tenant_id = ?");
+    params.push(filter.tenantId);
+  }
+  if (filter.taskId) {
+    clauses.push("task_id = ?");
+    params.push(filter.taskId);
+  }
+  if (filter.nodeId) {
+    clauses.push("node_id = ?");
+    params.push(filter.nodeId);
+  }
+  if (filter.method) {
+    clauses.push("method = ?");
+    params.push(filter.method);
+  }
+  if (typeof filter.policyVersionBelow === "number") {
+    clauses.push("policy_version < ?");
+    params.push(filter.policyVersionBelow);
+  }
+  if (typeof filter.expectedManifestFingerprint === "string") {
+    clauses.push("(manifest_fingerprint IS NOT NULL AND manifest_fingerprint != ?)");
+    params.push(filter.expectedManifestFingerprint);
+  }
+  const ts = filter.nowMs ?? fallbackNowMs ?? Date.now();
+  const reason = filter.reason?.trim() || "superseded";
+  const res = db.prepare(
+    `UPDATE approvals
+       SET state = 'superseded', decision_reason = ?, decided_at_ms = COALESCE(decided_at_ms, ?)
+       WHERE ${clauses.join(" AND ")};`
+  ).run(reason, ts, ...params);
+  return Number(res.changes ?? 0);
+}
+var SqliteApprovalLedger = class {
+  constructor(store) {
+    this.store = store;
+  }
+  createRequest(input) {
+    const requestKey = assertNonEmptyString(input.requestKey, "approval.requestKey");
+    const nodeId = assertNonEmptyString(input.nodeId, "approval.nodeId");
+    const method = assertNonEmptyString(input.method, "approval.method");
+    const paramsSha256 = assertNonEmptyString(input.paramsSha256, "approval.paramsSha256");
+    const requesterPrincipal = assertNonEmptyString(
+      input.requesterPrincipal,
+      "approval.requesterPrincipal"
+    );
+    if (input.sideEffects !== "write" && input.sideEffects !== "physical") {
+      throw new BoardDomainError("INVALID_INPUT", `Invalid sideEffects "${String(input.sideEffects)}"`, 400);
+    }
+    if (!Number.isInteger(input.policyVersion) || input.policyVersion < 1) {
+      throw new BoardDomainError("INVALID_INPUT", "policyVersion must be a positive integer", 400);
+    }
+    if (!Number.isFinite(input.expiresAtMs)) {
+      throw new BoardDomainError("INVALID_INPUT", "expiresAtMs must be a finite timestamp", 400);
+    }
+    return this.store.writeControlTx((db, _emit, now) => {
+      const ts = now();
+      const tenantId = input.tenantId?.trim() || "default";
+      const taskId = input.taskId?.trim() || null;
+      let specVersion = input.specVersion ?? 0;
+      if (taskId) {
+        const taskRow = db.prepare("SELECT spec_version, paused, stage FROM tasks WHERE id = ?;").get(taskId);
+        if (!taskRow) throw new BoardDomainError("NOT_FOUND", `Task "${taskId}" not found`, 404);
+        const stage = String(taskRow.stage);
+        if (Number(taskRow.paused) === 1 || stage === "done" || stage === "cancelled") {
+          throw new BoardDomainError("CONFLICT", `Task "${taskId}" is paused or terminal`, 409);
+        }
+        if (input.specVersion === void 0) {
+          specVersion = Number(taskRow.spec_version);
+        } else if (input.specVersion !== Number(taskRow.spec_version)) {
+          throw new BoardDomainError("STALE_SPEC_VERSION", "Approval specVersion mismatch", 409);
+        }
+      }
+      try {
+        const res = db.prepare(
+          `INSERT INTO approvals (
+              request_key, tenant_id, task_id, spec_version, policy_version,
+              node_id, method, side_effects, params_sha256, params_summary_json,
+              requester_principal, state, created_at_ms, expires_at_ms, manifest_fingerprint
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?);`
+        ).run(
+          requestKey,
+          tenantId,
+          taskId,
+          specVersion,
+          input.policyVersion,
+          nodeId,
+          method,
+          input.sideEffects,
+          paramsSha256,
+          input.paramsSummaryJson || "{}",
+          requesterPrincipal,
+          ts,
+          Math.floor(input.expiresAtMs),
+          input.manifestFingerprint?.trim() || null
+        );
+        const row = db.prepare("SELECT * FROM approvals WHERE id = ?;").get(Number(res.lastInsertRowid));
+        return decodeApprovalRow(row);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/UNIQUE/i.test(msg)) {
+          throw new BoardDomainError(
+            "APPROVAL_ALREADY_RESOLVED",
+            `Duplicate approval request_key "${requestKey}" rejected`,
+            409,
+            { requestKey }
+          );
+        }
+        throw err;
+      }
+    });
+  }
+  getById(id) {
+    return this.store.readControl((db) => {
+      const row = db.prepare("SELECT * FROM approvals WHERE id = ?;").get(id);
+      return row ? decodeApprovalRow(row) : void 0;
+    });
+  }
+  getByRequestKey(requestKey) {
+    return this.store.readControl((db) => {
+      const row = db.prepare("SELECT * FROM approvals WHERE request_key = ?;").get(requestKey);
+      return row ? decodeApprovalRow(row) : void 0;
+    });
+  }
+  listApprovals(filter = {}) {
+    return this.store.readControl((db) => {
+      const clauses = [];
+      const params = [];
+      if (filter.state) {
+        clauses.push("state = ?");
+        params.push(filter.state);
+      }
+      if (filter.taskId) {
+        clauses.push("task_id = ?");
+        params.push(filter.taskId);
+      }
+      if (filter.nodeId) {
+        clauses.push("node_id = ?");
+        params.push(filter.nodeId);
+      }
+      const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+      const rows = db.prepare(`SELECT * FROM approvals ${where} ORDER BY id DESC LIMIT 200;`).all(...params);
+      return rows.map(decodeApprovalRow);
+    });
+  }
+  /** Invariant A1: atomic first-writer-wins decision with live task, expiry & policy_version fences. */
+  decide(input) {
+    if (input.decision !== "approved" && input.decision !== "denied") {
+      throw new BoardDomainError("INVALID_INPUT", 'decision must be "approved" or "denied"', 400);
+    }
+    const actor = assertNonEmptyString(input.actor, "decision.actor");
+    return this.store.writeControlTx((db, _emit, now) => {
+      const nowMs = input.nowMs ?? now();
+      const res = db.prepare(
+        `UPDATE approvals
+           SET state = ?, decision_actor = ?, decision_reason = ?, decided_at_ms = ?
+           WHERE id = ? AND state = 'pending' AND expires_at_ms > ? AND policy_version = ?
+             AND ${LIVE_TASK_FENCE_SQL};`
+      ).run(input.decision, actor, input.reason?.trim() || null, nowMs, input.id, nowMs, input.policyVersion);
+      if (Number(res.changes ?? 0) !== 1) {
+        db.prepare(
+          `UPDATE approvals SET state = 'expired', decided_at_ms = COALESCE(decided_at_ms, ?)
+           WHERE id = ? AND state = 'pending' AND expires_at_ms <= ?;`
+        ).run(nowMs, input.id, nowMs);
+        return null;
+      }
+      return decodeApprovalRow(db.prepare("SELECT * FROM approvals WHERE id = ?;").get(input.id));
+    });
+  }
+  /** Invariant A2: atomic single-use `approved -> executing` claim verifying JCS hash, policy, task & E-Stop. */
+  claimForExecution(input) {
+    return this.store.writeControlTx((db, _emit, now) => {
+      const nowMs = input.nowMs ?? now();
+      const fp = input.manifestFingerprint?.trim() || null;
+      const res = db.prepare(
+        `UPDATE approvals
+           SET state = 'executing', executed_at_ms = ?
+           WHERE id = ? AND state = 'approved' AND expires_at_ms > ?
+             AND params_sha256 = ? AND policy_version = ?
+             AND (? IS NULL OR manifest_fingerprint IS NULL OR manifest_fingerprint = ?)
+             AND ${LIVE_TASK_FENCE_SQL}
+             AND ${ESTOP_CLEAR_SQL};`
+      ).run(nowMs, input.id, nowMs, input.paramsSha256, input.policyVersion, fp, fp);
+      if (Number(res.changes ?? 0) !== 1) return null;
+      return decodeApprovalRow(db.prepare("SELECT * FROM approvals WHERE id = ?;").get(input.id));
+    });
+  }
+  /** Invariant A4: transitions `executing` -> terminal outcome; `'uncertain'` latches node E-Stop and never retries. */
+  completeExecution(input) {
+    if (input.outcome !== "executed" && input.outcome !== "failed" && input.outcome !== "uncertain") {
+      throw new BoardDomainError("INVALID_INPUT", "Invalid execution outcome", 400);
+    }
+    return this.store.writeControlTx((db, _emit, now) => {
+      const nowMs = input.nowMs ?? now();
+      const errorText = input.error?.trim() || null;
+      const res = db.prepare(
+        `UPDATE approvals
+           SET state = ?, executed_at_ms = COALESCE(executed_at_ms, ?), execution_error = ?
+           WHERE id = ? AND state = 'executing';`
+      ).run(input.outcome, nowMs, errorText, input.id);
+      if (Number(res.changes ?? 0) !== 1) return null;
+      const record = decodeApprovalRow(
+        db.prepare("SELECT * FROM approvals WHERE id = ?;").get(input.id)
+      );
+      if (input.outcome === "uncertain") {
+        upsertEstopLatchTx(db, {
+          scope: { tenantId: record.tenantId, nodeId: record.nodeId },
+          reason: `approval_uncertain:${record.id}:${errorText ?? "RPC_TIMEOUT_OR_DISCONNECT"}`,
+          latchedBy: "system:approval-uncertain",
+          nowMs
+        });
+      }
+      return record;
+    });
+  }
+  markUncertain(id, error = "RPC_TIMEOUT", nowMs) {
+    return this.completeExecution({ id, outcome: "uncertain", error, nowMs });
+  }
+  /** Invariant A3: supersedes all matching `pending`/`approved` rows. */
+  supersede(filter) {
+    return this.store.writeControlTx((db, _emit, now) => supersedeApprovalsTx(db, filter, now()));
+  }
+  supersedeApprovals(filter) {
+    return this.supersede(filter);
+  }
+  /** Invariant A4 startup recovery: orphan `executing` rows -> terminal `'uncertain'` + persisted E-Stop latch. */
+  recoverOrphanExecutions(nowMs) {
+    return this.store.writeControlTx((db, _emit, now) => {
+      const ts = nowMs ?? now();
+      const orphanRows = db.prepare("SELECT * FROM approvals WHERE state = 'executing' ORDER BY id ASC;").all();
+      if (orphanRows.length === 0) return [];
+      const recovered = [];
+      const updateStmt = db.prepare(
+        `UPDATE approvals
+         SET state = 'uncertain', executed_at_ms = COALESCE(executed_at_ms, ?),
+             execution_error = COALESCE(execution_error, 'Recovered orphan executing approval on startup')
+         WHERE id = ? AND state = 'executing';`
+      );
+      const selectStmt = db.prepare("SELECT * FROM approvals WHERE id = ?;");
+      for (const row of orphanRows) {
+        const id = Number(row.id);
+        if (Number(updateStmt.run(ts, id).changes ?? 0) === 1) {
+          const updated = decodeApprovalRow(selectStmt.get(id));
+          recovered.push(updated);
+          upsertEstopLatchTx(db, {
+            scope: { tenantId: updated.tenantId, nodeId: updated.nodeId },
+            reason: `orphan_executing_recovered:${updated.id}`,
+            latchedBy: "system:startup-recovery",
+            nowMs: ts
+          });
+        }
+      }
+      return recovered;
+    });
+  }
+  recoverExecutingApprovals(nowMs) {
+    return this.recoverOrphanExecutions(nowMs);
+  }
+};
+var SqliteEstopStore = class {
+  constructor(store) {
+    this.store = store;
+  }
+  latch(input) {
+    return this.store.writeControlTx(
+      (db, _emit, now) => upsertEstopLatchTx(db, {
+        scope: input.scope,
+        reason: input.reason,
+        latchedBy: input.latchedBy,
+        nowMs: input.nowMs ?? now()
+      })
+    );
+  }
+  reset(input) {
+    const resetBy = assertNonEmptyString(input.resetBy, "estop.resetBy");
+    const { scopeKey } = resolveEstopScope(input.scope);
+    return this.store.writeControlTx((db, _emit, now) => {
+      const ts = input.nowMs ?? now();
+      const res = db.prepare("UPDATE estop_latches SET latched = 0, reset_by = ?, reset_at_ms = ? WHERE scope_key = ? AND latched = 1;").run(resetBy, ts, scopeKey);
+      if (Number(res.changes ?? 0) !== 1) return null;
+      return decodeEstopRow(db.prepare("SELECT * FROM estop_latches WHERE scope_key = ?;").get(scopeKey));
+    });
+  }
+  isLatched(scope) {
+    const keys = ["global"];
+    const tenantId = scope?.tenantId?.trim() || "default";
+    if (scope?.tenantId?.trim() || scope?.nodeId?.trim()) keys.push(`tenant:${tenantId}`);
+    if (scope?.nodeId?.trim()) keys.push(`node:${tenantId}:${scope.nodeId.trim()}`);
+    const placeholders = keys.map(() => "?").join(", ");
+    return this.store.readControl(
+      (db) => Boolean(
+        db.prepare(`SELECT 1 AS hit FROM estop_latches WHERE latched = 1 AND scope_key IN (${placeholders}) LIMIT 1;`).get(...keys)
+      )
+    );
+  }
+  listActiveLatches(tenantId) {
+    return this.store.readControl((db) => {
+      const rows = tenantId?.trim() ? db.prepare(
+        `SELECT * FROM estop_latches
+               WHERE latched = 1 AND (scope_key = 'global' OR tenant_id = ?)
+               ORDER BY latched_at_ms DESC, scope_key ASC;`
+      ).all(tenantId.trim()) : db.prepare("SELECT * FROM estop_latches WHERE latched = 1 ORDER BY latched_at_ms DESC, scope_key ASC;").all();
+      return rows.map(decodeEstopRow);
+    });
+  }
+};
+function createApprovalLedger(store) {
+  return new SqliteApprovalLedger(store);
+}
+function createEstopStore(store) {
+  return new SqliteEstopStore(store);
+}
+
 // src/store.ts
 import { DatabaseSync } from "node:sqlite";
 
 // src/store-aux.ts
-import { randomUUID as randomUUID7 } from "node:crypto";
+import { randomUUID as randomUUID9 } from "node:crypto";
 function requireRunRow(db, id) {
   const row = db.prepare("SELECT * FROM task_runs WHERE id = ?;").get(id);
   if (!row) {
@@ -9966,7 +12020,7 @@ function registerRunTx(deps, emit, input) {
   }
   const nodeId = assertNonEmptyString(input.nodeId, "nodeId");
   const sessionId = assertNonEmptyString(input.sessionId, "sessionId");
-  const id = input.id?.trim() || `run_${randomUUID7().slice(0, 8)}`;
+  const id = input.id?.trim() || `run_${randomUUID9().slice(0, 8)}`;
   const task = deps.requireTask(input.taskId);
   assertSpecVersionFence(task, input.specVersion);
   if (input.role === "review") {
@@ -10063,7 +12117,7 @@ function appendMessageTx(deps, emit, input) {
   }
   const content = assertNonEmptyString(input.content, "message.content");
   const senderId = assertNonEmptyString(input.senderId, "message.senderId");
-  const id = input.id?.trim() || `msg_${randomUUID7().slice(0, 8)}`;
+  const id = input.id?.trim() || `msg_${randomUUID9().slice(0, 8)}`;
   const task = deps.requireTask(input.taskId);
   const ts = deps.nowFn();
   deps.db.prepare(
@@ -10098,7 +12152,7 @@ function appendMessageTx(deps, emit, input) {
 }
 function registerPreviewTx(deps, emit, input) {
   const capTokenHash = assertNonEmptyString(input.capTokenHash, "capTokenHash");
-  const id = input.id?.trim() || `prev_${randomUUID7().slice(0, 8)}`;
+  const id = input.id?.trim() || `prev_${randomUUID9().slice(0, 8)}`;
   const task = deps.requireTask(input.taskId);
   const ts = deps.nowFn();
   deps.db.prepare(
@@ -10265,7 +12319,7 @@ function upsertNodeTx(db, nowFn, emit, input) {
 function createProjectTx(db, nowFn, emit, input) {
   const name2 = assertNonEmptyString(input.name, "project.name");
   const rootPath = assertNonEmptyString(input.rootPath, "project.rootPath");
-  const id = input.id?.trim() || `proj_${randomUUID7().slice(0, 8)}`;
+  const id = input.id?.trim() || `proj_${randomUUID9().slice(0, 8)}`;
   const ts = nowFn();
   try {
     db.prepare(
@@ -10320,6 +12374,7 @@ function removeProjectTx(db, nowFn, emit, projectId, options = {}) {
        SET status = 'failed', summary = COALESCE(summary, 'Project removed'), finished_at = ?
        WHERE task_id = ? AND status = 'running';`
     ).run(ts, active.id);
+    supersedeApprovalsTx(db, { taskId: active.id, reason: "project_removed", nowMs: ts });
     cancelledTaskIds.push(active.id);
     emit({
       type: "task.cancelled",
@@ -10344,11 +12399,11 @@ function removeProjectTx(db, nowFn, emit, projectId, options = {}) {
 }
 
 // src/store-tasks.ts
-import { randomUUID as randomUUID8 } from "node:crypto";
+import { randomUUID as randomUUID10 } from "node:crypto";
 function createTaskTx(deps, emit, input) {
   const projectId = assertNonEmptyString(input.projectId, "task.projectId");
   const title = assertNonEmptyString(input.title, "task.title");
-  const id = input.id?.trim() || `task_${randomUUID8().slice(0, 8)}`;
+  const id = input.id?.trim() || `task_${randomUUID10().slice(0, 8)}`;
   const project = deps.requireProject(projectId);
   if (project.status !== "active") {
     throw new BoardDomainError("CONFLICT", `Project "${projectId}" is archived`, 409);
@@ -10402,6 +12457,7 @@ function lockSpecTx(deps, emit, input) {
        SET status = 'rejected_stale_spec', finished_at = ?
        WHERE task_id = ? AND spec_version < ? AND status = 'running';`
   ).run(ts, task.id, nextVersion);
+  supersedeApprovalsTx(deps.db, { taskId: task.id, reason: "task_spec_locked", nowMs: ts });
   deps.stmt(
     `UPDATE tasks
        SET spec_version = ?, locked_spec_text = ?, locked_spec_hash = ?,
@@ -10467,6 +12523,7 @@ function bumpSpecVersionTx(deps, emit, input) {
          WHERE task_id = ? AND spec_version < ? AND status = 'running';`
     ).run(ts, task.id, nextVersion);
   }
+  supersedeApprovalsTx(deps.db, { taskId: task.id, reason: `task_spec_bumped:${reason}`, nowMs: ts });
   const nextSpecText = input.newSpecText !== void 0 ? input.newSpecText : task.lockedSpecText;
   const nextSpecHash = input.newSpecText !== void 0 ? normalizeTextHash(input.newSpecText) : task.lockedSpecHash;
   const nextStage = input.returnToConfirm ? "confirm" : task.stage;
@@ -10606,6 +12663,11 @@ function pauseTaskTx(deps, emit, taskId, reason) {
   assertCanPause(task);
   const ts = deps.nowFn();
   deps.stmt("UPDATE tasks SET paused = 1, paused_at = ?, updated_at = ? WHERE id = ?;").run(ts, ts, task.id);
+  supersedeApprovalsTx(deps.db, {
+    taskId: task.id,
+    reason: reason ? `task_paused:${reason}` : "task_paused",
+    nowMs: ts
+  });
   deps.touchProject(task.projectId, ts);
   const updated = deps.requireTask(task.id);
   emit({
@@ -10693,6 +12755,11 @@ function cancelTaskTx(deps, emit, taskId, reason) {
   deps.stmt(
     `UPDATE task_runs SET status = 'failed', summary = COALESCE(summary, 'Task cancelled'), finished_at = ? WHERE task_id = ? AND status = 'running';`
   ).run(ts, task.id);
+  supersedeApprovalsTx(deps.db, {
+    taskId: task.id,
+    reason: reason ? `task_cancelled:${reason}` : "task_cancelled",
+    nowMs: ts
+  });
   deps.touchProject(task.projectId, ts);
   const updated = deps.requireTask(task.id);
   emit({
@@ -11037,15 +13104,32 @@ function apply(ctx, config = {}) {
     idleTimeoutMs: config.previewIdleTimeoutMs,
     enableDesktopSubdomain: config.enableDesktopSubdomain
   });
+  const approvalLedger = createApprovalLedger(store);
+  const estopStore = createEstopStore(store);
   const loggerObj = typeof ctx.logger === "function" ? ctx.logger("dsh-task-board") : ctx.logger;
+  try {
+    const recovered = approvalLedger.recoverOrphanExecutions();
+    if (recovered.length > 0) {
+      loggerObj?.warn?.(
+        `dsh-task-board: recovered ${recovered.length} orphan executing approval(s) to terminal uncertain state`
+      );
+    }
+  } catch (err) {
+    loggerObj?.error?.("dsh-task-board: startup approval recovery failed:", err);
+  }
   let activeModelDiscovery = null;
   let activeOrchestrator = null;
+  let activeFileUploads;
+  let activeAttachmentsSvc;
+  let attachmentPruneTimer = null;
   const service = {
     store,
     bus,
     harnessPool,
     outboxWorker,
     previewManager,
+    approvalLedger,
+    estopStore,
     apiPrefix,
     getOrchestrator: () => activeOrchestrator
   };
@@ -11053,23 +13137,39 @@ function apply(ctx, config = {}) {
     harnessPool.start();
     outboxWorker.start(bus);
     previewManager.start();
+    attachmentPruneTimer = setInterval(() => {
+      try {
+        cleanupExpiredStagedAttachments(store, { dshHome: config.dshHome });
+      } catch {
+      }
+    }, 60 * 60 * 1e3);
+    attachmentPruneTimer.unref?.();
     if (config.reclaimOnStart !== false) {
       void previewManager.reclaimOrphanPreviews().catch(() => {
       });
       setImmediate(() => {
         try {
           reclaimPendingCleanups(store, { dshHome: config.dshHome });
+          cleanupExpiredStagedAttachments(store, { dshHome: config.dshHome });
         } catch {
         }
       });
     }
   }
   if (typeof ctx.provide === "function") {
+    ctx.provide("approvalLedger", approvalLedger);
+    ctx.provide("estopStore", estopStore);
     ctx.provide("taskBoard", service);
   } else {
+    ctx.approvalLedger = approvalLedger;
+    ctx.estopStore = estopStore;
     ctx.taskBoard = service;
   }
   ctx.effect?.(() => () => {
+    if (attachmentPruneTimer) {
+      clearInterval(attachmentPruneTimer);
+      attachmentPruneTimer = null;
+    }
     activeOrchestrator?.stop();
     activeOrchestrator = null;
     activeModelDiscovery?.stopHeartbeat();
@@ -11079,6 +13179,26 @@ function apply(ctx, config = {}) {
     void previewManager.stop();
     bus.disposeAll();
     store.close();
+  });
+  ctx.inject(["fileUploads"], (fuCtx) => {
+    try {
+      const svc = fuCtx.get?.("fileUploads") ?? fuCtx.fileUploads;
+      if (svc) activeFileUploads = svc;
+      fuCtx.effect?.(() => () => {
+        if (activeFileUploads === svc) activeFileUploads = void 0;
+      });
+    } catch {
+    }
+  });
+  ctx.inject(["attachments"], (attCtx) => {
+    try {
+      const svc = attCtx.get?.("attachments") ?? attCtx.attachments;
+      if (svc) activeAttachmentsSvc = svc;
+      attCtx.effect?.(() => () => {
+        if (activeAttachmentsSvc === svc) activeAttachmentsSvc = void 0;
+      });
+    } catch {
+    }
   });
   if (config.enableAutoOrchestrator !== false) {
     const resolveService = (localCtx, key) => {
@@ -11148,6 +13268,7 @@ function apply(ctx, config = {}) {
           previewManager,
           sessionController: sc,
           workspaceRegistry: wsReg,
+          getFileUploads: () => activeFileUploads ?? resolveService(scCtx, "fileUploads"),
           getModelDiscovery: () => activeModelDiscovery,
           dshHome: config.dshHome,
           turnTimeoutMs: config.orchestratorTurnTimeoutMs,
@@ -11177,7 +13298,7 @@ function apply(ctx, config = {}) {
     const webServer = subCtx.webServer;
     if (!webServer) return;
     const agentToken = createAgentToken();
-    const resolvedDshHome = (config.dshHome ?? process.env.DSH_HOME ?? join12(homedir9(), ".dsh")).trim();
+    const resolvedDshHome = (config.dshHome ?? process.env.DSH_HOME ?? join14(homedir10(), ".dsh")).trim();
     const rawHost = typeof webServer.host === "string" ? webServer.host.trim() : "";
     const isLanHost = Boolean(rawHost) && !isLoopbackHostname(rawHost);
     const sandboxMiddleware = createPreviewSandboxMiddleware({
@@ -11196,6 +13317,7 @@ function apply(ctx, config = {}) {
       apiPrefix,
       agentToken,
       allowAgentToken: !isLanHost,
+      getAttachmentsService: () => activeAttachmentsSvc,
       getOrchestrator: () => activeOrchestrator
     });
     const localAgentHandler = isLanHost ? createTaskBoardHttpHandler({
@@ -11210,6 +13332,7 @@ function apply(ctx, config = {}) {
       apiPrefix,
       agentToken,
       allowAgentToken: true,
+      getAttachmentsService: () => activeAttachmentsSvc,
       getOrchestrator: () => activeOrchestrator
     }) : handler;
     const localAgentMiddleware = createLocalAgentMiddleware({
@@ -11348,14 +13471,24 @@ export {
   CURRENT_SCHEMA_VERSION,
   DEFAULT_IDLE_TIMEOUT_MS,
   DEFAULT_MAX_ACTIVE_PREVIEWS,
+  DEFAULT_STAGED_ATTACHMENT_TTL_MS,
   DshModelDiscovery,
   DshSessionOrchestrator,
   HARNESS_NODE_KINDS,
   HarnessPool,
   HttpMemoryArchiveTransport,
+  MAX_ATTACHMENTS_PER_TASK,
+  MAX_ATTACHMENT_BYTES,
+  MAX_ATTACHMENT_TOTAL_BYTES_PER_TASK,
+  MAX_GIF_DIMENSION,
+  MAX_IMAGE_DIMENSION,
+  MAX_IMAGE_PIXELS,
+  MAX_PNG_METADATA_BYTES,
   MemoryOutboxWorker,
   NODE_CONN_STATES,
   PreviewManager,
+  SqliteApprovalLedger,
+  SqliteEstopStore,
   TASK_BRANCH_PREFIX,
   TASK_MESSAGE_SENDER_KINDS,
   TASK_RUN_ROLES,
@@ -11387,6 +13520,8 @@ export {
   assertWorktreeAllowedPaths,
   batchQueryProcessStartTimes,
   bindProjectDirectory,
+  buildAttachmentContentDisposition,
+  buildAttachmentRelPath,
   buildBlindReviewPacket,
   buildForwardRequestHeaders,
   buildMinimalEnvWhitelist,
@@ -11396,21 +13531,29 @@ export {
   buildTestFingerprintPayload,
   canTransitionStage,
   cancelMergeQueueItem,
+  canonicalizeJsonJcs,
   captureDirectorySnapshot,
   claimNextMerge,
+  cleanupCancelledTaskAttachments,
+  cleanupExpiredStagedAttachments,
   collectWorktreeChangedPaths,
   completeMergeQueueItem,
+  computeApprovalParamsSha256,
   computeFrozenContractsHash,
   computeWorktreeArtifactHash,
   countDirtyEntries,
   createAgentToken,
+  createApprovalLedger,
+  createEstopStore,
   createLocalAgentMiddleware,
   createPreviewSandboxMiddleware,
   createSubstep,
   createSubstepWorktree,
   createTaskBoardHttpHandler,
   createTaskWorktree,
+  decodeAttachmentRow,
   defaultProcessControlAdapter,
+  deleteStagedAttachment,
   deleteTaskWorktreeRecord,
   detachNtfsJunctions,
   detectPauseIntent,
@@ -11418,6 +13561,7 @@ export {
   drainMergeQueue,
   enqueueFinalArchive,
   enqueueMerge,
+  ensureTaskAttachmentsDir,
   evaluateCircuitBreaker,
   evaluatePathPolicy,
   evaluateTestBaseline,
@@ -11428,7 +13572,9 @@ export {
   formatSseFrame,
   generateEvidenceBundle,
   getMimeType,
+  getTaskAttachment,
   getTaskWorktree,
+  handleAttachmentRoute,
   hashCapToken,
   hashContentSha256,
   hashFailureFingerprint,
@@ -11444,14 +13590,17 @@ export {
   isTaskMessageSenderKind,
   isTaskRunRole,
   killProcessTree,
+  linkAttachmentsToMessage,
   listDeliverySignoffs,
   listMergeQueue,
   listPendingCleanups,
   listSubsteps,
+  listTaskAttachments,
   markSubstepIntegrated,
   matchesAllowedPattern,
   name,
   normalizeApiPrefix,
+  normalizeDeclaredMime,
   normalizeFailureFingerprint,
   normalizeRepoLockKey,
   normalizeRepoRelPath,
@@ -11473,17 +13622,23 @@ export {
   releaseRepoMergeLock,
   removeRuntimeInfoIfOwned,
   removeTaskWorktree,
+  reserveAndInsertAttachment,
   resetTaskCircuitBreaker,
   resolveArchivesRoot,
+  resolveAttachmentDiskPath,
+  resolveAttachmentsRoot,
   resolveBaseUrlFromRuntime,
   resolveCanonicalPath,
   resolveDefaultDbPath,
+  resolveEstopScope,
   resolveEvidenceRoot,
   resolveManagedNodeExecutable,
+  resolveMessageAttachments,
   resolvePreviewAccessUrl,
   resolvePreviewHomesRoot,
   resolveRuntimeInfoPath,
   resolveSafeStaticFile,
+  resolveTaskAttachmentsDir,
   resolveTaskEvidenceDir,
   resolveTaskWorktreePath,
   resolveWindowsUserSid,
@@ -11494,12 +13649,15 @@ export {
   runMechanicalGate,
   runPreflightChecks,
   safeDecodeParam,
+  sanitizeAttachmentFilename,
   sanitizeBrowserEnv,
   sanitizePathSegment,
   sanitizeSandboxSubpath,
   scanAntiCheatAddedLines,
   scanUntrackedFilesAntiCheat,
+  sniffAndValidateAttachment,
   submitTestingVerdict,
+  supersedeApprovalsTx,
   updateSubstepStatus,
   updateTaskWorktreeHash,
   upsertTaskWorktree,

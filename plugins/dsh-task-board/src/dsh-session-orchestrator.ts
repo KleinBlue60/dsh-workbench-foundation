@@ -1,62 +1,29 @@
-import { randomUUID } from 'node:crypto'
-import { existsSync } from 'node:fs'
 import type { DshModelDiscovery } from './dsh-model-discovery.js'
+import { buildExplorePrompt } from './dsh-orchestrator-helpers.js'
 import {
-  attachWorkspaceNodeModulesJunctions,
-  buildExplorePrompt,
-  buildImplementPrompt,
-  extractAssistantTextFromWaitOutput,
-  type AssistantRecordLike,
-} from './dsh-orchestrator-helpers.js'
+  createRealOrchestratorSession,
+  pickOrchestratorNodeId,
+  promoteTaskAttachmentsToPromptParts,
+  runOrchestratorTurn,
+  safeCancelOrchestratorSession,
+  type DshFileUploadsLike,
+  type DshSessionControllerLike,
+  type DshWorkspaceRegistryLike,
+  type PromptContentPart,
+} from './dsh-orchestrator-session.js'
 import { executeVerifyAndReview } from './dsh-orchestrator-verify.js'
+import { executeImplementPhase } from './dsh-orchestrator-worktree.js'
 import type { HarnessPool } from './harness-pool.js'
-import { runMechanicalGate } from './mechanical-gate.js'
 import type { PreviewManager } from './preview-manager.js'
-import { runGit } from './project-binder.js'
 import type { TaskBoardEventBus } from './sse-bus.js'
 import type { TaskBoardStore } from './store.js'
-import { getTaskWorktree, upsertTaskWorktree } from './store-slice2.js'
 import type { BoardEventRecord, TaskRecord } from './types.js'
-import { createTaskWorktree } from './worktree-manager.js'
 
-export interface DshSessionControllerLike {
-  create: (
-    request: { cwd?: string; workspaceId?: string; agentPreset?: string; sessionId?: string },
-    signal?: AbortSignal,
-  ) => Promise<{ sessionId: string; agentPreset?: string }>
-  rename?: (request: { sessionId: string; title: string }, signal?: AbortSignal) => Promise<unknown>
-  selectModel?: (
-    request: { sessionId: string; provider: string; model: string },
-    signal?: AbortSignal,
-  ) => Promise<unknown>
-  prompt: (
-    request: {
-      sessionId: string
-      requestId: string
-      content: Array<{ type: 'text'; text: string }>
-      mode?: 'queue' | 'steer'
-    },
-    signal?: AbortSignal,
-  ) => Promise<{ accepted: boolean }>
-  wait: (
-    request: {
-      sessionId: string
-      afterSeq?: number
-      timeoutMs?: number
-      maxMessages?: number
-    },
-    signal?: AbortSignal,
-  ) => Promise<{
-    reason: string
-    state?: { cursor?: number; running?: boolean; pendingInput?: unknown }
-    output?: { records?: AssistantRecordLike[]; truncated?: boolean }
-  }>
-  cancel?: (request: { sessionId: string }, signal?: AbortSignal) => Promise<unknown> | unknown
-}
-
-export interface DshWorkspaceRegistryLike {
-  findByMainDirectory?: (dirPath: string) => Promise<Array<{ id: string }>>
-  create?: (dirPath: string, title?: string) => Promise<{ id: string }>
+export type {
+  DshFileUploadsLike,
+  DshSessionControllerLike,
+  DshWorkspaceRegistryLike,
+  PromptContentPart,
 }
 
 export interface DshSessionOrchestratorOptions {
@@ -66,11 +33,17 @@ export interface DshSessionOrchestratorOptions {
   previewManager: PreviewManager
   sessionController: DshSessionControllerLike
   workspaceRegistry?: DshWorkspaceRegistryLike
+  fileUploads?: DshFileUploadsLike
+  getFileUploads?: () => DshFileUploadsLike | undefined
   modelDiscovery?: DshModelDiscovery
   getModelDiscovery?: () => DshModelDiscovery | null
   dshHome?: string
   turnTimeoutMs?: number
-  logger?: { warn?: (...args: unknown[]) => void; info?: (...args: unknown[]) => void; error?: (...args: unknown[]) => void }
+  logger?: {
+    warn?: (...args: unknown[]) => void
+    info?: (...args: unknown[]) => void
+    error?: (...args: unknown[]) => void
+  }
 }
 
 interface InFlightTurn {
@@ -87,10 +60,10 @@ export interface OrchestratorStatus {
 }
 
 /**
- * Native DSH 0.3.x autonomous orchestrator driving real `SessionController` turns:
+ * Native DSH 0.3.x/0.4.x autonomous orchestrator driving real `SessionController` turns:
  * - Phase A (`confirm`): read-only discovery & co-creation replies
- * - Phase B (`queued` / `developing`): out-of-repo worktree implementation
- * - Phase C (`verifying`): Gate 1 mechanical check -> Gate 2 fresh-context blind review -> delivery preview
+ * - Phase B (`queued` / `developing`): out-of-repo worktree implementation + multimodal attachments
+ * - Phase C (`verifying`): Gate 1 mechanical check -> Gate 2 fresh-context blind review -> preview
  */
 export class DshSessionOrchestrator {
   private readonly store: TaskBoardStore
@@ -99,6 +72,8 @@ export class DshSessionOrchestrator {
   private readonly previewManager: PreviewManager
   private readonly sc: DshSessionControllerLike
   private readonly workspaceRegistry?: DshWorkspaceRegistryLike
+  private readonly fileUploads?: DshFileUploadsLike
+  private readonly getFileUploads?: () => DshFileUploadsLike | undefined
   private readonly modelDiscovery?: DshModelDiscovery
   private readonly getModelDiscovery?: () => DshModelDiscovery | null
   private readonly dshHome?: string
@@ -117,6 +92,8 @@ export class DshSessionOrchestrator {
     this.previewManager = options.previewManager
     this.sc = options.sessionController
     this.workspaceRegistry = options.workspaceRegistry
+    this.fileUploads = options.fileUploads
+    this.getFileUploads = options.getFileUploads
     this.modelDiscovery = options.modelDiscovery
     this.getModelDiscovery = options.getModelDiscovery
     this.dshHome = options.dshHome
@@ -126,9 +103,7 @@ export class DshSessionOrchestrator {
 
   start(): void {
     if (this.unsubBus || this.stopped) return
-    this.unsubBus = this.bus.subscribe((ev) => {
-      this.handleEvent(ev)
-    })
+    this.unsubBus = this.bus.subscribe((ev) => this.handleEvent(ev))
   }
 
   stop(): void {
@@ -139,16 +114,9 @@ export class DshSessionOrchestrator {
     }
     for (const [taskId, turn] of this.inFlight) {
       turn.abort.abort()
-      this.safeCancelSession(turn.sessionId)
+      safeCancelOrchestratorSession(this.sc, turn.sessionId)
       this.inFlight.delete(taskId)
     }
-  }
-
-  private safeCancelSession(sessionId: string): void {
-    if (!sessionId || typeof this.sc.cancel !== 'function') return
-    void Promise.resolve()
-      .then(() => this.sc.cancel?.({ sessionId }))
-      .catch(() => {})
   }
 
   getStatus(): OrchestratorStatus {
@@ -189,9 +157,7 @@ export class DshSessionOrchestrator {
     if (this.stopped) return
     queueMicrotask(() => {
       if (this.stopped) return
-      void work().catch((err) => {
-        this.logger?.warn?.('dsh-task-board: orchestrator task error:', err)
-      })
+      void work().catch((err) => this.logger?.warn?.('dsh-task-board: orchestrator task error:', err))
     })
   }
 
@@ -199,42 +165,27 @@ export class DshSessionOrchestrator {
     if (this.stopped || !ev.taskId) return
     const taskId = ev.taskId
 
-    // Abort in-flight work immediately on spec bump / pause / cancel
-    if (
-      ev.type === 'task.spec_bumped' ||
-      ev.type === 'task.paused' ||
-      ev.type === 'task.cancelled'
-    ) {
+    if (ev.type === 'task.spec_bumped' || ev.type === 'task.paused' || ev.type === 'task.cancelled') {
       this.abortTask(taskId)
       return
     }
-
     if (ev.type === 'task.created') {
       const task = this.store.getTask(taskId)
-      if (task && task.stage === 'confirm' && !task.paused) {
-        this.schedule(() => this.runExploreTurn(taskId))
-      }
+      if (task && task.stage === 'confirm' && !task.paused) this.schedule(() => this.runExploreTurn(taskId))
       return
     }
-
     if (ev.type === 'task.message_added') {
       const msg = ev.payload.message as { senderKind?: unknown } | undefined
       if (msg?.senderKind !== 'human') return
       const task = this.store.getTask(taskId)
-      if (task && task.stage === 'confirm' && !task.paused) {
-        this.schedule(() => this.runExploreTurn(taskId))
-      }
+      if (task && task.stage === 'confirm' && !task.paused) this.schedule(() => this.runExploreTurn(taskId))
       return
     }
-
     if (ev.type === 'task.spec_locked') {
       const task = this.store.getTask(taskId)
-      if (task && task.stage === 'queued' && !task.paused) {
-        this.schedule(() => this.runImplementAndVerify(taskId))
-      }
+      if (task && task.stage === 'queued' && !task.paused) this.schedule(() => this.runImplementAndVerify(taskId))
       return
     }
-
     if (ev.type === 'task.stage_changed') {
       const toStage = ev.payload.toStage
       const reason = String(ev.payload.reason ?? '')
@@ -242,19 +193,14 @@ export class DshSessionOrchestrator {
         this.schedule(() => this.runImplementAndVerify(taskId))
       } else if (
         toStage === 'developing' &&
-        (reason === 'gate_rejected_rework' ||
-          reason === 'pr_review_rework' ||
-          reason === 'drag_move' ||
-          reason === 'mobile_drag_move')
+        (reason === 'gate_rejected_rework' || reason === 'pr_review_rework' || reason === 'drag_move' || reason === 'mobile_drag_move')
       ) {
         this.schedule(() => this.runImplementAndVerify(taskId))
       } else if (toStage === 'verifying' && !this.inFlight.has(taskId)) {
-        // Manual drag/advance to verifying
         this.schedule(() => this.runVerifyAndReview(taskId, ''))
       }
       return
     }
-
     if (ev.type === 'task.reassigned') {
       const task = this.store.getTask(taskId)
       if (!task || task.paused || this.isExternalNode(task.assignedNodeId) || this.isExternalNode(task.claimedByNodeId)) return
@@ -263,25 +209,17 @@ export class DshSessionOrchestrator {
       else if (task.stage === 'verifying' && !this.isExternalNode(task.reviewerNodeId)) this.schedule(() => this.runVerifyAndReview(taskId, ''))
       return
     }
-
     if (ev.type === 'task.testing_verdict') {
       const verdict = String(ev.payload.verdict ?? '')
-      if (verdict === 'partial_pass' || verdict === 'reject_impl') {
-        this.schedule(() => this.runImplementAndVerify(taskId))
-      } else if (verdict === 'reject_spec') {
-        this.schedule(() => this.runExploreTurn(taskId))
-      }
+      if (verdict === 'partial_pass' || verdict === 'reject_impl') this.schedule(() => this.runImplementAndVerify(taskId))
+      else if (verdict === 'reject_spec') this.schedule(() => this.runExploreTurn(taskId))
       return
     }
-
     if (ev.type === 'task.resumed') {
       const task = this.store.getTask(taskId)
       if (!task) return
-      if (task.stage === 'developing' || task.stage === 'queued') {
-        this.schedule(() => this.runImplementAndVerify(taskId))
-      } else if (task.stage === 'verifying') {
-        this.schedule(() => this.runVerifyAndReview(taskId, ''))
-      }
+      if (task.stage === 'developing' || task.stage === 'queued') this.schedule(() => this.runImplementAndVerify(taskId))
+      else if (task.stage === 'verifying') this.schedule(() => this.runVerifyAndReview(taskId, ''))
     }
   }
 
@@ -289,7 +227,7 @@ export class DshSessionOrchestrator {
     const active = this.inFlight.get(taskId)
     if (!active) return
     active.abort.abort()
-    this.safeCancelSession(active.sessionId)
+    safeCancelOrchestratorSession(this.sc, active.sessionId)
     this.inFlight.delete(taskId)
   }
 
@@ -301,133 +239,17 @@ export class DshSessionOrchestrator {
     return latest
   }
 
-  private resolveProject(projectId: string) {
-    return this.store.getProject(projectId)
-  }
-
   private resolveDiscovery(): DshModelDiscovery | null {
     return this.getModelDiscovery?.() ?? this.modelDiscovery ?? null
   }
 
-  private async pickNodeId(task: TaskRecord, role: 'explore' | 'implement' | 'review', forbidNodeId?: string): Promise<string | null> {
-    const discovery = this.resolveDiscovery()
-    if (role === 'review') {
-      if (task.reviewerNodeId && task.reviewerNodeId !== forbidNodeId) {
-        const node = this.store.getNode(task.reviewerNodeId)
-        if (node && node.connState === 'active_online') return node.id
-      }
-      if (discovery) {
-        return discovery.getDistinctReviewerNodeId(forbidNodeId ?? '')
-      }
-    }
-    if (task.assignedNodeId && task.assignedNodeId !== forbidNodeId) {
-      const assigned = this.store.getNode(task.assignedNodeId)
-      if (assigned && assigned.connState === 'active_online') return assigned.id
-    }
-    if (discovery) {
-      const def = discovery.getDefaultNodeId()
-      if (def) return def
-      await discovery.syncModels().catch(() => {})
-      return discovery.getDefaultNodeId()
-    }
-    const online = this.store.listNodes().find(
-      (n) => n.kind === 'dsh_local' && n.connState === 'active_online',
-    )
-    return online?.id ?? null
-  }
-
-  private async ensureModelAndTitle(sessionId: string, nodeId: string, title: string, signal: AbortSignal): Promise<void> {
-    if (nodeId !== 'dsh:default') {
-      const binding = this.resolveDiscovery()?.getModelBinding(nodeId)
-      if (binding && typeof this.sc.selectModel === 'function') {
-        try {
-          await this.sc.selectModel(
-            { sessionId, provider: binding.provider, model: binding.model },
-            signal,
-          )
-        } catch (err) {
-          this.logger?.warn?.(`dsh-task-board: selectModel failed for ${nodeId}:`, err)
-        }
-      }
-    }
-    if (typeof this.sc.rename === 'function') {
-      try {
-        await this.sc.rename({ sessionId, title }, signal)
-      } catch {
-        // Non-fatal
-      }
-    }
-  }
-
-  private async createRealSession(cwd: string, title: string, nodeId: string, signal: AbortSignal, attachWorkspaceName?: string): Promise<string> {
-    let workspaceId: string | undefined
-    if (attachWorkspaceName) {
-      if (typeof this.workspaceRegistry?.findByMainDirectory === 'function') {
-        try {
-          const existing = await this.workspaceRegistry.findByMainDirectory(cwd)
-          workspaceId = existing?.[0]?.id
-        } catch {
-          workspaceId = undefined
-        }
-      }
-      if (!workspaceId && typeof this.workspaceRegistry?.create === 'function') {
-        try {
-          const ws = await this.workspaceRegistry.create(cwd, attachWorkspaceName)
-          workspaceId = ws?.id
-        } catch {
-          workspaceId = undefined
-        }
-      }
-    }
-    const created = await this.sc.create(
-      workspaceId ? { workspaceId } : { cwd },
-      signal,
-    )
-    const sessionId = created.sessionId
-    await this.ensureModelAndTitle(sessionId, nodeId, title, signal)
-    return sessionId
-  }
-
-  private async runTurn(
-    sessionId: string,
-    promptText: string,
-    afterSeq: number,
-    signal: AbortSignal,
-  ): Promise<{ text: string; cursor: number; reason: string }> {
-    const requestId = `tb_${randomUUID().slice(0, 12)}`
-    const promptRes = await this.sc.prompt(
-      {
-        sessionId,
-        requestId,
-        content: [{ type: 'text', text: promptText }],
-        mode: 'queue',
-      },
-      signal,
-    )
-    if (promptRes && promptRes.accepted === false) {
-      throw new Error('DSH session rejected prompt')
-    }
-    const waited = await this.sc.wait(
-      {
-        sessionId,
-        afterSeq,
-        timeoutMs: this.turnTimeoutMs,
-        maxMessages: 24,
-      },
-      signal,
-    )
-    if (waited.reason === 'timeout' || waited.state?.running === true) {
-      throw new Error(`DSH turn incomplete: reason=${waited.reason}`)
-    }
-    const text = extractAssistantTextFromWaitOutput(waited.output?.records)
-    const cursor = typeof waited.state?.cursor === 'number' ? waited.state.cursor : afterSeq
-    return { text, cursor, reason: waited.reason }
+  private resolveFileUploads(): DshFileUploadsLike | undefined {
+    return this.getFileUploads?.() ?? this.fileUploads
   }
 
   private isExternalNode(nodeId: string | null | undefined): boolean {
     if (!nodeId) return false
-    const node = this.store.getNode(nodeId)
-    return node?.kind === 'external_agent'
+    return this.store.getNode(nodeId)?.kind === 'external_agent'
   }
 
   private async runExploreTurn(taskId: string): Promise<void> {
@@ -435,7 +257,7 @@ export class DshSessionOrchestrator {
     const task = this.store.getTask(taskId)
     if (!task || task.paused || task.stage !== 'confirm') return
     if (this.isExternalNode(task.assignedNodeId) || this.isExternalNode(task.claimedByNodeId)) return
-    const project = this.resolveProject(task.projectId)
+    const project = this.store.getProject(task.projectId)
     if (!project) return
 
     const abort = new AbortController()
@@ -443,7 +265,12 @@ export class DshSessionOrchestrator {
     let sessionId = ''
     let runId: string | null = null
     try {
-      const nodeId = await this.pickNodeId(task, 'explore')
+      const nodeId = await pickOrchestratorNodeId({
+        store: this.store,
+        discovery: this.resolveDiscovery(),
+        task,
+        role: 'explore',
+      })
       if (!nodeId) {
         this.store.markStoppedOffline(task.id, task.assignedNodeId || 'dsh:default', '本机暂无在线 DSH 模型节点')
         return
@@ -455,16 +282,20 @@ export class DshSessionOrchestrator {
         sessionId = cached.sessionId
         afterSeq = cached.lastCursor
       } else {
-        sessionId = await this.createRealSession(
-          project.rootPath,
-          `[摸底] ${task.title.slice(0, 28)}`,
+        sessionId = await createRealOrchestratorSession({
+          sc: this.sc,
+          workspaceRegistry: this.workspaceRegistry,
+          discovery: this.resolveDiscovery(),
+          cwd: project.rootPath,
+          title: `[摸底] ${task.title.slice(0, 28)}`,
           nodeId,
-          abort.signal,
-          project.name,
-        )
+          signal: abort.signal,
+          attachWorkspaceName: project.name,
+          logger: this.logger,
+        })
       }
       if (abort.signal.aborted || this.stopped) {
-        this.safeCancelSession(sessionId)
+        safeCancelOrchestratorSession(this.sc, sessionId)
         return
       }
       this.inFlight.set(taskId, { role: 'explore', specVersion: task.specVersion, sessionId, abort })
@@ -484,11 +315,28 @@ export class DshSessionOrchestrator {
         projectName: project.name,
         recentMessages: this.store.listMessages(task.id),
       })
-      const result = await this.runTurn(sessionId, prompt, afterSeq, abort.signal)
+      const promoted = await promoteTaskAttachmentsToPromptParts({
+        store: this.store,
+        taskId: task.id,
+        sessionId,
+        dshHome: this.dshHome,
+        fileUploads: this.resolveFileUploads(),
+        signal: abort.signal,
+        logger: this.logger,
+      })
+      const result = await runOrchestratorTurn({
+        sc: this.sc,
+        turnTimeoutMs: this.turnTimeoutMs,
+        sessionId,
+        promptText: prompt,
+        afterSeq,
+        signal: abort.signal,
+        promoted,
+        logger: this.logger,
+      })
       this.exploreSessionByTask.set(taskId, { sessionId, lastCursor: result.cursor })
 
-      const still = this.isTaskStillValid(taskId, task.specVersion, abort.signal)
-      if (!still) {
+      if (!this.isTaskStillValid(taskId, task.specVersion, abort.signal)) {
         this.store.completeRun({
           runId: run.id,
           submittedSpecVersion: task.specVersion,
@@ -499,19 +347,8 @@ export class DshSessionOrchestrator {
       }
 
       const replyText = result.text || '（本机 DSH 会话已完成摸底但未返回文本，可点击「查看 AI 执行过程」查看完整轨迹。）'
-      this.store.completeRun({
-        runId: run.id,
-        submittedSpecVersion: task.specVersion,
-        outcome: 'accepted',
-        summary: replyText.slice(0, 300),
-      })
-      this.store.appendMessage({
-        taskId: task.id,
-        senderKind: 'ai',
-        senderId: nodeId,
-        senderSessionId: sessionId,
-        content: replyText,
-      })
+      this.store.completeRun({ runId: run.id, submittedSpecVersion: task.specVersion, outcome: 'accepted', summary: replyText.slice(0, 300) })
+      this.store.appendMessage({ taskId: task.id, senderKind: 'ai', senderId: nodeId, senderSessionId: sessionId, content: replyText })
     } catch (err) {
       if (runId) {
         try {
@@ -534,9 +371,7 @@ export class DshSessionOrchestrator {
         })
       }
     } finally {
-      if (this.inFlight.get(taskId)?.abort === abort) {
-        this.inFlight.delete(taskId)
-      }
+      if (this.inFlight.get(taskId)?.abort === abort) this.inFlight.delete(taskId)
     }
   }
 
@@ -545,197 +380,33 @@ export class DshSessionOrchestrator {
     const task0 = this.store.getTask(taskId)
     if (!task0 || task0.paused || (task0.stage !== 'queued' && task0.stage !== 'developing')) return
     if (this.isExternalNode(task0.assignedNodeId) || this.isExternalNode(task0.claimedByNodeId)) return
-    const project = this.resolveProject(task0.projectId)
+    const project = this.store.getProject(task0.projectId)
     if (!project) return
 
-    const abort = new AbortController()
-    this.inFlight.set(taskId, { role: 'implement', specVersion: task0.specVersion, sessionId: '', abort })
-    let runId: string | null = null
-    let implSessionId = ''
-    let implSummary = ''
-    let nodeId = ''
-    let execCwd = project.rootPath
-    let branchName: string | null = null
-    let baseHeadSha: string | null = null
-
-    try {
-      const picked = await this.pickNodeId(task0, 'implement')
-      if (!picked) {
-        this.store.markStoppedOffline(task0.id, task0.assignedNodeId || 'dsh:default', '本机暂无在线 DSH 模型节点')
-        return
-      }
-      nodeId = picked
-      if (abort.signal.aborted || this.stopped) return
-      let current = task0
-      if (current.stage === 'queued') {
-        current = this.harnessPool.dispatchOrClaimTask({
-          taskId: current.id,
-          nodeId,
-          expectedSpecVersion: current.specVersion,
-        })
-      }
-
-      if (project.isGitRepo) {
-        const existingWt = getTaskWorktree(this.store, current.id)
-        if (existingWt && existsSync(existingWt.worktreePath)) {
-          execCwd = existingWt.worktreePath
-          branchName = existingWt.branchName
-          baseHeadSha = existingWt.baseHeadSha
-        } else {
-          const wt = createTaskWorktree({
-            projectRoot: project.rootPath,
-            projectId: project.id,
-            taskId: current.id,
-            dshHome: this.dshHome,
-          })
-          upsertTaskWorktree(this.store, {
-            taskId: current.id,
-            projectId: project.id,
-            worktreePath: wt.worktreePath,
-            branchName: wt.branchName,
-            baseHeadSha: wt.baseHeadSha,
-          })
-          attachWorkspaceNodeModulesJunctions(project.rootPath, wt.worktreePath)
-          execCwd = wt.worktreePath
-          branchName = wt.branchName
-          baseHeadSha = wt.baseHeadSha
-        }
-      }
-
-      implSessionId = await this.createRealSession(
-        execCwd,
-        `[开发] ${current.title.slice(0, 28)}`,
-        nodeId,
-        abort.signal,
-      )
-      if (abort.signal.aborted || this.stopped) {
-        this.safeCancelSession(implSessionId)
-        return
-      }
-      this.inFlight.set(taskId, {
-        role: 'implement',
-        specVersion: current.specVersion,
-        sessionId: implSessionId,
-        abort,
-      })
-
-      const run = this.store.registerRun({
-        taskId: current.id,
-        specVersion: current.specVersion,
-        role: 'implement',
-        nodeId,
-        sessionId: implSessionId,
-      })
-      runId = run.id
-
-      this.store.appendMessage({
-        taskId: current.id,
-        senderKind: 'ai',
-        senderId: nodeId,
-        senderSessionId: implSessionId,
-        content: project.isGitRepo
-          ? `已创建仓外隔离副本（分支 \`${branchName}\`）并拉起本机 DSH 会话开始实现。你可以点击「查看 AI 执行过程」实时围观。`
-          : '已拉起本机 DSH 会话在目录内串行实现（非 Git 文件夹无分支隔离）。',
-      })
-
-      const prompt = buildImplementPrompt({
-        task: current,
-        execCwd,
-        isGitWorktree: project.isGitRepo,
-        recentMessages: this.store.listMessages(current.id),
-      })
-      const turnRes = await this.runTurn(implSessionId, prompt, -1, abort.signal)
-      implSummary = turnRes.text || '开发会话已完成执行。'
-
-      const still = this.isTaskStillValid(taskId, current.specVersion, abort.signal)
-      if (!still) {
-        this.store.completeRun({
-          runId: run.id,
-          submittedSpecVersion: current.specVersion,
-          outcome: 'failed',
-          summary: 'Cancelled or fenced by newer specVersion',
-        })
-        return
-      }
-
-      // Stage & commit clean changes inside isolated worktree branch (NEVER main!)
-      if (project.isGitRepo && branchName) {
-        const preGate = runMechanicalGate({
-          worktreePath: execCwd,
-          baseRef: baseHeadSha ?? undefined,
-        })
-        if (preGate.pathPolicy.status !== 'blocked') {
-          const st = runGit(execCwd, ['status', '--porcelain=v1'])
-          if (st.ok && st.stdout.trim().length > 0) {
-            const addRes = runGit(execCwd, ['add', '-A', '--', '.', ':!node_modules'])
-            if (!addRes.ok) {
-              this.logger?.warn?.('dsh-task-board: worktree git add failed:', addRes.stderr)
-            } else {
-              const commitRes = runGit(execCwd, [
-                '-c',
-                'user.name=DSH Task Board',
-                '-c',
-                'user.email=tb@local.invalid',
-                'commit',
-                '-m',
-                `feat(task): ${current.title.slice(0, 60)} (v${current.specVersion})`,
-              ])
-              if (!commitRes.ok) {
-                this.logger?.warn?.('dsh-task-board: worktree git commit failed:', commitRes.stderr)
-              }
-            }
-          }
-        }
-      }
-
-      this.store.completeRun({
-        runId: run.id,
-        submittedSpecVersion: current.specVersion,
-        outcome: 'accepted',
-        summary: implSummary.slice(0, 400),
-      })
-      this.store.transitionStage({
-        taskId: current.id,
-        toStage: 'verifying',
-        expectedSpecVersion: current.specVersion,
-        reason: 'implement_completed',
-      })
-      this.store.appendMessage({
-        taskId: current.id,
-        senderKind: 'ai',
-        senderId: nodeId,
-        senderSessionId: implSessionId,
-        content: `开发已完成，准备进入双关自动检查：\n${implSummary.slice(0, 600)}`,
-      })
-    } catch (err) {
-      if (runId) {
-        try {
-          this.store.completeRun({
-            runId,
-            submittedSpecVersion: task0.specVersion,
-            outcome: 'failed',
-            summary: err instanceof Error ? err.message : String(err),
-          })
-        } catch {
-          // Ignore teardown error
-        }
-      }
-      if (!abort.signal.aborted && !this.stopped) {
-        this.store.appendMessage({
-          taskId: task0.id,
-          senderKind: 'system',
-          senderId: 'orchestrator',
-          content: `开发会话异常中断：${err instanceof Error ? err.message : String(err)}`,
-        })
-      }
-      return
-    } finally {
-      if (this.inFlight.get(taskId)?.abort === abort) {
-        this.inFlight.delete(taskId)
-      }
+    const handoff = await executeImplementPhase(
+      {
+        store: this.store,
+        harnessPool: this.harnessPool,
+        sc: this.sc,
+        workspaceRegistry: this.workspaceRegistry,
+        discovery: this.resolveDiscovery(),
+        fileUploads: this.resolveFileUploads(),
+        dshHome: this.dshHome,
+        turnTimeoutMs: this.turnTimeoutMs,
+        isStopped: () => this.stopped,
+        setInFlight: (id, turn) => this.inFlight.set(id, turn),
+        clearInFlight: (id, abort) => {
+          if (this.inFlight.get(id)?.abort === abort) this.inFlight.delete(id)
+        },
+        isTaskStillValid: (id, specV, sig) => this.isTaskStillValid(id, specV, sig),
+        logger: this.logger,
+      },
+      task0,
+      project,
+    )
+    if (handoff) {
+      await this.runVerifyAndReview(taskId, handoff.implSummary, handoff.implSessionId, handoff.nodeId)
     }
-
-    await this.runVerifyAndReview(taskId, implSummary, implSessionId, nodeId)
   }
 
   private async runVerifyAndReview(
@@ -755,12 +426,37 @@ export class DshSessionOrchestrator {
         clearInFlight: (id, abort) => {
           if (this.inFlight.get(id)?.abort === abort) this.inFlight.delete(id)
         },
-        resolveProject: (pid) => this.resolveProject(pid),
-        pickNodeId: (t, role, forbid) => this.pickNodeId(t, role, forbid),
+        resolveProject: (pid) => this.store.getProject(pid),
+        pickNodeId: (t, role, forbid) =>
+          pickOrchestratorNodeId({
+            store: this.store,
+            discovery: this.resolveDiscovery(),
+            task: t,
+            role,
+            forbidNodeId: forbid,
+          }),
         createRealSession: (cwd, title, nodeId, sig) =>
-          this.createRealSession(cwd, title, nodeId, sig),
-        cancelSession: (sid) => this.safeCancelSession(sid),
-        runTurn: (sid, prompt, afterSeq, sig) => this.runTurn(sid, prompt, afterSeq, sig),
+          createRealOrchestratorSession({
+            sc: this.sc,
+            workspaceRegistry: this.workspaceRegistry,
+            discovery: this.resolveDiscovery(),
+            cwd,
+            title,
+            nodeId,
+            signal: sig,
+            logger: this.logger,
+          }),
+        cancelSession: (sid) => safeCancelOrchestratorSession(this.sc, sid),
+        runTurn: (sid, prompt, afterSeq, sig) =>
+          runOrchestratorTurn({
+            sc: this.sc,
+            turnTimeoutMs: this.turnTimeoutMs,
+            sessionId: sid,
+            promptText: prompt,
+            afterSeq,
+            signal: sig,
+            logger: this.logger,
+          }),
         isTaskStillValid: (id, specV, sig) => this.isTaskStillValid(id, specV, sig),
         logWarn: (msg, err) => this.logger?.warn?.(msg, err),
       },
