@@ -1,36 +1,33 @@
 import { randomUUID } from 'node:crypto'
-import { copyFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs'
-import { homedir } from 'node:os'
-import { basename, join, resolve } from 'node:path'
+import { existsSync, readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { computeWorktreeArtifactHash, evaluatePathPolicy } from './mechanical-gate.js'
-import { redactPayload, type MemoryOutboxWorker } from './memory-outbox-worker.js'
-import type { PreviewManager } from './preview-manager.js'
-import { countDirtyEntries, readGitHeadSha, runGit } from './project-binder.js'
-import { assertLegalStageTransition } from './state-machine.js'
+import { assertValidGitRef, countDirtyEntries, runGit } from './project-binder.js'
 import type { TaskBoardStore } from './store.js'
-import { decodePendingCleanupRow, decodeProjectRow, decodeTaskRow } from './store-decoders.js'
-import { enqueueFinalArchive } from './store-slice2.js'
-import {
-  collectWorktreeChangedPaths,
-  removeTaskWorktree,
-  sanitizePathSegment,
-  type RemoveWorktreeResult,
-} from './worktree-manager.js'
+import { decodeProjectRow, decodeTaskRow } from './store-decoders.js'
+import { listSubsteps } from './store-slice2.js'
+import { assertWorktreeAllowedPaths, collectWorktreeChangedPaths } from './worktree-manager.js'
 import {
   BoardDomainError,
-  type FinalizeTaskResult,
-  type HostProbeScreenshot,
-  type PendingCleanupRecord,
   type PreflightBaselineChoice,
   type PreflightBlocker,
   type PreflightCheckReport,
 } from './types.js'
+export {
+  finalizeTaskAndCleanup,
+  listPendingCleanups,
+  reclaimPendingCleanups,
+  resolveArchivesRoot,
+  type FinalizeTaskInput,
+} from './finalize-cleanup.js'
 export { submitTestingVerdict } from './testing-verdict.js'
+export {
+  rehearseShadowMerge,
+  type RehearseShadowMergeInput,
+  type ShadowMergeCommandSpec,
+} from './shadow-merge.js'
 
-export function resolveArchivesRoot(dshHome?: string): string {
-  const baseHome = dshHome?.trim() || process.env.DSH_HOME?.trim() || join(homedir(), '.dsh')
-  return resolve(baseHome, 'task-board', 'archives')
-}
+const DEFAULT_MERGE_LOCK_LEASE_MS = 5 * 60 * 1000
 
 export function normalizeRepoLockKey(repoRoot: string): string {
   const abs = resolve(repoRoot)
@@ -41,30 +38,86 @@ export function acquireRepoMergeLock(
   store: TaskBoardStore,
   repoRoot: string,
   taskId: string,
-): { repoLockKey: string; holderId: string } {
+  options: { leaseTtlMs?: number; holderPid?: number } = {},
+): { repoLockKey: string; holderId: string; leaseExpiresAt: number } {
   const repoLockKey = normalizeRepoLockKey(repoRoot)
   const holderId = `lock_${randomUUID().slice(0, 8)}`
+  const leaseTtlMs = Math.max(100, options.leaseTtlMs ?? DEFAULT_MERGE_LOCK_LEASE_MS)
+  const holderPid = options.holderPid ?? process.pid
+  let leaseExpiresAt = 0
+
   store.writeControlTx((db, _emit, now) => {
+    const ts = now()
     const existing = db
-      .prepare('SELECT repo_key, task_id, holder_id FROM repo_merge_locks WHERE repo_key = ?;')
+      .prepare(
+        'SELECT repo_key, task_id, holder_id, holder_pid, lease_expires_at FROM repo_merge_locks WHERE repo_key = ?;',
+      )
       .get(repoLockKey) as Record<string, unknown> | undefined
     if (existing) {
-      throw new BoardDomainError(
-        'MERGE_LOCK_HELD',
-        `Repository merge lock is currently held by task "${String(existing.task_id)}"`,
-        409,
-        {
-          repoLockKey,
-          heldByTaskId: String(existing.task_id),
-          heldByHolderId: String(existing.holder_id),
-        },
-      )
+      const existingExpiry = Number(existing.lease_expires_at ?? 0)
+      if (existingExpiry > 0 && existingExpiry <= ts) {
+        // Stale lease TTL expired: auto-recover lock cleanly
+        db.prepare('DELETE FROM repo_merge_locks WHERE repo_key = ?;').run(repoLockKey)
+      } else {
+        throw new BoardDomainError(
+          'MERGE_LOCK_HELD',
+          `Repository merge lock is currently held by task "${String(existing.task_id)}"`,
+          409,
+          {
+            repoLockKey,
+            heldByTaskId: String(existing.task_id),
+            heldByHolderId: String(existing.holder_id),
+            holderPid: existing.holder_pid == null ? null : Number(existing.holder_pid),
+            leaseExpiresAt: existingExpiry,
+          },
+        )
+      }
     }
+    leaseExpiresAt = ts + leaseTtlMs
     db.prepare(
-      'INSERT INTO repo_merge_locks (repo_key, task_id, holder_id, acquired_at) VALUES (?, ?, ?, ?);',
-    ).run(repoLockKey, taskId, holderId, now())
+      `INSERT INTO repo_merge_locks (repo_key, task_id, holder_id, acquired_at, holder_pid, lease_expires_at)
+       VALUES (?, ?, ?, ?, ?, ?);`,
+    ).run(repoLockKey, taskId, holderId, ts, holderPid, leaseExpiresAt)
   })
-  return { repoLockKey, holderId }
+  return { repoLockKey, holderId, leaseExpiresAt }
+}
+
+export function verifyHeldRepoMergeLock(
+  store: TaskBoardStore,
+  repoRoot: string,
+  holderId: string,
+): { repoLockKey: string; holderId: string; taskId: string; leaseExpiresAt: number } {
+  const cleanHolder = holderId.trim()
+  const repoLockKey = normalizeRepoLockKey(repoRoot)
+  const { row, nowMs } = store.readControl((db, now) => ({
+    row: db
+      .prepare(
+        'SELECT repo_key, task_id, holder_id, lease_expires_at FROM repo_merge_locks WHERE repo_key = ?;',
+      )
+      .get(repoLockKey) as Record<string, unknown> | undefined,
+    nowMs: now(),
+  }))
+  const leaseExpiresAt = row ? Number(row.lease_expires_at ?? 0) : 0
+  const expired = Boolean(row && leaseExpiresAt > 0 && leaseExpiresAt <= nowMs)
+  if (!cleanHolder || !row || expired || String(row.holder_id) !== cleanHolder) {
+    throw new BoardDomainError(
+      'MERGE_LOCK_HELD',
+      'Provided heldMergeLockHolderId does not hold an active merge lock for this repository',
+      409,
+      {
+        repoLockKey,
+        providedHolderId: cleanHolder || null,
+        heldByTaskId: row && !expired ? String(row.task_id) : null,
+        heldByHolderId: row && !expired ? String(row.holder_id) : null,
+      },
+    )
+  }
+  return {
+    repoLockKey,
+    holderId: String(row.holder_id),
+    taskId: String(row.task_id),
+    leaseExpiresAt,
+  }
 }
 
 export function releaseRepoMergeLock(
@@ -98,7 +151,6 @@ export function assertPrPushAllowed(options: { force?: boolean } = {}): void {
 function parseMergeTreeConflictedFiles(stdout: string): string[] {
   const files = new Set<string>()
   const lines = stdout.split(/\r?\n/)
-  // Skip first line (tree OID) and stop at blank line separating index entries from messages
   for (let i = 1; i < lines.length; i += 1) {
     const line = lines[i] ?? ''
     if (!line.trim()) break
@@ -121,6 +173,9 @@ export interface RunPreflightInput {
   chosenBaseline?: PreflightBaselineChoice
   expectedArtifactHash?: string
   artifactPaths?: string[]
+  allowedPaths?: string[]
+  bindTargetBaseRef?: boolean
+  heldMergeLockHolderId?: string
 }
 
 /**
@@ -155,12 +210,19 @@ export function runPreflightChecks(
   }
 
   // ── Check 2: ahead/behind baseline check ──────────────────────────────────
-  const remoteName = input.remoteName?.trim() || 'origin'
-  let baseBranch = input.baseBranch?.trim() || project.defaultBranch || null
+  const remoteName = input.remoteName?.trim()
+    ? assertValidGitRef(input.remoteName, 'remoteName')
+    : 'origin'
+  let baseBranch = input.baseBranch?.trim()
+    ? assertValidGitRef(input.baseBranch, 'baseBranch')
+    : project.defaultBranch || null
   if (project.isGitRepo && !baseBranch) {
     const sym = runGit(project.rootPath, ['symbolic-ref', '--short', 'HEAD'])
     if (sym.ok && sym.stdout.trim()) baseBranch = sym.stdout.trim()
   }
+  const safeBranchName = input.branchName?.trim()
+    ? assertValidGitRef(input.branchName, 'branchName')
+    : undefined
 
   let hasRemote = false
   let remoteRef: string | null = null
@@ -209,13 +271,13 @@ export function runPreflightChecks(
   if (!project.isGitRepo) {
     blockers.push({ code: 'NON_GIT_REPO', message: 'Non-Git project cannot run merge-tree pre-flight' })
     mergeTreeOk = false
-  } else if (input.branchName && targetBaseRef) {
+  } else if (safeBranchName && targetBaseRef) {
     mergeTreeChecked = true
     const mtRes = runGit(project.rootPath, [
       'merge-tree',
       '--write-tree',
       targetBaseRef,
-      input.branchName,
+      safeBranchName,
     ])
     if (mtRes.ok) {
       treeSha = mtRes.stdout.split(/\r?\n/)[0]?.trim() || null
@@ -227,7 +289,7 @@ export function runPreflightChecks(
       blockers.push({
         code: 'MERGE_CONFLICT',
         message: `Conflict detected against "${targetBaseRef}": ${conflictedFiles.join(', ') || 'see merge-tree output'}`,
-        details: { targetBaseRef, branchName: input.branchName, conflictedFiles },
+        details: { targetBaseRef, branchName: safeBranchName, conflictedFiles },
       })
     } else {
       mergeTreeOk = false
@@ -248,7 +310,9 @@ export function runPreflightChecks(
 
   if (input.worktreePath && existsSync(input.worktreePath)) {
     artifactChecked = true
-    currentArtifactHash = computeWorktreeArtifactHash(input.worktreePath, input.artifactPaths)
+    currentArtifactHash = computeWorktreeArtifactHash(input.worktreePath, input.artifactPaths, {
+      targetBaseRef: input.bindTargetBaseRef && targetBaseRef ? targetBaseRef : undefined,
+    })
     if (input.expectedArtifactHash) {
       hashMatched = currentArtifactHash === input.expectedArtifactHash
       if (!hashMatched) {
@@ -264,7 +328,20 @@ export function runPreflightChecks(
       }
     }
     const changed = collectWorktreeChangedPaths(input.worktreePath, targetBaseRef ?? undefined)
-    const policy = evaluatePathPolicy(changed)
+    const pkgComparisons: Record<string, { before: string | null; after: string | null }> = {}
+    for (const rel of changed) {
+      if (rel === 'package.json' || rel.endsWith('/package.json')) {
+        const refForBase = targetBaseRef ?? 'HEAD'
+        const beforeRes = runGit(input.worktreePath, ['show', `${refForBase}:${rel}`])
+        const full = resolve(input.worktreePath, rel)
+        const after = existsSync(full) ? readFileSync(full, 'utf8') : null
+        pkgComparisons[rel] = {
+          before: beforeRes.ok ? beforeRes.stdout : null,
+          after,
+        }
+      }
+    }
+    const policy = evaluatePathPolicy(changed, { packageJsonComparisons: pkgComparisons })
     pathPolicyStatus = policy.status
     hardBlockedPaths = policy.hardBlocked.map((f) => f.path)
     if (hardBlockedPaths.length > 0) {
@@ -275,22 +352,64 @@ export function runPreflightChecks(
         details: { hardBlockedPaths },
       })
     }
+
+    const effectiveAllowedPaths = input.allowedPaths?.length
+      ? input.allowedPaths
+      : (() => {
+          const subs = listSubsteps(store, task.id).filter(
+            (s) => s.kind === 'write_code' && s.allowedPaths.length > 0,
+          )
+          return subs.length > 0 ? Array.from(new Set(subs.flatMap((s) => s.allowedPaths))) : []
+        })()
+    if (effectiveAllowedPaths.length > 0) {
+      try {
+        assertWorktreeAllowedPaths(input.worktreePath, effectiveAllowedPaths, targetBaseRef ?? undefined)
+      } catch (err) {
+        if (err instanceof BoardDomainError) {
+          artifactOk = false
+          blockers.push({
+            code: 'HYGIENE_VIOLATION',
+            message: err.message,
+            details: err.details,
+          })
+        } else {
+          throw err
+        }
+      }
+    }
   }
 
-  // ── Check 5: Per-repo merge mutex ─────────────────────────────────────────
-  const lockRow = store.readControl((db) =>
-    db
-      .prepare('SELECT task_id, holder_id FROM repo_merge_locks WHERE repo_key = ?;')
+  // ── Check 5: Per-repo merge mutex (respecting lease TTL expiry) ───────────
+  const { lockRow, nowMs } = store.readControl((db, now) => ({
+    lockRow: db
+      .prepare('SELECT task_id, holder_id, lease_expires_at FROM repo_merge_locks WHERE repo_key = ?;')
       .get(repoLockKey) as Record<string, unknown> | undefined,
-  )
-  const heldByTaskId = lockRow ? String(lockRow.task_id) : null
-  const heldByHolderId = lockRow ? String(lockRow.holder_id) : null
-  const mutexOk = !lockRow || heldByTaskId === task.id
+    nowMs: now(),
+  }))
+  const leaseExpiry = lockRow ? Number(lockRow.lease_expires_at ?? 0) : 0
+  const lockExpired = Boolean(lockRow && leaseExpiry > 0 && leaseExpiry <= nowMs)
+  const activeLockRow = lockExpired ? undefined : lockRow
+  const heldByTaskId = activeLockRow ? String(activeLockRow.task_id) : null
+  const heldByHolderId = activeLockRow ? String(activeLockRow.holder_id) : null
+  const providedHolderId =
+    input.heldMergeLockHolderId !== undefined ? input.heldMergeLockHolderId.trim() : undefined
+  const mutexOk =
+    providedHolderId !== undefined
+      ? Boolean(providedHolderId && activeLockRow && heldByHolderId === providedHolderId)
+      : !activeLockRow || heldByTaskId === task.id
   if (!mutexOk) {
     blockers.push({
       code: 'MERGE_LOCK_HELD',
-      message: `Repository merge lock held by task "${heldByTaskId}"`,
-      details: { repoLockKey, heldByTaskId, heldByHolderId },
+      message:
+        providedHolderId !== undefined
+          ? 'Provided heldMergeLockHolderId does not hold an active merge lock for this repository'
+          : `Repository merge lock held by task "${heldByTaskId}"`,
+      details: {
+        repoLockKey,
+        heldByTaskId,
+        heldByHolderId,
+        ...(providedHolderId !== undefined ? { providedHolderId: providedHolderId || null } : {}),
+      },
     })
   }
 
@@ -332,7 +451,7 @@ export function runPreflightChecks(
       hasConflicts,
       treeSha,
       targetBaseRef,
-      branchName: input.branchName ?? null,
+      branchName: safeBranchName ?? null,
       conflictedFiles,
     },
     artifactHygiene: {
@@ -373,310 +492,4 @@ export function runPreflightChecks(
   })
 
   return report
-}
-
-export interface FinalizeTaskInput {
-  taskId: string
-  mode: 'local_merge' | 'pr_open' | 'cancelled'
-  worktreePath?: string
-  branchName?: string
-  baseBranch?: string
-  remoteName?: string
-  chosenBaseline?: PreflightBaselineChoice
-  expectedArtifactHash?: string
-  artifactPaths?: string[]
-  forcePush?: boolean
-  screenshots?: HostProbeScreenshot[]
-  prUrl?: string
-  removeWorktreeFn?: (args: {
-    projectRoot: string
-    worktreePath: string
-    dshHome?: string
-    force?: boolean
-  }) => RemoveWorktreeResult
-}
-
-/**
- * Executes the strict 6-step completion & cleanup sequence:
- * 1. `merge_or_pr` (under per-repo merge mutex)
- * 2. `stop_previews` (process trees + verify port release)
- * 3. `enqueue_outbox_archive` (redacted, offline non-blocking)
- * 4. `preserve_archive_bundle` (manifest + `host_probe` screenshots outside worktree)
- * 5. `detach_ntfs_junctions` & 6. `remove_worktree` (skipped when `mode === 'pr_open'`;
- *    records `pending_cleanups` on Windows file lock)
- */
-export async function finalizeTaskAndCleanup(
-  deps: {
-    store: TaskBoardStore
-    previewManager: PreviewManager
-    outboxWorker: MemoryOutboxWorker
-    dshHome?: string
-  },
-  input: FinalizeTaskInput,
-): Promise<FinalizeTaskResult> {
-  const { store, previewManager, outboxWorker } = deps
-  const cleanupStepsExecuted: string[] = []
-
-  const { task, project } = store.readControl((db) => {
-    const tRow = db.prepare('SELECT * FROM tasks WHERE id = ?;').get(input.taskId) as
-      | Record<string, unknown>
-      | undefined
-    if (!tRow) throw new BoardDomainError('NOT_FOUND', `Task "${input.taskId}" not found`, 404)
-    const t = decodeTaskRow(tRow)
-    const pRow = db.prepare('SELECT * FROM projects WHERE id = ?;').get(t.projectId) as
-      | Record<string, unknown>
-      | undefined
-    if (!pRow) throw new BoardDomainError('NOT_FOUND', `Project "${t.projectId}" not found`, 404)
-    return { task: t, project: decodeProjectRow(pRow) }
-  })
-
-  let mergeCommitSha: string | null = null
-  let rollbackCommand: string | null = null
-  let finalStage: string = task.stage
-
-  // Step 1: Merge / PR / Cancel (with mutex for merge/PR)
-  if (input.mode === 'cancelled') {
-    if (task.stage !== 'cancelled' && task.stage !== 'done') {
-      finalStage = store.cancelTask(task.id, 'finalized_cancelled').stage
-    }
-    cleanupStepsExecuted.push('merge_or_pr')
-  } else {
-    assertPrPushAllowed({ force: input.forcePush })
-    const lock = acquireRepoMergeLock(store, project.rootPath, task.id)
-    try {
-      const preflight = runPreflightChecks(store, {
-        taskId: task.id,
-        mode: input.mode,
-        worktreePath: input.worktreePath,
-        branchName: input.branchName,
-        baseBranch: input.baseBranch,
-        remoteName: input.remoteName,
-        chosenBaseline: input.chosenBaseline,
-        expectedArtifactHash: input.expectedArtifactHash,
-        artifactPaths: input.artifactPaths,
-      })
-
-      if (input.mode === 'local_merge') {
-        assertLegalStageTransition(task, 'done')
-        if (!preflight.canLocalAutoMerge) {
-          throw new BoardDomainError(
-            'PREFLIGHT_BLOCKED',
-            `Local merge blocked: ${preflight.blockers.map((b) => b.message).join('; ')}`,
-            409,
-            { blockers: preflight.blockers },
-          )
-        }
-        if (input.branchName) {
-          const mergeRes = runGit(project.rootPath, [
-            'merge',
-            '--no-ff',
-            input.branchName,
-            '-m',
-            `Merge task ${task.id} (${input.branchName})`,
-          ])
-          if (!mergeRes.ok) {
-            throw new BoardDomainError(
-              'PREFLIGHT_BLOCKED',
-              `git merge --no-ff failed: ${mergeRes.stderr.trim() || mergeRes.stdout.trim()}`,
-              409,
-            )
-          }
-          mergeCommitSha = readGitHeadSha(project.rootPath)
-          rollbackCommand = mergeCommitSha ? `git revert -m 1 ${mergeCommitSha}` : null
-        }
-        finalStage = store.transitionStage({
-          taskId: task.id,
-          toStage: 'done',
-          reason: 'local_merge_completed',
-        }).stage
-      } else {
-        assertLegalStageTransition(task, 'pr_open')
-        if (!preflight.canOpenPr) {
-          const needsBaseline = preflight.blockers.some((b) => b.code === 'BASELINE_CHOICE_REQUIRED')
-          throw new BoardDomainError(
-            needsBaseline ? 'BASELINE_CHOICE_REQUIRED' : 'PREFLIGHT_BLOCKED',
-            `PR open blocked: ${preflight.blockers.map((b) => b.message).join('; ')}`,
-            409,
-            { blockers: preflight.blockers },
-          )
-        }
-        finalStage = store.transitionStage({
-          taskId: task.id,
-          toStage: 'pr_open',
-          reason: 'pr_opened',
-        }).stage
-      }
-      cleanupStepsExecuted.push('merge_or_pr')
-    } finally {
-      releaseRepoMergeLock(store, project.rootPath, lock.holderId)
-    }
-  }
-
-  // Step 2: Stop preview process trees & verify port release
-  const stopRes = await previewManager.stopTaskPreviews(task.id, `finalize_${input.mode}`)
-  cleanupStepsExecuted.push('stop_previews')
-
-  // Step 3: Enqueue redacted outbox archive (offline non-blocking)
-  const outbox = enqueueFinalArchive(store, task.id)
-  outboxWorker.nudge()
-  cleanupStepsExecuted.push('enqueue_outbox_archive')
-
-  // Step 4: Preserve archive bundle & host_probe screenshots BEFORE deleting worktree
-  const archivesRoot = resolveArchivesRoot(deps.dshHome)
-  const archiveBundleDir = join(
-    archivesRoot,
-    sanitizePathSegment(project.id, 'projectId'),
-    sanitizePathSegment(task.id, 'taskId'),
-  )
-  mkdirSync(archiveBundleDir, { recursive: true })
-  const preservedScreenshots: string[] = []
-  for (const shot of input.screenshots ?? []) {
-    if (shot.producer !== 'host_probe') continue
-    if (!shot.path || !existsSync(shot.path)) continue
-    const dest = join(archiveBundleDir, `${sanitizePathSegment(shot.id, 'shotId')}-${basename(shot.path)}`)
-    copyFileSync(shot.path, dest)
-    preservedScreenshots.push(dest)
-  }
-  const latestTask = store.getTask(task.id) ?? task
-  const manifest = redactPayload({
-    taskId: latestTask.id,
-    projectId: project.id,
-    mode: input.mode,
-    finalStage,
-    specVersion: latestTask.specVersion,
-    lockedSpecHash: latestTask.lockedSpecHash,
-    mergeCommitSha,
-    rollbackCommand,
-    prUrl: input.prUrl ?? null,
-    preservedScreenshots,
-    outboxId: outbox.id,
-    archivedAt: Date.now(),
-  })
-  writeFileSync(join(archiveBundleDir, 'archive-manifest.json'), JSON.stringify(manifest, null, 2), 'utf8')
-  cleanupStepsExecuted.push('preserve_archive_bundle')
-
-  // Steps 5 & 6: Detach NTFS junctions & remove worktree (retained for pr_open!)
-  let worktreeCleanupStatus: FinalizeTaskResult['worktreeCleanupStatus'] = 'skipped'
-  let pendingCleanupId: string | null = null
-
-  if (input.mode === 'pr_open') {
-    worktreeCleanupStatus = 'retained_for_pr'
-  } else if (input.worktreePath) {
-    const wtPath = input.worktreePath
-    const remover = input.removeWorktreeFn ?? removeTaskWorktree
-    const rmRes = remover({
-      projectRoot: project.rootPath,
-      worktreePath: wtPath,
-      dshHome: deps.dshHome,
-      force: true,
-    })
-    cleanupStepsExecuted.push('detach_ntfs_junctions', 'remove_worktree')
-    worktreeCleanupStatus = rmRes.status
-
-    if (rmRes.status === 'cleanup_pending') {
-      pendingCleanupId = `cln_${randomUUID().slice(0, 8)}`
-      const errMsg = rmRes.error ?? 'Windows file lock prevented worktree removal'
-      store.writeControlTx((db, emit, now) => {
-        const ts = now()
-        db.prepare(
-          `INSERT INTO pending_cleanups (
-            id, task_id, project_id, project_root, worktree_path, reason, attempts, last_error, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?);`,
-        ).run(pendingCleanupId, task.id, project.id, project.rootPath, wtPath, input.mode, errMsg, ts, ts)
-        emit({
-          type: 'task.cleanup_pending',
-          projectId: project.id,
-          taskId: task.id,
-          specVersion: latestTask.specVersion,
-          payload: { pendingCleanupId, worktreePath: wtPath, error: errMsg },
-        })
-      })
-    }
-  }
-
-  store.writeControlTx((_db, emit) => {
-    emit({
-      type: 'task.finalized',
-      projectId: project.id,
-      taskId: task.id,
-      specVersion: latestTask.specVersion,
-      payload: {
-        mode: input.mode,
-        finalStage,
-        mergeCommitSha,
-        rollbackCommand,
-        worktreeCleanupStatus,
-        pendingCleanupId,
-        cleanupStepsExecuted,
-      },
-    })
-  })
-
-  return {
-    taskId: task.id,
-    mode: input.mode,
-    finalStage,
-    mergeCommitSha,
-    rollbackCommand,
-    prUrl: input.prUrl ?? null,
-    stoppedPreviewIds: stopRes.stoppedIds,
-    allPortsReleased: stopRes.allPortsReleased,
-    outboxId: outbox.id,
-    archiveBundleDir,
-    preservedScreenshots,
-    worktreeCleanupStatus,
-    pendingCleanupId,
-    cleanupStepsExecuted,
-  }
-}
-
-export function listPendingCleanups(store: TaskBoardStore): PendingCleanupRecord[] {
-  return store.readControl((db) => {
-    const rows = db
-      .prepare('SELECT * FROM pending_cleanups ORDER BY updated_at ASC;')
-      .all() as Record<string, unknown>[]
-    return rows.map(decodePendingCleanupRow)
-  })
-}
-
-export function reclaimPendingCleanups(
-  store: TaskBoardStore,
-  options: {
-    dshHome?: string
-    removeWorktreeFn?: (args: {
-      projectRoot: string
-      worktreePath: string
-      dshHome?: string
-      force?: boolean
-    }) => RemoveWorktreeResult
-  } = {},
-): { reclaimedIds: string[]; stillPendingIds: string[] } {
-  const rows = listPendingCleanups(store)
-  const remover = options.removeWorktreeFn ?? removeTaskWorktree
-  const reclaimedIds: string[] = []
-  const stillPendingIds: string[] = []
-
-  for (const row of rows) {
-    const rmRes = remover({
-      projectRoot: row.projectRoot,
-      worktreePath: row.worktreePath,
-      dshHome: options.dshHome,
-      force: true,
-    })
-    if (rmRes.status === 'removed' || rmRes.status === 'already_absent') {
-      store.writeControlTx((db) => {
-        db.prepare('DELETE FROM pending_cleanups WHERE id = ?;').run(row.id)
-      })
-      reclaimedIds.push(row.id)
-    } else {
-      store.writeControlTx((db, _emit, now) => {
-        db.prepare(
-          'UPDATE pending_cleanups SET attempts = attempts + 1, last_error = ?, updated_at = ? WHERE id = ?;',
-        ).run(rmRes.error ?? 'Still locked', now(), row.id)
-      })
-      stillPendingIds.push(row.id)
-    }
-  }
-
-  return { reclaimedIds, stillPendingIds }
 }

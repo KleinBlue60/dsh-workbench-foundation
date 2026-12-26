@@ -1,4 +1,4 @@
-import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
+import { execFile, spawn, type ChildProcess } from 'node:child_process'
 import type { NodeManifest } from '@workbench/protocol'
 import { StdioTransport } from '@workbench/node-sdk'
 import type { DeviceCapabilityBus } from './bus.js'
@@ -10,12 +10,33 @@ export interface StdioNodeSpec {
   cwd?: string
   env?: Record<string, string>
   handshakeTimeoutMs?: number
+  onStderr?: (chunk: string) => void
 }
 
-const SENSITIVE_ENV_KEY_RE = /^(DSH_.*|.*(?:API_KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL).*)$/i
+const MAX_STDERR_TAIL_CHARS = 8 * 1024
+
+const STRIPPED_EXACT_ENV_KEYS = new Set([
+  'NODE_OPTIONS',
+  'NODE_EXTRA_CA_CERTS',
+  'NODE_TLS_REJECT_UNAUTHORIZED',
+  'LD_PRELOAD',
+  'LD_LIBRARY_PATH',
+  'DYLD_INSERT_LIBRARIES',
+  'DYLD_LIBRARY_PATH',
+  'ELECTRON_RUN_AS_NODE',
+  'PYTHONSTARTUP',
+  'PYTHONPATH',
+  'RUBYOPT',
+  'PERL5OPT',
+  'BASH_ENV',
+])
+
+const SENSITIVE_ENV_KEY_RE =
+  /^(?:DSH_.*|(?:OPENAI|ANTHROPIC|DEEPSEEK|GEMINI|GOOGLE_API|AZURE_OPENAI|COHERE|MISTRAL|HF_TOKEN|HUGGING_FACE|AWS_SECRET|AWS_ACCESS|AWS_SESSION|GH_TOKEN|GITHUB_TOKEN|GITLAB_TOKEN|NPM_TOKEN)_?.*|.*(?:API_KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|PRIVATE_KEY).*)$/i
 
 /**
- * Strips host credentials and DSH_* variables before spawning isolated stdio atomic nodes.
+ * Strips host credentials, runtime injection variables (NODE_OPTIONS, LD_PRELOAD,
+ * ELECTRON_RUN_AS_NODE), model API keys, and DSH_* variables before spawning isolated stdio nodes.
  */
 export function buildSanitizedChildEnv(
   baseEnv: NodeJS.ProcessEnv = process.env,
@@ -24,6 +45,7 @@ export function buildSanitizedChildEnv(
   const clean: Record<string, string> = {}
   for (const [key, value] of Object.entries(baseEnv)) {
     if (value === undefined) continue
+    if (STRIPPED_EXACT_ENV_KEYS.has(key.toUpperCase())) continue
     if (SENSITIVE_ENV_KEY_RE.test(key)) continue
     clean[key] = value
   }
@@ -35,20 +57,37 @@ export function buildSanitizedChildEnv(
   return clean
 }
 
-function killProcessTree(child: ChildProcess): void {
+async function killProcessTreeAsync(child: ChildProcess): Promise<void> {
   const pid = child.pid
-  if (!pid) return
+  if (!pid || pid <= 0) return
+
   if (process.platform === 'win32') {
-    spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], {
-      stdio: 'ignore',
-      windowsHide: true,
+    const failed = await new Promise<boolean>((resolve) => {
+      execFile(
+        'taskkill',
+        ['/PID', String(pid), '/T', '/F'],
+        { windowsHide: true, timeout: 5000 },
+        (err) => resolve(Boolean(err)),
+      )
     })
+    if (failed && child.exitCode === null && child.signalCode === null) {
+      try {
+        child.kill('SIGKILL')
+      } catch {
+        // Process already exited
+      }
+    }
     return
   }
+
   try {
-    child.kill('SIGKILL')
+    process.kill(-pid, 'SIGKILL')
   } catch {
-    // Process already exited
+    try {
+      process.kill(pid, 'SIGKILL')
+    } catch {
+      // Process already exited
+    }
   }
 }
 
@@ -56,6 +95,7 @@ interface ManagedStdioProcess {
   spec: StdioNodeSpec
   child: ChildProcess
   transport: StdioTransport
+  stderrTail: string
 }
 
 /**
@@ -79,10 +119,11 @@ export class StdioNodeHost {
       env: buildSanitizedChildEnv(process.env, spec.env),
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
+      detached: process.platform !== 'win32',
     })
 
     if (!child.stdin || !child.stdout) {
-      killProcessTree(child)
+      await killProcessTreeAsync(child)
       throw new Error(`Failed to open stdio pipes for node "${spec.id}"`)
     }
 
@@ -91,8 +132,34 @@ export class StdioNodeHost {
       output: child.stdin,
     })
 
-    const record: ManagedStdioProcess = { spec, child, transport }
+    const record: ManagedStdioProcess = { spec, child, transport, stderrTail: '' }
     this.children.set(spec.id, record)
+
+    // Continuously drain stderr to prevent 4–64 KiB OS pipe buffer deadlocks.
+    child.stderr?.on('data', (chunk: Buffer | string) => {
+      const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8')
+      const combined = record.stderrTail + text
+      record.stderrTail =
+        combined.length > MAX_STDERR_TAIL_CHARS
+          ? combined.slice(-MAX_STDERR_TAIL_CHARS)
+          : combined
+      if (spec.onStderr) {
+        try {
+          spec.onStderr(text)
+        } catch {
+          // Ignore callback errors
+        }
+      }
+    })
+
+    let spawnError: Error | undefined
+    child.once('error', (err) => {
+      spawnError = err instanceof Error ? err : new Error(String(err))
+      if (this.children.get(spec.id) === record) {
+        this.children.delete(spec.id)
+      }
+      void transport.close()
+    })
 
     child.once('exit', () => {
       if (this.children.get(spec.id) === record) {
@@ -109,7 +176,7 @@ export class StdioNodeHost {
       return manifest
     } catch (err) {
       await this.stopNode(spec.id)
-      throw err
+      throw spawnError ?? err
     }
   }
 
@@ -131,6 +198,7 @@ export class StdioNodeHost {
 
     const exited = await new Promise<boolean>((resolve) => {
       const timer = setTimeout(() => resolve(false), 600)
+      timer.unref?.()
       record.child.once('exit', () => {
         clearTimeout(timer)
         resolve(true)
@@ -138,7 +206,7 @@ export class StdioNodeHost {
     })
 
     if (!exited) {
-      killProcessTree(record.child)
+      await killProcessTreeAsync(record.child)
     }
   }
 

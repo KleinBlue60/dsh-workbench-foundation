@@ -11,9 +11,14 @@
     "workbench"
   ],
   "scripts": {
-    "build": "pnpm --filter @workbench/protocol build && pnpm --filter @workbench/transport-iroh build && pnpm --filter @workbench/node-sdk build && pnpm --filter @workbench/dsh-gateway build && pnpm --filter @workbench/node-android-adb build && pnpm --filter @workbench/dsh-task-board build",
+    "prepare": "node scripts/setup-hooks.mjs",
+    "build": "pnpm -r --workspace-concurrency=1 run build",
     "check:arch": "node scripts/check-arch.mjs",
-    "typecheck": "pnpm -r typecheck",
+    "check:bundles": "node scripts/check-bundles.mjs",
+    "typecheck:scripts": "tsc -p tsconfig.scripts.json --noEmit",
+    "typecheck": "pnpm -r typecheck && pnpm run typecheck:scripts",
+    "bench:perf": "node scripts/bench/run-perf-gate.mjs",
+    "test:py": "node scripts/run-python-tests.mjs",
     "test": "vitest run"
   },
   "devDependencies": {

@@ -1,21 +1,35 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { verifyAgentTokenHeader } from './agent-bridge-auth.js'
+import {
+  AGENT_TOKEN_HEADER,
+  isAgentTokenRouteAllowed,
+  verifyAgentTokenHeader,
+} from './agent-bridge-auth.js'
 import { HarnessPool } from './harness-pool.js'
+import { handleAttachmentRoute, type DshAttachmentsLike } from './http-routes-attachments.js'
 import { handleControlPlaneRoute } from './http-routes-control.js'
+import { handlePipelineRoute } from './http-routes-pipeline.js'
 import { handleSlice3Route } from './http-routes-slice3.js'
 import { MemoryOutboxWorker } from './memory-outbox-worker.js'
 import { PreviewManager } from './preview-manager.js'
 import { parseEventCursor, type TaskBoardEventBus } from './sse-bus.js'
 import type { TaskBoardStore } from './store.js'
+import {
+  cleanupCancelledTaskAttachments,
+  linkAttachmentsToMessage,
+  listTaskAttachments,
+} from './store-attachments.js'
 import { enqueueFinalArchive } from './store-slice2.js'
 import {
   BoardDomainError,
-  type AppendMessageInput,
-  type CreateProjectInput,
-  type CreateTaskInput,
+  HARNESS_NODE_KINDS,
+  TASK_MESSAGE_SENDER_KINDS,
+  isHarnessNodeKind,
+  isTaskMessageSenderKind,
+  type DeviceTestTarget,
+  type NodeConnState,
+  type NodeLoadState,
   type TaskAcceptanceItem,
   type TaskStage,
-  type UpsertNodeInput,
 } from './types.js'
 
 const MAX_JSON_BODY_BYTES = 256 * 1024
@@ -49,62 +63,187 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
   res.end(JSON.stringify(body))
 }
 
+export function safeDecodeParam(raw: string): string {
+  try {
+    return decodeURIComponent(raw)
+  } catch {
+    throw new BoardDomainError('INVALID_INPUT', 'Malformed URL path parameter encoding', 400)
+  }
+}
+
+function hasQueryToken(url: URL): boolean {
+  for (const key of url.searchParams.keys()) {
+    if (key.toLowerCase() === 'token') return true
+  }
+  return false
+}
+
 /**
- * Fail-Closed DSH `0.3.x` request admission guard.
- *
- * - Rejects missing `connection.admit` with `503`.
- * - Passes full `{ headers, method, url, transport: 'http', socket }` required by DSH `0.3.0-rc.1`.
- * - Explicitly guards the `{ rejection: 401 | 403 }` truthy-object trap (never `if (!admitted)`).
+ * Fail-Closed owner peer check:
+ * - Rejects `null`, `undefined`, primitives, `{}`, `{ foo: 1 }`, and any `principal.kind !== 'owner'`.
+ * - Tolerates DSH 0.3.x peer objects where `'principal' in peer === false` ONLY when `peer.id` is a non-empty string.
  */
-export async function admitControlRequest(
+export function isOwnerPeer(peer: unknown): boolean {
+  if (!peer || typeof peer !== 'object' || Array.isArray(peer)) return false
+  const record = peer as Record<string, unknown>
+  if ('principal' in record) {
+    const principal = record.principal
+    if (!principal || typeof principal !== 'object' || Array.isArray(principal)) return false
+    return (principal as Record<string, unknown>).kind === 'owner'
+  }
+  return typeof record.id === 'string' && record.id.trim().length > 0
+}
+
+export interface AdmitOwnerOptions {
+  agentToken?: string
+  allowAgentToken?: boolean
+  apiPrefix?: string
+}
+
+/**
+ * Fail-Closed DSH `0.3.x / 0.4.x` owner request admission guard (SEC-01 & SEC-04):
+ * - Unconditionally rejects `?token=` query parameters with `400 TOKEN_IN_QUERY_FORBIDDEN`.
+ * - Enforces `agentToken` MCP route allowlist in-handler (dual-enforced with `createLocalAgentMiddleware`).
+ * - Reuses DSH's 3rd `peer` parameter when provided to eliminate double `admit()`.
+ * - Explicitly guards `{ rejection: 401 | 403 }` truthy-object trap and enforces `isOwnerPeer(peer)`.
+ */
+export async function admitOwnerRequest(
   connection: DshConnectionLike | undefined,
   req: IncomingMessage,
   res: ServerResponse,
-  agentToken?: string,
+  peer?: unknown,
+  options: AdmitOwnerOptions = {},
 ): Promise<boolean> {
-  if (verifyAgentTokenHeader(req, agentToken)) {
-    return true
-  }
-  if (typeof connection?.admit !== 'function') {
-    sendJson(res, 503, { ok: false, error: 'admit unavailable (fail-closed)' })
-    return false
-  }
-
-  let admission: unknown
+  let reqUrl: URL
   try {
-    const reqUrl = new URL(req.url ?? '/', 'http://dsh.invalid')
-    admission = await connection.admit({
-      headers: req.headers,
-      method: req.method,
-      url: reqUrl,
-      transport: 'http',
-      socket: req.socket,
-    })
+    reqUrl = new URL(req.url ?? '/', 'http://dsh.invalid')
   } catch {
-    sendJson(res, 503, { ok: false, error: 'admission check failed (fail-closed)' })
+    sendJson(res, 400, { ok: false, code: 'INVALID_INPUT', error: 'Malformed request URL' })
     return false
   }
 
-  if (
-    admission === false ||
-    admission == null ||
-    (typeof admission === 'object' &&
-      'rejection' in admission &&
-      Boolean((admission as { rejection?: unknown }).rejection))
-  ) {
-    const rejectionVal =
-      typeof admission === 'object' && admission !== null
-        ? (admission as { rejection?: unknown }).rejection
-        : undefined
-    const status = typeof rejectionVal === 'number' ? rejectionVal : 403
-    sendJson(res, status, {
+  if (hasQueryToken(reqUrl)) {
+    sendJson(res, 400, {
       ok: false,
-      error: status === 401 ? 'Unauthorized' : 'Forbidden',
+      code: 'TOKEN_IN_QUERY_FORBIDDEN',
+      error: 'Authentication tokens in URL query parameters are forbidden',
+    })
+    return false
+  }
+
+  const hasAgentHeader = req.headers[AGENT_TOKEN_HEADER] !== undefined
+  if (hasAgentHeader) {
+    if (options.allowAgentToken === false) {
+      sendJson(res, 403, {
+        ok: false,
+        code: 'FORBIDDEN_NON_OWNER',
+        error: 'Local agent token is rejected on non-loopback listener',
+      })
+      return false
+    }
+    if (verifyAgentTokenHeader(req, options.agentToken)) {
+      const prefix = normalizeApiPrefix(options.apiPrefix)
+      const subPath = reqUrl.pathname.startsWith(prefix)
+        ? reqUrl.pathname.slice(prefix.length) || '/'
+        : reqUrl.pathname
+      const method = (req.method ?? 'GET').toUpperCase()
+      if (!isAgentTokenRouteAllowed(method, subPath)) {
+        sendJson(res, 403, {
+          ok: false,
+          code: 'FORBIDDEN_NON_OWNER',
+          error: `Local agent token is not permitted to invoke ${method} ${subPath}`,
+        })
+        return false
+      }
+      return true
+    }
+    sendJson(res, 403, {
+      ok: false,
+      code: 'FORBIDDEN_NON_OWNER',
+      error: 'Forbidden (invalid local agent token)',
+    })
+    return false
+  }
+
+  let resolvedPeer: unknown = peer
+  if (resolvedPeer === undefined) {
+    if (typeof connection?.admit !== 'function') {
+      sendJson(res, 503, {
+        ok: false,
+        code: 'ADMIT_UNAVAILABLE',
+        error: 'admit unavailable (fail-closed)',
+      })
+      return false
+    }
+
+    let admission: unknown
+    try {
+      admission = await connection.admit({
+        headers: req.headers,
+        method: req.method,
+        url: reqUrl,
+        transport: 'http',
+        socket: req.socket,
+      })
+    } catch {
+      sendJson(res, 503, {
+        ok: false,
+        code: 'ADMIT_UNAVAILABLE',
+        error: 'admission check failed (fail-closed)',
+      })
+      return false
+    }
+
+    if (
+      admission === false ||
+      admission == null ||
+      (typeof admission === 'object' &&
+        'rejection' in admission &&
+        Boolean((admission as { rejection?: unknown }).rejection))
+    ) {
+      const rejectionVal =
+        typeof admission === 'object' && admission !== null
+          ? (admission as { rejection?: unknown }).rejection
+          : undefined
+      const status = typeof rejectionVal === 'number' ? rejectionVal : 403
+      sendJson(res, status, {
+        ok: false,
+        code: status === 401 ? 'UNAUTHORIZED' : 'FORBIDDEN_NON_OWNER',
+        error: status === 401 ? 'Unauthorized' : 'Forbidden',
+      })
+      return false
+    }
+
+    resolvedPeer =
+      typeof admission === 'object' && 'peer' in admission
+        ? (admission as { peer?: unknown }).peer
+        : admission
+  }
+
+  if (!isOwnerPeer(resolvedPeer)) {
+    sendJson(res, 403, {
+      ok: false,
+      code: 'FORBIDDEN_NON_OWNER',
+      error: 'Forbidden: owner principal required',
     })
     return false
   }
 
   return true
+}
+
+/** Backwards-compatible wrapper delegating to `admitOwnerRequest`. */
+export async function admitControlRequest(
+  connection: DshConnectionLike | undefined,
+  req: IncomingMessage,
+  res: ServerResponse,
+  agentToken?: string,
+  peer?: unknown,
+): Promise<boolean> {
+  return admitOwnerRequest(connection, req, res, peer, {
+    agentToken,
+    allowAgentToken: Boolean(agentToken),
+  })
 }
 
 async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
@@ -138,28 +277,42 @@ export function normalizeApiPrefix(raw?: string): string {
   return trimmed.length > 1 && trimmed.endsWith('/') ? trimmed.slice(0, -1) : trimmed
 }
 
+function asStringArray(val: unknown): string[] | undefined {
+  if (!Array.isArray(val)) return undefined
+  return val.map((item) => String(item))
+}
+
 export function createTaskBoardHttpHandler(deps: {
   store: TaskBoardStore
   bus: TaskBoardEventBus
   connection: DshConnectionLike | undefined
   apiPrefix: string
   agentToken?: string
+  allowAgentToken?: boolean
+  allowedWorkspaceRoots?: readonly string[]
   harnessPool?: HarnessPool
   outboxWorker?: MemoryOutboxWorker
   previewManager?: PreviewManager
   dshHome?: string
+  getAttachmentsService?: () => DshAttachmentsLike | undefined
   getOrchestrator?: () => { getStatus: () => unknown; retryTask: (taskId: string) => { scheduled: boolean; reason: string } } | null
-}): (req: IncomingMessage, res: ServerResponse) => Promise<void> {
+}): (req: IncomingMessage, res: ServerResponse, peer?: unknown) => Promise<void> {
   const prefix = normalizeApiPrefix(deps.apiPrefix)
   const harnessPool = deps.harnessPool ?? new HarnessPool(deps.store)
   const outboxWorker = deps.outboxWorker ?? new MemoryOutboxWorker(deps.store)
-  const previewManager = deps.previewManager ?? new PreviewManager(deps.store, {
-    dshHome: deps.dshHome,
-    apiPrefix: prefix,
-  })
+  const previewManager =
+    deps.previewManager ??
+    new PreviewManager(deps.store, {
+      dshHome: deps.dshHome,
+      apiPrefix: prefix,
+    })
 
-  return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
-    const admitted = await admitControlRequest(deps.connection, req, res, deps.agentToken)
+  return async (req: IncomingMessage, res: ServerResponse, peer?: unknown): Promise<void> => {
+    const admitted = await admitOwnerRequest(deps.connection, req, res, peer, {
+      agentToken: deps.agentToken,
+      allowAgentToken: deps.allowAgentToken,
+      apiPrefix: prefix,
+    })
     if (!admitted) return
 
     const url = new URL(req.url ?? '/', 'http://dsh.invalid')
@@ -171,16 +324,20 @@ export function createTaskBoardHttpHandler(deps: {
     try {
       // ── Health & Events ──────────────────────────────────────────────────
       if (method === 'GET' && subPath === '/health') {
+        const metrics = deps.store.getHealthMetrics()
         sendJson(res, 200, {
           ok: true,
+          schemaVersion: deps.store.schemaVersion,
           nodeVersion: process.versions.node,
           journalMode: deps.store.journalMode,
-          latestEventId: deps.store.getLatestEventId(),
+          latestEventId: metrics.latestEventId,
           subscribers: deps.bus.subscriberCount,
+          pendingCleanups: metrics.pendingCleanups,
+          outbox: metrics.outbox,
           counts: {
-            nodes: deps.store.listNodes().length,
-            projects: deps.store.listProjects().length,
-            tasks: deps.store.listTasks().length,
+            nodes: metrics.nodes,
+            projects: metrics.projects,
+            tasks: metrics.tasks,
           },
         })
         return
@@ -245,7 +402,35 @@ export function createTaskBoardHttpHandler(deps: {
       }
       if (method === 'POST' && subPath === '/nodes') {
         const body = await readJsonBody(req)
-        const node = deps.store.upsertNode(body as unknown as UpsertNodeInput)
+        if (!isHarnessNodeKind(body.kind)) {
+          throw new BoardDomainError(
+            'INVALID_INPUT',
+            `Invalid node.kind "${String(body.kind)}". Allowed values: ${HARNESS_NODE_KINDS.join(', ')}`,
+            400,
+          )
+        }
+        const node = deps.store.upsertNode({
+          id: String(body.id ?? ''),
+          displayName: String(body.displayName ?? ''),
+          kind: body.kind,
+          connState: String(body.connState ?? '') as NodeConnState,
+          loadState: typeof body.loadState === 'string' ? (body.loadState as NodeLoadState) : undefined,
+          declaredCapabilities: asStringArray(body.declaredCapabilities),
+          verifiedCapabilities: asStringArray(body.verifiedCapabilities),
+          maxConcurrency: typeof body.maxConcurrency === 'number' ? body.maxConcurrency : undefined,
+          errorReason:
+            typeof body.errorReason === 'string'
+              ? body.errorReason
+              : body.errorReason === null
+                ? null
+                : undefined,
+          lastHeartbeatAt:
+            typeof body.lastHeartbeatAt === 'number'
+              ? body.lastHeartbeatAt
+              : body.lastHeartbeatAt === null
+                ? null
+                : undefined,
+        })
         sendJson(res, 200, { ok: true, node })
         return
       }
@@ -257,16 +442,30 @@ export function createTaskBoardHttpHandler(deps: {
       }
       if (method === 'POST' && subPath === '/projects') {
         const body = await readJsonBody(req)
-        const project = deps.store.createProject(body as unknown as CreateProjectInput)
+        const project = deps.store.createProject({
+          id: typeof body.id === 'string' ? body.id : undefined,
+          name: String(body.name ?? ''),
+          rootPath: String(body.rootPath ?? ''),
+          isGitRepo: typeof body.isGitRepo === 'boolean' ? body.isGitRepo : undefined,
+          defaultBranch:
+            typeof body.defaultBranch === 'string'
+              ? body.defaultBranch
+              : body.defaultBranch === null
+                ? null
+                : undefined,
+        })
         sendJson(res, 201, { ok: true, project })
         return
       }
       const projectMatch = /^\/projects\/([^/]+)$/.exec(subPath)
       if (method === 'DELETE' && projectMatch?.[1]) {
-        const projectId = decodeURIComponent(projectMatch[1])
+        const projectId = safeDecodeParam(projectMatch[1])
         const cascadeAction =
           url.searchParams.get('cascadeAction') === 'cancel_active' ? 'cancel_active' : undefined
         const result = deps.store.removeProject(projectId, { cascadeAction })
+        for (const cancelledId of result.cancelledTaskIds) {
+          cleanupCancelledTaskAttachments(deps.store, cancelledId, deps.dshHome)
+        }
         sendJson(res, 200, { ok: true, ...result })
         return
       }
@@ -280,14 +479,57 @@ export function createTaskBoardHttpHandler(deps: {
       }
       if (method === 'POST' && subPath === '/tasks') {
         const body = await readJsonBody(req)
-        const task = deps.store.createTask(body as unknown as CreateTaskInput)
+        const task = deps.store.createTask({
+          id: typeof body.id === 'string' ? body.id : undefined,
+          projectId: String(body.projectId ?? ''),
+          title: String(body.title ?? ''),
+          summary: typeof body.summary === 'string' ? body.summary : undefined,
+          assignedNodeId:
+            typeof body.assignedNodeId === 'string'
+              ? body.assignedNodeId
+              : body.assignedNodeId === null
+                ? null
+                : undefined,
+          reviewerNodeId:
+            typeof body.reviewerNodeId === 'string'
+              ? body.reviewerNodeId
+              : body.reviewerNodeId === null
+                ? null
+                : undefined,
+          deviceTestTarget:
+            body.deviceTestTarget === 'pc_only' ||
+            body.deviceTestTarget === 'mobile_only' ||
+            body.deviceTestTarget === 'both'
+              ? (body.deviceTestTarget as DeviceTestTarget)
+              : undefined,
+          acceptanceItems: Array.isArray(body.acceptanceItems)
+            ? (body.acceptanceItems as TaskAcceptanceItem[])
+            : undefined,
+        })
         sendJson(res, 201, { ok: true, task })
         return
       }
 
+      // ── Attachments (streaming binary upload & authenticated download; bypasses JSON cap) ──
+      const handledAttachment = await handleAttachmentRoute(
+        {
+          store: deps.store,
+          dshHome: deps.dshHome,
+          getAttachmentsService: deps.getAttachmentsService,
+          safeDecodeParam,
+          sendJson,
+        },
+        method,
+        subPath,
+        url,
+        req,
+        res,
+      )
+      if (handledAttachment) return
+
       const taskMatch = /^\/tasks\/([^/]+)(?:\/([^/]+))?$/.exec(subPath)
       if (taskMatch?.[1]) {
-        const taskId = decodeURIComponent(taskMatch[1])
+        const taskId = safeDecodeParam(taskMatch[1])
         const action = taskMatch[2]
 
         if (method === 'GET' && !action) {
@@ -301,6 +543,7 @@ export function createTaskBoardHttpHandler(deps: {
             task,
             messages: deps.store.listMessages(taskId),
             runs: deps.store.listRuns(taskId),
+            attachments: listTaskAttachments(deps.store, taskId),
           })
           return
         }
@@ -383,6 +626,7 @@ export function createTaskBoardHttpHandler(deps: {
             taskId,
             typeof body.reason === 'string' ? body.reason : undefined,
           )
+          cleanupCancelledTaskAttachments(deps.store, task.id, deps.dshHome)
           enqueueFinalArchive(deps.store, task.id)
           outboxWorker.nudge()
           sendJson(res, 200, { ok: true, task })
@@ -391,10 +635,35 @@ export function createTaskBoardHttpHandler(deps: {
 
         if (method === 'POST' && action === 'messages') {
           const body = await readJsonBody(req)
+          if (!isTaskMessageSenderKind(body.senderKind)) {
+            throw new BoardDomainError(
+              'INVALID_INPUT',
+              `Invalid senderKind "${String(body.senderKind)}". Allowed values: ${TASK_MESSAGE_SENDER_KINDS.join(', ')}`,
+              400,
+            )
+          }
           const message = deps.store.appendMessage({
-            ...(body as unknown as Omit<AppendMessageInput, 'taskId'>),
+            id: typeof body.id === 'string' ? body.id : undefined,
             taskId,
+            senderKind: body.senderKind,
+            senderId: String(body.senderId ?? ''),
+            senderSessionId:
+              typeof body.senderSessionId === 'string'
+                ? body.senderSessionId
+                : body.senderSessionId === null
+                  ? null
+                  : undefined,
+            targetRecipients: asStringArray(body.targetRecipients),
+            replyToMessageId:
+              typeof body.replyToMessageId === 'string'
+                ? body.replyToMessageId
+                : body.replyToMessageId === null
+                  ? null
+                  : undefined,
+            content: String(body.content ?? ''),
+            attachments: asStringArray(body.attachments),
           })
+          linkAttachmentsToMessage(deps.store, taskId, message.id, message.attachments)
           sendJson(res, 201, { ok: true, message })
           return
         }
@@ -406,7 +675,9 @@ export function createTaskBoardHttpHandler(deps: {
           harnessPool,
           outboxWorker,
           dshHome: deps.dshHome,
+          allowedWorkspaceRoots: deps.allowedWorkspaceRoots,
           getOrchestrator: deps.getOrchestrator,
+          safeDecodeParam,
           sendJson,
           readJsonBody,
         },
@@ -424,6 +695,7 @@ export function createTaskBoardHttpHandler(deps: {
           previewManager,
           outboxWorker,
           dshHome: deps.dshHome,
+          safeDecodeParam,
           sendJson,
           readJsonBody,
         },
@@ -434,6 +706,24 @@ export function createTaskBoardHttpHandler(deps: {
         res,
       )
       if (handledSlice3) return
+
+      const handledPipeline = await handlePipelineRoute(
+        {
+          store: deps.store,
+          previewManager,
+          outboxWorker,
+          dshHome: deps.dshHome,
+          safeDecodeParam,
+          sendJson,
+          readJsonBody,
+        },
+        method,
+        subPath,
+        url,
+        req,
+        res,
+      )
+      if (handledPipeline) return
 
       sendJson(res, 404, { ok: false, code: 'NOT_FOUND', error: `Route not found: ${method} ${subPath}` })
     } catch (err) {

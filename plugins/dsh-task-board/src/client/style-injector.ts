@@ -1,12 +1,13 @@
 import baseCss from './styles-base.css'
 import desktopCss from './styles-desktop.css'
-import mobileCss from './styles-mobile.css'
+import mobileBaseCss from './styles-mobile-base.css'
+import mobileTaskCss from './styles-mobile-task.css'
 
 const STYLE_ELEMENT_ID = 'dsh-task-board-styles-v20'
 let refCount = 0
 
 export function getCombinedStyles(): string {
-  return `${baseCss}\n${desktopCss}\n${mobileCss}`
+  return `${baseCss}\n${desktopCss}\n${mobileBaseCss}\n${mobileTaskCss}`
 }
 
 export function mountTaskBoardStyles(): () => void {

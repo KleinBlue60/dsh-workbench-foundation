@@ -1,0 +1,50 @@
+{
+  "name": "@workbench/dsh-cua-mobile-view",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Lightweight mobile browser CUA low-FPS snapshot and trajectory viewer plugin reusing host dsh-cua.",
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "cordis",
+    "cua",
+    "mobile",
+    "workbench"
+  ],
+  "icon": "./icon.svg",
+  "main": "./lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./icon": "./icon.svg",
+    "./icon.svg": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "icon.svg",
+    "cordis.patch.yml",
+    "lib/index.js",
+    "package.json"
+  ],
+  "engines": {
+    "dsh": "^0.3.0-rc.1 || ^0.4.0-alpha.1",
+    "node": ">=22.0.0"
+  },
+  "dsh": {
+    "manifestVersion": 1,
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "@types/node": "^22.10.5",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.7.3"
+  }
+}

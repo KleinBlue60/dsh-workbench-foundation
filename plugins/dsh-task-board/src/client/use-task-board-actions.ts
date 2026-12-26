@@ -1,5 +1,5 @@
 import { useCallback, type Dispatch, type SetStateAction } from 'react'
-import { type TaskBoardApi } from './api-client.js'
+import { ApiClientError, type TaskBoardApi } from './api-client.js'
 import {
   canPauseTask,
   canResumeTask,
@@ -18,6 +18,7 @@ import type {
   ProjectRecord,
   QueuedOfflineMessage,
   TaskAcceptanceItem,
+  TaskAttachmentRecord,
   TaskMessageRecord,
   TaskRecord,
   TaskStage,
@@ -34,6 +35,7 @@ export interface ActionHookDeps {
   setProjects: Dispatch<SetStateAction<ProjectRecord[]>>
   setTasks: Dispatch<SetStateAction<TaskRecord[]>>
   setMessagesByTask: Dispatch<SetStateAction<Record<string, TaskMessageRecord[]>>>
+  setAttachmentsByTask: Dispatch<SetStateAction<Record<string, TaskAttachmentRecord[]>>>
   setGatesByTask: Dispatch<SetStateAction<Record<string, GateStatusSnapshot | undefined>>>
   setOfflineQueue: Dispatch<SetStateAction<QueuedOfflineMessage[]>>
   setSpecPromptsByTask: Dispatch<SetStateAction<Record<string, PendingSpecChangePrompt[]>>>
@@ -530,6 +532,48 @@ export function useTaskBoardActions(d: ActionHookDeps) {
     }
   }, [api, d, guardOnline, reportError, showToast])
 
+  const uploadTaskAttachment = useCallback(
+    async (
+      taskId: string,
+      file: File,
+    ): Promise<{ attachment?: TaskAttachmentRecord; error?: string; code?: string }> => {
+      if (!guardOnline()) return { error: '当前断网，无法上传附件', code: 'OFFLINE' }
+      try {
+        const res = await api.uploadAttachment(taskId, file)
+        d.setAttachmentsByTask((prev) => {
+          const cur = prev[taskId] ?? []
+          if (cur.some((a) => a.id === res.attachment.id)) return prev
+          return { ...prev, [taskId]: [...cur, res.attachment] }
+        })
+        return { attachment: res.attachment }
+      } catch (err) {
+        const msg = err instanceof ApiClientError ? err.message : '附件上传失败'
+        const code = err instanceof ApiClientError ? err.code : undefined
+        showToast(code ? `${code}: ${msg}` : msg, 'danger')
+        return { error: msg, code }
+      }
+    },
+    [api, d, guardOnline, showToast],
+  )
+
+  const deleteTaskAttachment = useCallback(
+    async (taskId: string, attId: string): Promise<boolean> => {
+      if (!guardOnline()) return false
+      try {
+        await api.deleteAttachment(taskId, attId)
+        d.setAttachmentsByTask((prev) => ({
+          ...prev,
+          [taskId]: (prev[taskId] ?? []).filter((a) => a.id !== attId),
+        }))
+        return true
+      } catch (err) {
+        reportError(err, '删除附件失败')
+        return false
+      }
+    },
+    [api, d, guardOnline, reportError],
+  )
+
   return {
     createTask,
     bindProject,
@@ -543,6 +587,8 @@ export function useTaskBoardActions(d: ActionHookDeps) {
     reassignTask,
     cancelTask,
     sendTaskMessage,
+    uploadTaskAttachment,
+    deleteTaskAttachment,
     resolveSpecPrompt,
     submitTestingVerdict,
     finalizeTask,

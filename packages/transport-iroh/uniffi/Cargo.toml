@@ -1,0 +1,28 @@
+[package]
+name = "workbench-iroh-uniffi"
+version = "0.2.0"
+edition = "2021"
+description = "UniFFI Android/mobile binding wrapper over pure-Rust workbench-iroh-core"
+
+[lib]
+name = "workbench_iroh_uniffi"
+crate-type = ["cdylib", "staticlib"]
+
+[features]
+bindgen-cli = ["uniffi/cli"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["bindgen-cli"]
+
+[dependencies]
+hex = "0.4"
+iroh = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+uniffi = "0.29"
+workbench-iroh-core = { path = "../core" }
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"

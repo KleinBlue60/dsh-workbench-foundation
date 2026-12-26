@@ -1,9 +1,15 @@
-import { validateWireFrame, type TransportChannel, type WireFrame } from '@workbench/protocol'
+import {
+  validateWireFrame,
+  type TransportChannel,
+  type TransportSendOptions,
+  type WireFrame,
+} from '@workbench/protocol'
 import {
   loadNativeIroh,
   type IrohRelayMode,
   type NativeClientEvent,
   type NativeIrohClientInstance,
+  type NativePathInfo,
 } from './native-loader.js'
 import {
   decodeIrohTicket,
@@ -187,22 +193,36 @@ export class IrohClientTransport implements TransportChannel {
     }
   }
 
-  private enqueueRawSend(rawPayload: string): Promise<void> {
+  private enqueueRawSend(rawPayload: string, priority: 'control' | 'telemetry' = 'control'): Promise<void> {
     const native = this.native
     if (this.closed || this.closing || !native) {
       return Promise.reject(new Error('IrohClientTransport is not open'))
     }
+    if (priority === 'telemetry') {
+      return native.sendFrame(rawPayload, 'telemetry')
+    }
     const run = this.sendChain
       .catch(() => {})
       .then(async () => {
-        await native.sendFrame(rawPayload)
+        await native.sendFrame(rawPayload, 'control')
       })
     this.sendChain = run.catch(() => {})
     return run
   }
 
-  async send(frame: WireFrame): Promise<void> {
-    return this.enqueueRawSend(JSON.stringify(frame))
+  async send(frame: WireFrame, opts?: TransportSendOptions): Promise<void> {
+    return this.enqueueRawSend(JSON.stringify(frame), opts?.priority ?? 'control')
+  }
+
+  async getPathInfo(): Promise<NativePathInfo | undefined> {
+    if (!this.native?.getPathInfo) return undefined
+    const info = await this.native.getPathInfo()
+    return info ?? undefined
+  }
+
+  async networkChange(): Promise<void> {
+    if (!this.native?.networkChange) return
+    await this.native.networkChange()
   }
 
   /**

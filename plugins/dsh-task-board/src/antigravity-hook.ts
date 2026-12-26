@@ -1,12 +1,14 @@
 import http from 'node:http'
 import {
   AGENT_TOKEN_HEADER,
+  assertLoopbackUrl,
   readRuntimeInfo,
   resolveBaseUrlFromRuntime,
 } from './agent-bridge-auth.js'
 
 const NODE_ID = (process.env.TASK_BOARD_NODE_ID || 'antigravity').trim()
 const TIMEOUT_MS = 1_200
+const MAX_RESPONSE_BYTES = 1024 * 1024
 
 interface HookInput {
   hookEventName?: string
@@ -36,7 +38,13 @@ function readStdin(): Promise<string> {
 
 function getJson(baseUrl: string, token: string, subPath: string): Promise<Record<string, unknown> | null> {
   return new Promise((resolve) => {
-    const fullUrl = new URL(`${baseUrl}${subPath}`)
+    let fullUrl: URL
+    try {
+      fullUrl = assertLoopbackUrl(`${baseUrl}${subPath}`, 'TASK_BOARD_URL')
+    } catch {
+      resolve(null)
+      return
+    }
     const req = http.request(
       {
         hostname: fullUrl.hostname.replace(/^\[|\]$/g, ''),
@@ -48,8 +56,21 @@ function getJson(baseUrl: string, token: string, subPath: string): Promise<Recor
       },
       (res) => {
         const chunks: Buffer[] = []
-        res.on('data', (c: Buffer) => chunks.push(c))
+        let totalBytes = 0
+        let overflowed = false
+        res.on('data', (c: Buffer) => {
+          totalBytes += c.byteLength
+          if (totalBytes > MAX_RESPONSE_BYTES) {
+            overflowed = true
+            res.destroy()
+            req.destroy()
+            resolve(null)
+            return
+          }
+          chunks.push(c)
+        })
         res.on('end', () => {
+          if (overflowed) return
           if ((res.statusCode ?? 0) < 200 || (res.statusCode ?? 0) >= 300) {
             resolve(null)
             return
@@ -95,14 +116,35 @@ async function main(): Promise<void> {
     return
   }
 
-  const info = readRuntimeInfo(process.env.DSH_HOME)
-  if (!info) {
-    emitEmpty()
-    return
+  const envUrl = (process.env.TASK_BOARD_URL || '').trim().replace(/\/+$/, '')
+  const envToken = (process.env.TASK_BOARD_AGENT_TOKEN || '').trim()
+  let baseUrl: string
+  let token: string
+  if (envUrl && envToken) {
+    try {
+      assertLoopbackUrl(envUrl, 'TASK_BOARD_URL')
+    } catch {
+      emitEmpty()
+      return
+    }
+    baseUrl = envUrl
+    token = envToken
+  } else {
+    const info = readRuntimeInfo(process.env.DSH_HOME)
+    if (!info) {
+      emitEmpty()
+      return
+    }
+    try {
+      baseUrl = resolveBaseUrlFromRuntime(info)
+    } catch {
+      emitEmpty()
+      return
+    }
+    token = info.agentToken
   }
 
-  const baseUrl = resolveBaseUrlFromRuntime(info)
-  const tasksRes = await getJson(baseUrl, info.agentToken, '/tasks')
+  const tasksRes = await getJson(baseUrl, token, '/tasks')
   const tasks = Array.isArray(tasksRes?.tasks)
     ? (tasksRes.tasks as Array<{
         id?: string

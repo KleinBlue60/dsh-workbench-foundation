@@ -1,14 +1,16 @@
 import { spawn } from 'node:child_process'
-import { existsSync, mkdirSync, realpathSync, statSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, realpathSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { extname, isAbsolute, join, relative, resolve } from 'node:path'
 import { redactSensitiveText } from './memory-outbox-worker.js'
 import {
   buildMinimalEnvWhitelist,
   killProcessTree,
+  resolveManagedNodeExecutable,
   type MinimalEnvOptions,
 } from './process-manager.js'
-import { assertInsideRoot, sanitizePathSegment } from './worktree-manager.js'
+import { resolveCanonicalPath } from './project-binder.js'
+import { assertInsideOrEqualRoot, assertInsideRoot, sanitizePathSegment } from './worktree-manager.js'
 import {
   BoardDomainError,
   type CliRunnerExecutionResult,
@@ -403,12 +405,249 @@ export interface SafeStaticFileResult {
  * Resolves a sanitized POSIX subpath inside `rootDir` while blocking symlink/junction escapes
  * via `realpathSync` verification against the real root directory.
  */
+const FORBIDDEN_CLI_EXECUTABLES = new Set([
+  'cmd',
+  'cmd.exe',
+  'powershell',
+  'powershell.exe',
+  'pwsh',
+  'pwsh.exe',
+  'sh',
+  'bash',
+  'zsh',
+  'dash',
+  'fish',
+  'wsl',
+  'wsl.exe',
+  'cscript.exe',
+  'wscript.exe',
+  'mshta.exe',
+])
+
+const FORBIDDEN_CLI_FLAG_NAMES = new Set([
+  '-e',
+  '--eval',
+  '-p',
+  '--print',
+  '-r',
+  '--require',
+  '--import',
+  '--loader',
+  '--experimental-loader',
+  '--inspect',
+  '--inspect-brk',
+  '--inspect-port',
+  '--env-file',
+  '--env-file-if-exists',
+  '-c',
+  '/c',
+  '/k',
+  '-command',
+  '-encodedcommand',
+  '-enc',
+])
+
+const ALLOWED_NODE_PRE_SCRIPT_FLAGS = new Set([
+  '--no-warnings',
+  '--enable-source-maps',
+  '--no-deprecation',
+])
+
+function isPathInsideAnyRoot(candidatePath: string, roots: readonly string[]): boolean {
+  for (const root of roots) {
+    if (!root) continue
+    try {
+      assertInsideOrEqualRoot(candidatePath, root, 'path')
+      return true
+    } catch {
+      // Try next allowed root
+    }
+  }
+  return false
+}
+
+function isManagedNodeExecutable(candidateExe: string): boolean {
+  const normCmp = (p: string) => (process.platform === 'win32' ? p.toLowerCase() : p)
+  const resolved = normCmp(resolveCanonicalPath(candidateExe))
+  const managed = normCmp(resolveCanonicalPath(resolveManagedNodeExecutable().executable))
+  const current = normCmp(resolveCanonicalPath(process.execPath))
+  return resolved === managed || resolved === current
+}
+
+/**
+ * Enforces SEC-02 command sandboxing for `cli_or_api` preview runners:
+ * - `executable` must be managed Node or a file strictly inside `allowedRoots` (never a shell).
+ * - `baseArgs` forbids eval/require/import/shell injection flags and requires Node script targets inside `allowedRoots`.
+ * - `cwd` must resolve inside `allowedRoots` (NO `process.cwd()` fallback).
+ */
+export function validateCliPreviewCommand(input: {
+  executable: string
+  baseArgs?: readonly string[]
+  cwd: string | null | undefined
+  allowedRoots: readonly string[]
+}): { executable: string; baseArgs: string[]; cwd: string } {
+  const exe = input.executable.trim()
+  if (!exe || /[\x00\r\n]/.test(exe)) {
+    throw new BoardDomainError(
+      'PREVIEW_COMMAND_FORBIDDEN',
+      'cli_or_api runner executable is missing or contains forbidden characters',
+      403,
+    )
+  }
+  const exeBase = exe.replace(/\\/g, '/').split('/').pop()?.toLowerCase() ?? ''
+  if (FORBIDDEN_CLI_EXECUTABLES.has(exeBase)) {
+    throw new BoardDomainError(
+      'PREVIEW_COMMAND_FORBIDDEN',
+      `Shell executable "${exeBase}" is forbidden for preview runners`,
+      403,
+    )
+  }
+
+  const roots = input.allowedRoots.filter((r) => Boolean(r && r.trim()))
+  if (roots.length === 0) {
+    throw new BoardDomainError(
+      'PREVIEW_COMMAND_FORBIDDEN',
+      'No registered project or worktree root available to sandbox cli_or_api runner',
+      403,
+    )
+  }
+
+  const rawCwd = typeof input.cwd === 'string' ? input.cwd.trim() : ''
+  if (!rawCwd || /[\x00\r\n]/.test(rawCwd) || !isPathInsideAnyRoot(rawCwd, roots)) {
+    throw new BoardDomainError(
+      'PREVIEW_COMMAND_FORBIDDEN',
+      'cli_or_api runner cwd must reside within the registered project or worktree root',
+      403,
+    )
+  }
+  const safeCwd = resolveCanonicalPath(rawCwd)
+
+  const isNode = isManagedNodeExecutable(exe)
+  const exeInsideRoot = isAbsolute(exe) && existsSync(exe) && isPathInsideAnyRoot(exe, roots)
+  if (!isNode && !exeInsideRoot) {
+    throw new BoardDomainError(
+      'PREVIEW_COMMAND_FORBIDDEN',
+      'cli_or_api executable must be managed Node or a verified workspace binary',
+      403,
+    )
+  }
+
+  const cleanArgs: string[] = []
+  let sawScriptArg = false
+  for (const rawArg of input.baseArgs ?? []) {
+    const arg = String(rawArg)
+    if (/[\x00\r\n]/.test(arg)) {
+      throw new BoardDomainError(
+        'PREVIEW_COMMAND_FORBIDDEN',
+        'cli_or_api baseArgs contains forbidden control characters',
+        403,
+      )
+    }
+    if (isNode && !sawScriptArg) {
+      if (arg === '--' || arg === '-') {
+        throw new BoardDomainError(
+          'PREVIEW_COMMAND_FORBIDDEN',
+          `Argument "${arg}" is forbidden before Node preview script argument`,
+          403,
+        )
+      }
+      if (arg.startsWith('-')) {
+        if (!ALLOWED_NODE_PRE_SCRIPT_FLAGS.has(arg)) {
+          throw new BoardDomainError(
+            'PREVIEW_COMMAND_FORBIDDEN',
+            `Node flag "${arg}" is forbidden before preview script argument`,
+            403,
+          )
+        }
+        cleanArgs.push(arg)
+        continue
+      }
+      if (!arg.trim()) {
+        throw new BoardDomainError(
+          'PREVIEW_COMMAND_FORBIDDEN',
+          'Node preview script argument must be a non-empty file path',
+          403,
+        )
+      }
+      const candidateScript = isAbsolute(arg) ? arg : resolve(safeCwd, arg)
+      if (!isPathInsideAnyRoot(candidateScript, roots)) {
+        throw new BoardDomainError(
+          'PREVIEW_COMMAND_FORBIDDEN',
+          'Node preview script argument must reside within registered project or worktree root',
+          403,
+        )
+      }
+      let lstat: ReturnType<typeof lstatSync>
+      try {
+        lstat = lstatSync(candidateScript)
+      } catch {
+        throw new BoardDomainError(
+          'PREVIEW_COMMAND_FORBIDDEN',
+          'Node preview script must exist on disk inside registered project or worktree root',
+          403,
+        )
+      }
+      if (lstat.isSymbolicLink() || !lstat.isFile()) {
+        throw new BoardDomainError(
+          'PREVIEW_COMMAND_FORBIDDEN',
+          'Node preview script must be a regular non-symlink file',
+          403,
+        )
+      }
+      let realScript: string
+      try {
+        realScript = realpathSync(candidateScript)
+      } catch {
+        throw new BoardDomainError(
+          'PREVIEW_COMMAND_FORBIDDEN',
+          'Node preview script realpath could not be verified',
+          403,
+        )
+      }
+      if (!isPathInsideAnyRoot(realScript, roots)) {
+        throw new BoardDomainError(
+          'PREVIEW_COMMAND_FORBIDDEN',
+          'Node preview script realpath escapes registered project or worktree root',
+          403,
+        )
+      }
+      sawScriptArg = true
+      cleanArgs.push(realScript)
+      continue
+    }
+
+    const lower = arg.toLowerCase()
+    const flagPart = lower.includes('=') ? lower.slice(0, lower.indexOf('=')) : lower
+    if (!isNode && FORBIDDEN_CLI_FLAG_NAMES.has(flagPart)) {
+      throw new BoardDomainError(
+        'PREVIEW_COMMAND_FORBIDDEN',
+        `Flag "${flagPart}" is forbidden in cli_or_api preview baseArgs`,
+        403,
+      )
+    }
+    cleanArgs.push(arg)
+  }
+  if (isNode && !sawScriptArg) {
+    throw new BoardDomainError(
+      'PREVIEW_COMMAND_FORBIDDEN',
+      'Managed Node cli_or_api preview runner must specify a workspace script path in baseArgs',
+      403,
+    )
+  }
+
+  return {
+    executable: resolveCanonicalPath(exe),
+    baseArgs: cleanArgs,
+    cwd: safeCwd,
+  }
+}
+
 export function resolveSafeStaticFile(
   rootDir: string,
   sanitizedSubpath: string,
 ): SafeStaticFileResult | null {
   if (!existsSync(rootDir)) {
-    throw new BoardDomainError('PREVIEW_UNAVAILABLE', `Preview root does not exist: "${rootDir}"`, 404)
+    throw new BoardDomainError('PREVIEW_UNAVAILABLE', 'Preview static root is unavailable', 404)
   }
   const realRoot = realpathSync(rootDir)
   const relCandidate = sanitizedSubpath.replace(/^\/+/, '') || 'index.html'
@@ -419,7 +658,7 @@ export function resolveSafeStaticFile(
     if (rel.startsWith('..') || isAbsolute(rel)) {
       throw new BoardDomainError(
         'INVALID_PREVIEW_PATH',
-        `Preview path escapes root boundary: "${sanitizedSubpath}"`,
+        'Preview path escapes allowed root boundary',
         403,
       )
     }

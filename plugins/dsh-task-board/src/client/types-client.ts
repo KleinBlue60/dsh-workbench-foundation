@@ -14,6 +14,8 @@ import type {
   ProjectDirectoryProbe,
   ProjectRecord,
   TaskAcceptanceItem,
+  TaskAttachmentRecord,
+  TaskAttachmentState,
   TaskMessageRecord,
   TaskRecord,
   TaskRunRecord,
@@ -38,6 +40,8 @@ export type {
   ProjectDirectoryProbe,
   ProjectRecord,
   TaskAcceptanceItem,
+  TaskAttachmentRecord,
+  TaskAttachmentState,
   TaskMessageRecord,
   TaskRecord,
   TaskRunRecord,
@@ -86,6 +90,7 @@ export interface TaskDetailPayload {
   messages: TaskMessageRecord[]
   runs: TaskRunRecord[]
   substeps?: TaskSubstepRecord[]
+  attachments?: TaskAttachmentRecord[]
 }
 
 export interface PendingSpecChangePrompt {

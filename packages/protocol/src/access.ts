@@ -2,7 +2,7 @@
  * Fail-closed access control & monotonic security guards (aligned with DSH dsh-api-remote-access).
  */
 
-import type { CapabilityDescriptor, TrustTier } from './capability.js'
+import type { CapabilityDescriptor, CapabilitySideEffects, TrustTier } from './capability.js'
 
 export type AccessAction =
   | `rpc:${string}`
@@ -11,6 +11,9 @@ export type AccessAction =
   | `stream:${string}`
 
 export const DEFAULT_TENANT_ID = 'default' as const
+
+const KEY_SEP = '\u0000'
+const ANY_TARGET_TAG = 'A'
 
 /**
  * Normalizes a tenant identifier. Missing or blank values map to `DEFAULT_TENANT_ID`.
@@ -33,6 +36,8 @@ export interface AccessRule {
   nodeId: string
   /** Optional tenant scope for this rule (defaults to `DEFAULT_TENANT_ID`). */
   tenantId?: string
+  /** Optional target node restriction; when set, this rule only matches calls targeting that nodeId. */
+  targetNodeId?: string
   /**
    * Explicit allowed actions. Supports exact match (e.g. "rpc:demo.echo")
    * or single trailing segment wildcard ("rpc:demo.*", "rpc:demo/*").
@@ -49,6 +54,18 @@ export interface AccessPolicy {
   allowWildcardAll?: boolean
 }
 
+export interface CompiledAccessPolicy {
+  readonly __compiled: true
+  readonly policy: AccessPolicy
+  readonly allowWildcardAll: boolean
+  readonly exactActions: Set<string>
+  readonly prefixWildcards: Set<string>
+  readonly wildcardAllActions: Set<string>
+  readonly exactAgentTools: Set<string>
+  readonly prefixAgentTools: Set<string>
+  readonly wildcardAllAgentTools: Set<string>
+}
+
 export interface AccessPrincipal {
   nodeId: string
   trustTier: TrustTier
@@ -62,20 +79,122 @@ export type AccessDecision =
   | { readonly kind: 'allow' }
   | { readonly kind: 'deny'; readonly reason: string }
 
+export type GuardPhase = 'pre-lookup' | 'post-lookup'
+
 export type GuardDecision =
   | { readonly kind: 'deny'; readonly reason: string }
   | { readonly kind: 'abstain' }
 
 export interface GuardContext {
+  /** Guard execution phase; bus runs pre-lookup before manifest lookup and post-lookup before dispatch. */
+  phase?: GuardPhase
   principal: AccessPrincipal
   action: AccessAction
   targetNodeId?: string
   /** Target resource tenant scope when checking cross-tenant isolation. */
   targetTenantId?: string
+  /** Populated in post-lookup phase; undeclared sideEffects maps to 'unknown'. */
+  sideEffects?: CapabilitySideEffects | 'unknown'
+  /** Populated in post-lookup phase with a read-only capability descriptor. */
+  capability?: Readonly<CapabilityDescriptor>
   params?: unknown
 }
 
-export type MonotonicGuard = (req: GuardContext) => GuardDecision | Promise<GuardDecision>
+export type MonotonicGuard = ((req: GuardContext) => GuardDecision | Promise<GuardDecision>) & {
+  /** Optional phase affinity when registered on DeviceCapabilityBus without explicit phase option. */
+  phase?: GuardPhase | 'both'
+}
+
+/**
+ * Extracts the unique single-segment trailing wildcard prefix (`foo.` or `foo/`) for a candidate string.
+ * Returns `undefined` when no single-segment trailing wildcard pattern can match the candidate.
+ */
+function extractSingleSegmentPrefix(candidate: string): string | undefined {
+  if (!candidate) return undefined
+  const sepIdx = Math.max(candidate.lastIndexOf('.'), candidate.lastIndexOf('/'))
+  if (sepIdx < 0 || sepIdx >= candidate.length - 1) return undefined
+  return candidate.slice(0, sepIdx + 1)
+}
+
+function makeActionScopePrefix(tenant: string, nodeId: string, targetNodeId?: string): string {
+  const targetTag = targetNodeId !== undefined ? `T:${targetNodeId}` : ANY_TARGET_TAG
+  return `${tenant}${KEY_SEP}${nodeId}${KEY_SEP}${targetTag}`
+}
+
+function makeAgentToolScopePrefix(tenant: string, nodeId: string): string {
+  return `${tenant}${KEY_SEP}${nodeId}`
+}
+
+function isCompiledPolicy(
+  policy: AccessPolicy | CompiledAccessPolicy | undefined,
+): policy is CompiledAccessPolicy {
+  return Boolean(policy && '__compiled' in policy && policy.__compiled === true)
+}
+
+/**
+ * Pre-compiles an AccessPolicy into O(1) hash-set lookup tables for exact matches
+ * and single-segment trailing wildcards (`.*` / `/*`).
+ */
+export function compileAccessPolicy(policy: AccessPolicy | undefined): CompiledAccessPolicy {
+  const normalizedPolicy: AccessPolicy = policy ?? { rules: [] }
+  const allowWildcardAll = Boolean(normalizedPolicy.allowWildcardAll)
+  const exactActions = new Set<string>()
+  const prefixWildcards = new Set<string>()
+  const wildcardAllActions = new Set<string>()
+  const exactAgentTools = new Set<string>()
+  const prefixAgentTools = new Set<string>()
+  const wildcardAllAgentTools = new Set<string>()
+
+  if (Array.isArray(normalizedPolicy.rules)) {
+    for (const rule of normalizedPolicy.rules) {
+      const tenant = normalizeTenantId(rule.tenantId)
+      const actionScope = makeActionScopePrefix(tenant, rule.nodeId, rule.targetNodeId)
+
+      if (Array.isArray(rule.allowActions)) {
+        for (const pat of rule.allowActions) {
+          if (!pat) continue
+          if (pat === '*') {
+            if (allowWildcardAll) wildcardAllActions.add(actionScope)
+            continue
+          }
+          if (pat.endsWith('.*') || pat.endsWith('/*')) {
+            prefixWildcards.add(`${actionScope}${KEY_SEP}${pat.slice(0, -1)}`)
+          } else {
+            exactActions.add(`${actionScope}${KEY_SEP}${pat}`)
+          }
+        }
+      }
+
+      if (Array.isArray(rule.allowAgentTools)) {
+        const toolScope = makeAgentToolScopePrefix(tenant, rule.nodeId)
+        for (const pat of rule.allowAgentTools) {
+          if (!pat) continue
+          if (pat === '*') {
+            if (allowWildcardAll) wildcardAllAgentTools.add(toolScope)
+            continue
+          }
+          if (pat.endsWith('.*') || pat.endsWith('/*')) {
+            prefixAgentTools.add(`${toolScope}${KEY_SEP}${pat.slice(0, -1)}`)
+          } else {
+            exactAgentTools.add(`${toolScope}${KEY_SEP}${pat}`)
+          }
+        }
+      }
+    }
+  }
+
+  return {
+    __compiled: true,
+    policy: normalizedPolicy,
+    allowWildcardAll,
+    exactActions,
+    prefixWildcards,
+    wildcardAllActions,
+    exactAgentTools,
+    prefixAgentTools,
+    wildcardAllAgentTools,
+  }
+}
 
 /**
  * Matches an action pattern against an explicit pattern.
@@ -101,29 +220,70 @@ export function matchActionPattern(
   return false
 }
 
+function matchesCompiledActionScope(
+  compiled: CompiledAccessPolicy,
+  scope: string,
+  action: string,
+  prefix: string | undefined,
+): boolean {
+  if (compiled.allowWildcardAll && compiled.wildcardAllActions.has(scope)) {
+    return true
+  }
+  if (compiled.exactActions.has(`${scope}${KEY_SEP}${action}`)) {
+    return true
+  }
+  if (prefix !== undefined && compiled.prefixWildcards.has(`${scope}${KEY_SEP}${prefix}`)) {
+    return true
+  }
+  return false
+}
+
 /**
  * Evaluates static fail-closed access policy for a principal and action.
  * - `owner-inproc`: allowed by static policy (still subject to monotonic guards).
  * - `isolated-proc` / `remote-node`: strictly fail-closed (`deny: 'no-allow'`) unless explicitly matched.
+ * Supports both plain `AccessPolicy` and O(1) `CompiledAccessPolicy`.
  */
 export function evaluateAccess(
-  policy: AccessPolicy | undefined,
+  policy: AccessPolicy | CompiledAccessPolicy | undefined,
   principal: AccessPrincipal,
   action: AccessAction,
+  targetNodeId?: string,
 ): AccessDecision {
   if (principal.trustTier === 'owner-inproc') {
     return { kind: 'allow' }
   }
 
-  if (!policy || !Array.isArray(policy.rules)) {
+  if (!policy) {
+    return { kind: 'deny', reason: 'no-allow' }
+  }
+
+  const principalTenant = normalizeTenantId(principal.tenantId)
+
+  if (isCompiledPolicy(policy)) {
+    const prefix = extractSingleSegmentPrefix(action)
+    const anyScope = makeActionScopePrefix(principalTenant, principal.nodeId, undefined)
+    if (matchesCompiledActionScope(policy, anyScope, action, prefix)) {
+      return { kind: 'allow' }
+    }
+    if (targetNodeId !== undefined) {
+      const targetScope = makeActionScopePrefix(principalTenant, principal.nodeId, targetNodeId)
+      if (matchesCompiledActionScope(policy, targetScope, action, prefix)) {
+        return { kind: 'allow' }
+      }
+    }
+    return { kind: 'deny', reason: 'no-allow' }
+  }
+
+  if (!Array.isArray(policy.rules)) {
     return { kind: 'deny', reason: 'no-allow' }
   }
 
   const allowWildcardAll = Boolean(policy.allowWildcardAll)
-  const principalTenant = normalizeTenantId(principal.tenantId)
   for (const rule of policy.rules) {
     if (rule.nodeId !== principal.nodeId) continue
     if (normalizeTenantId(rule.tenantId) !== principalTenant) continue
+    if (rule.targetNodeId !== undefined && rule.targetNodeId !== targetNodeId) continue
     for (const pat of rule.allowActions) {
       if (matchActionPattern(pat, action, allowWildcardAll)) {
         return { kind: 'allow' }
@@ -137,9 +297,10 @@ export function evaluateAccess(
 /**
  * Determines whether a command capability may be projected to an LLM agent.
  * Requires BOTH capability opt-in (`exposeToAgent === true`) AND explicit `allowAgentTools` match.
+ * Supports both plain `AccessPolicy` and O(1) `CompiledAccessPolicy`.
  */
 export function isAgentToolAllowed(
-  policy: AccessPolicy | undefined,
+  policy: AccessPolicy | CompiledAccessPolicy | undefined,
   nodeId: string,
   cap: CapabilityDescriptor,
   tenantId?: string,
@@ -147,12 +308,32 @@ export function isAgentToolAllowed(
   if (cap.kind !== 'command' || cap.exposeToAgent !== true) {
     return false
   }
-  if (!policy || !Array.isArray(policy.rules)) {
+  if (!policy) {
+    return false
+  }
+
+  const targetTenant = normalizeTenantId(tenantId)
+
+  if (isCompiledPolicy(policy)) {
+    const scope = makeAgentToolScopePrefix(targetTenant, nodeId)
+    if (policy.allowWildcardAll && policy.wildcardAllAgentTools.has(scope)) {
+      return true
+    }
+    if (policy.exactAgentTools.has(`${scope}${KEY_SEP}${cap.id}`)) {
+      return true
+    }
+    const prefix = extractSingleSegmentPrefix(cap.id)
+    if (prefix !== undefined && policy.prefixAgentTools.has(`${scope}${KEY_SEP}${prefix}`)) {
+      return true
+    }
+    return false
+  }
+
+  if (!Array.isArray(policy.rules)) {
     return false
   }
 
   const allowWildcardAll = Boolean(policy.allowWildcardAll)
-  const targetTenant = normalizeTenantId(tenantId)
   for (const rule of policy.rules) {
     if (rule.nodeId !== nodeId) continue
     if (normalizeTenantId(rule.tenantId) !== targetTenant) continue
@@ -167,22 +348,29 @@ export function isAgentToolAllowed(
 }
 
 /**
- * Monotonic guard enforcing strict tenant isolation.
- * Un-scoped `owner-inproc` callers abstain; any tenant mismatch is hard-denied.
+ * Monotonic guard enforcing strict fail-closed tenant isolation.
+ * Only unscoped `owner-inproc` callers abstain across tenants; missing `targetTenantId`
+ * or any tenant mismatch is hard-denied.
  */
 export function createTenantIsolationGuard(): MonotonicGuard {
-  return (req: GuardContext): GuardDecision => {
-    if (req.targetTenantId === undefined) {
-      return { kind: 'abstain' }
-    }
+  const guard: MonotonicGuard = (req: GuardContext): GuardDecision => {
     if (req.principal.trustTier === 'owner-inproc' && req.principal.tenantId === undefined) {
       return { kind: 'abstain' }
     }
-    if (normalizeTenantId(req.principal.tenantId) !== normalizeTenantId(req.targetTenantId)) {
+    if (req.targetTenantId === undefined) {
+      return { kind: 'deny', reason: 'cross-tenant-forbidden' }
+    }
+    try {
+      if (normalizeTenantId(req.principal.tenantId) !== normalizeTenantId(req.targetTenantId)) {
+        return { kind: 'deny', reason: 'cross-tenant-forbidden' }
+      }
+    } catch {
       return { kind: 'deny', reason: 'cross-tenant-forbidden' }
     }
     return { kind: 'abstain' }
   }
+  guard.phase = 'both'
+  return guard
 }
 
 /**
@@ -194,6 +382,14 @@ export async function runMonotonicGuards(
   req: GuardContext,
 ): Promise<AccessDecision> {
   for (const guard of guards) {
+    if (
+      req.phase !== undefined &&
+      guard.phase !== undefined &&
+      guard.phase !== 'both' &&
+      guard.phase !== req.phase
+    ) {
+      continue
+    }
     const decision = await guard(req)
     if (decision.kind === 'deny') {
       return { kind: 'deny', reason: decision.reason }

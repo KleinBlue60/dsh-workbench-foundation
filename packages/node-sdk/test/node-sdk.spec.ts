@@ -145,9 +145,16 @@ describe('@workbench/node-sdk', () => {
     await tB.close()
   })
 
-  it('forbids token in WS URL query string', () => {
+  it('forbids token in WS URL query string (case-insensitive) and exposes null-safe bufferedAmount/getBufferedBytes', () => {
     expect(
       () => new WsClientTransport({ url: 'ws://127.0.0.1:9999/ws?token=leak' }),
     ).toThrow(/TOKEN_IN_QUERY_FORBIDDEN/)
+    expect(
+      () => new WsClientTransport({ url: 'ws://127.0.0.1:9999/ws?Token=leak' }),
+    ).toThrow(/TOKEN_IN_QUERY_FORBIDDEN/)
+
+    const client = new WsClientTransport({ url: 'ws://127.0.0.1:9999/ws' })
+    expect(client.bufferedAmount).toBe(0)
+    expect(client.getBufferedBytes()).toBe(0)
   })
 })

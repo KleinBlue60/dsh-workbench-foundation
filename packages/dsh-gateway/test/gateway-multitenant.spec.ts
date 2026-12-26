@@ -65,6 +65,8 @@ function makeManifest(nodeId: string, label: string): NodeManifest {
     provides: [
       { id: 'peer.ping', kind: 'command', description: 'Ping peer', exposeToAgent: true },
       { id: 'peer.status', kind: 'state', description: 'Peer status' },
+      { id: 'topic.a', kind: 'event', description: 'Tenant A event topic' },
+      { id: 'topic.b', kind: 'event', description: 'Tenant B event topic' },
     ],
   }
 }

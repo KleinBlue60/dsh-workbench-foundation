@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
+import type { TaskBoardApi } from '../api-client.js'
 import {
   formatShortTime,
   mapSessionAvatar,
@@ -9,20 +10,28 @@ import type {
   HarnessNodeRecord,
   PendingSpecChangePrompt,
   QueuedOfflineMessage,
+  TaskAttachmentRecord,
   TaskMessageRecord,
   TaskRecord,
 } from '../types-client.js'
+import { AttachmentUploader } from './attachment-uploader.js'
 import { AvatarSquare, CheckSvg, IconMore } from './icons.js'
 
 export interface ChatStreamProps {
   task: TaskRecord
+  api: TaskBoardApi
   messages: TaskMessageRecord[]
+  attachments?: TaskAttachmentRecord[]
   offlineMessages: QueuedOfflineMessage[]
   specPrompts: PendingSpecChangePrompt[]
   nodes: HarnessNodeRecord[]
   nodesById: Record<string, HarnessNodeRecord | undefined>
   connectionState: ConnectionState
   compact?: boolean
+  onUploadAttachment?: (
+    file: File,
+  ) => Promise<{ attachment?: TaskAttachmentRecord; error?: string; code?: string }>
+  onDeleteAttachment?: (attId: string) => Promise<boolean>
   onSend: (
     content: string,
     opts: { targetRecipients: string[]; replyToMessageId: string | null; attachments: string[] },
@@ -41,13 +50,17 @@ interface ContextMenuState {
 
 export function ChatStream({
   task,
+  api,
   messages,
+  attachments = [],
   offlineMessages,
   specPrompts,
   nodes,
   nodesById,
   connectionState,
   compact = false,
+  onUploadAttachment,
+  onDeleteAttachment,
   onSend,
   onResolveSpecPrompt,
   onOpenSession,
@@ -57,6 +70,8 @@ export function ChatStream({
   const [draft, setDraft] = useState('')
   const [mentionOpen, setMentionOpen] = useState(false)
   const [selectedTargets, setSelectedTargets] = useState<string[]>([])
+  const [stagedAttIds, setStagedAttIds] = useState<string[]>([])
+  const [showAttachTray, setShowAttachTray] = useState(false)
   const [replyTo, setReplyTo] = useState<TaskMessageRecord | null>(null)
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({})
   const [menu, setMenu] = useState<ContextMenuState | null>(null)
@@ -76,6 +91,12 @@ export function ChatStream({
     return map
   }, [messages])
 
+  const attById = useMemo(() => {
+    const map: Record<string, TaskAttachmentRecord | undefined> = {}
+    for (const a of attachments) map[a.id] = a
+    return map
+  }, [attachments])
+
   useEffect(() => {
     const el = feedRef.current
     if (el) el.scrollTop = el.scrollHeight
@@ -86,6 +107,8 @@ export function ChatStream({
     setMultiMode(false)
     setMultiSelected({})
     setReplyTo(null)
+    setStagedAttIds([])
+    setShowAttachTray(false)
   }, [task.id])
 
   const mentionCandidates = useMemo(
@@ -117,17 +140,19 @@ export function ChatStream({
 
   const submitDraft = async () => {
     const trimmed = draft.trim()
-    if (!trimmed || sending) return
+    if ((!trimmed && stagedAttIds.length === 0) || sending) return
     setSending(true)
     try {
-      const ok = await onSend(trimmed, {
+      const ok = await onSend(trimmed || `[附件 ×${stagedAttIds.length}]`, {
         targetRecipients: selectedTargets,
         replyToMessageId: replyTo?.id ?? null,
-        attachments: [],
+        attachments: stagedAttIds,
       })
       if (ok) {
         setDraft('')
         setSelectedTargets([])
+        setStagedAttIds([])
+        setShowAttachTray(false)
         setReplyTo(null)
         setMentionOpen(false)
       }
@@ -168,11 +193,42 @@ export function ChatStream({
     window.speechSynthesis.speak(utter)
   }
 
+  const copyTextFallback = (text: string): boolean => {
+    const ta = document.createElement('textarea')
+    ta.value = text
+    ta.setAttribute('readonly', '')
+    ta.style.position = 'fixed'
+    ta.style.opacity = '0'
+    document.body.appendChild(ta)
+    try {
+      ta.select()
+      return document.execCommand('copy')
+    } finally {
+      document.body.removeChild(ta)
+    }
+  }
+
   const copyText = async (text: string) => {
     try {
-      await navigator.clipboard.writeText(text)
-      onToast('已复制内容', 'ok')
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(text)
+        onToast('已复制内容', 'ok')
+        return
+      }
+      if (copyTextFallback(text)) {
+        onToast('已复制内容', 'ok')
+        return
+      }
+      onToast('复制失败，请手动选中', 'warn')
     } catch {
+      try {
+        if (copyTextFallback(text)) {
+          onToast('已复制内容', 'ok')
+          return
+        }
+      } catch {
+        // Fall through to manual copy toast
+      }
       onToast('复制失败，请手动选中', 'warn')
     }
   }
@@ -268,12 +324,47 @@ export function ChatStream({
                   {detail}
                 </div>
                 {msg.attachments.length > 0 ? (
-                  <div className="tb-file-chips" style={{ marginTop: 6 }}>
-                    {msg.attachments.map((att, idx) => (
-                      <span key={`${msg.id}_a_${idx}`} className="tb-attach">
-                        {att}
-                      </span>
-                    ))}
+                  <div className="tb-att-gallery" style={{ marginTop: 6 }}>
+                    {msg.attachments.map((attRef, idx) => {
+                      const rec = attById[attRef]
+                      if (rec && rec.mimeType.startsWith('image/')) {
+                        return (
+                          <a
+                            key={`${msg.id}_a_${idx}`}
+                            href={api.getAttachmentUrl(task.id, rec.id, 'raw')}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="tb-att-thumb-link"
+                            title={rec.originalName}
+                          >
+                            <img
+                              src={api.getAttachmentUrl(task.id, rec.id, 'thumb')}
+                              alt={rec.originalName}
+                              className="tb-att-thumb"
+                              loading="lazy"
+                            />
+                          </a>
+                        )
+                      }
+                      if (rec) {
+                        return (
+                          <a
+                            key={`${msg.id}_a_${idx}`}
+                            href={api.getAttachmentUrl(task.id, rec.id, 'raw')}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="tb-attach"
+                          >
+                            {rec.originalName}
+                          </a>
+                        )
+                      }
+                      return (
+                        <span key={`${msg.id}_a_${idx}`} className="tb-attach">
+                          {attRef}
+                        </span>
+                      )
+                    })}
                   </div>
                 ) : null}
                 {isLong ? (
@@ -565,7 +656,37 @@ export function ChatStream({
               </button>
             </div>
           ) : null}
-          <div className={`tb-composer${draft.trim() ? ' has-text' : ''}`}>
+          {showAttachTray || stagedAttIds.length > 0 ? (
+            <AttachmentUploader
+              api={api}
+              taskId={task.id}
+              attachments={attachments}
+              selectedIds={stagedAttIds}
+              compact={true}
+              disabled={connectionState !== 'connected'}
+              onUploadFile={
+                onUploadAttachment
+                  ? async (file) => {
+                      const res = await onUploadAttachment(file)
+                      if (res.attachment) {
+                        setStagedAttIds((prev) => Array.from(new Set([...prev, res.attachment!.id])))
+                      }
+                      return res
+                    }
+                  : undefined
+              }
+              onRemoveAttachment={
+                onDeleteAttachment
+                  ? async (attId) => {
+                      const removed = await onDeleteAttachment(attId)
+                      if (removed) setStagedAttIds((prev) => prev.filter((id) => id !== attId))
+                      return removed
+                    }
+                  : undefined
+              }
+            />
+          ) : null}
+          <div className={`tb-composer${draft.trim() || stagedAttIds.length > 0 ? ' has-text' : ''}`}>
             <button
               type="button"
               className="tb-icon-round"
@@ -581,7 +702,7 @@ export function ChatStream({
               value={draft}
               placeholder={
                 connectionState === 'connected'
-                  ? '发消息或 @指定协作节点…'
+                  ? '发消息、传图或 @指定协作节点…'
                   : '断网中：消息将暂存本地，重连后发送'
               }
               onChange={(e) => handleDraftChange(e.target.value)}
@@ -608,13 +729,13 @@ export function ChatStream({
             >
               发送
             </button>
-            {!draft.trim() ? (
+            {!draft.trim() && stagedAttIds.length === 0 ? (
               <button
                 type="button"
                 className="tb-icon-round tb-comp-plus"
-                title="新建子需求"
-                aria-label="新建子需求"
-                onClick={() => onCreateTaskFromText('')}
+                title="上传图片或文本附件"
+                aria-label="上传图片或文本附件"
+                onClick={() => setShowAttachTray((v) => !v)}
               >
                 +
               </button>

@@ -1,6 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { TaskBoardStore } from './store.js'
-import type { BoardEventRecord } from './types.js'
+import { BoardDomainError, type BoardEventRecord } from './types.js'
 
 export interface EventFilter {
   projectId?: string
@@ -23,13 +23,21 @@ export interface WaitForEventResult {
 
 export interface TaskBoardEventBusOptions {
   heartbeatMs?: number
+  maxSseSubscribers?: number
+  maxLongPollWaiters?: number
+  maxBufferedBytes?: number
 }
 
 interface LiveSubscriber {
   filter?: EventFilter
   onEvent: (event: BoardEventRecord) => void
   onClose?: () => void
+  onHeartbeat?: (ts: number) => void
 }
+
+const DEFAULT_MAX_SSE_SUBSCRIBERS = 32
+const DEFAULT_MAX_LONG_POLL_WAITERS = 64
+const DEFAULT_MAX_BUFFERED_BYTES = 256 * 1024
 
 function matchesFilter(event: BoardEventRecord, filter?: EventFilter): boolean {
   if (!filter) return true
@@ -51,18 +59,27 @@ export function parseEventCursor(raw: string | string[] | null | undefined): num
 
 /**
  * Zero-polling Pub/Sub + HTTP SSE stream manager backed by `TaskBoardStore`'s
- * monotonic `eventId` log. Guarantees ordered replay + live deduplication and
- * deterministic cleanup on disconnect or Cordis HMR unload.
+ * monotonic `eventId` log. Enforces bounded subscriber/waiter caps, 256 KiB slow-writer
+ * eviction, a single shared heartbeat timer, and deterministic teardown on Cordis HMR unload.
  */
 export class TaskBoardEventBus {
   private readonly store: TaskBoardStore
   private readonly heartbeatMs: number
+  private readonly maxSseSubscribers: number
+  private readonly maxLongPollWaiters: number
+  private readonly maxBufferedBytes: number
   private readonly subscribers = new Set<LiveSubscriber>()
+  private readonly sseSubscribers = new Set<LiveSubscriber>()
+  private readonly longPollWaiters = new Set<LiveSubscriber>()
+  private sharedHeartbeatTimer: ReturnType<typeof setInterval> | null = null
   private disposed = false
 
   constructor(store: TaskBoardStore, options: TaskBoardEventBusOptions = {}) {
     this.store = store
     this.heartbeatMs = Math.max(1000, options.heartbeatMs ?? 15_000)
+    this.maxSseSubscribers = Math.max(1, options.maxSseSubscribers ?? DEFAULT_MAX_SSE_SUBSCRIBERS)
+    this.maxLongPollWaiters = Math.max(1, options.maxLongPollWaiters ?? DEFAULT_MAX_LONG_POLL_WAITERS)
+    this.maxBufferedBytes = Math.max(1, options.maxBufferedBytes ?? DEFAULT_MAX_BUFFERED_BYTES)
     this.store.setEventListener((ev) => this.publish(ev))
   }
 
@@ -70,9 +87,42 @@ export class TaskBoardEventBus {
     return this.subscribers.size
   }
 
+  get sseSubscriberCount(): number {
+    return this.sseSubscribers.size
+  }
+
+  get longPollWaiterCount(): number {
+    return this.longPollWaiters.size
+  }
+
+  private ensureSharedHeartbeat(): void {
+    if (this.sharedHeartbeatTimer || this.sseSubscribers.size === 0 || this.disposed) return
+    this.sharedHeartbeatTimer = setInterval(() => {
+      const ts = Date.now()
+      for (const sub of Array.from(this.sseSubscribers)) {
+        try {
+          sub.onHeartbeat?.(ts)
+        } catch {
+          sub.onClose?.()
+        }
+      }
+      if (this.sseSubscribers.size === 0) {
+        this.stopSharedHeartbeat()
+      }
+    }, this.heartbeatMs)
+    this.sharedHeartbeatTimer.unref?.()
+  }
+
+  private stopSharedHeartbeat(): void {
+    if (this.sharedHeartbeatTimer) {
+      clearInterval(this.sharedHeartbeatTimer)
+      this.sharedHeartbeatTimer = null
+    }
+  }
+
   publish(event: BoardEventRecord): void {
     if (this.disposed) return
-    for (const sub of this.subscribers) {
+    for (const sub of Array.from(this.subscribers)) {
       if (!matchesFilter(event, sub.filter)) continue
       try {
         sub.onEvent(event)
@@ -118,12 +168,23 @@ export class TaskBoardEventBus {
       })
     }
 
+    if (this.longPollWaiters.size >= this.maxLongPollWaiters) {
+      return Promise.reject(
+        new BoardDomainError(
+          'CONFLICT',
+          `Too many concurrent long-poll waiters (limit: ${this.maxLongPollWaiters})`,
+          503,
+        ),
+      )
+    }
+
     const timeoutMs = Math.max(50, Math.min(options.timeoutMs ?? 25_000, 300_000))
     return new Promise<WaitForEventResult>((resolve) => {
       let settled = false
       const cleanup = () => {
         clearTimeout(timer)
         this.subscribers.delete(sub)
+        this.longPollWaiters.delete(sub)
         options.signal?.removeEventListener('abort', onAbort)
       }
       const finish = (res: WaitForEventResult) => {
@@ -167,6 +228,7 @@ export class TaskBoardEventBus {
       timer.unref?.()
 
       this.subscribers.add(sub)
+      this.longPollWaiters.add(sub)
       if (options.signal?.aborted) {
         onAbort()
       } else {
@@ -177,7 +239,7 @@ export class TaskBoardEventBus {
 
   /**
    * Attaches a standard HTTP SSE response with cursor replay (`Last-Event-ID` or
-   * `?afterEventId=`) + live deduplicated push + `Cache-Control: no-cache, no-store, no-transform`.
+   * `?afterEventId=`) + live deduplicated push + slow-writer eviction + single shared heartbeat.
    */
   attachSseStream(
     req: IncomingMessage,
@@ -190,6 +252,21 @@ export class TaskBoardEventBus {
         'Cache-Control': 'no-store',
       })
       res.end(JSON.stringify({ ok: false, error: 'event bus disposed' }))
+      return () => {}
+    }
+
+    if (this.sseSubscribers.size >= this.maxSseSubscribers) {
+      res.writeHead(503, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-store',
+      })
+      res.end(
+        JSON.stringify({
+          ok: false,
+          code: 'CONFLICT',
+          error: `SSE subscriber limit (${this.maxSseSubscribers}) reached`,
+        }),
+      )
       return () => {}
     }
 
@@ -209,15 +286,35 @@ export class TaskBoardEventBus {
     const bufferedDuringReplay: BoardEventRecord[] = []
     let replaying = true
 
+    const isSlowWriter = (): boolean => {
+      const queued = typeof res.writableLength === 'number' ? res.writableLength : 0
+      return queued > this.maxBufferedBytes
+    }
+
+    const safeWrite = (chunk: string): boolean => {
+      if (closed || res.writableEnded || res.destroyed) return false
+      if (isSlowWriter()) {
+        detach()
+        return false
+      }
+      try {
+        res.write(chunk)
+        if (isSlowWriter()) {
+          detach()
+          return false
+        }
+        return true
+      } catch {
+        detach()
+        return false
+      }
+    }
+
     const writeEvent = (ev: BoardEventRecord) => {
       if (closed || res.writableEnded || res.destroyed) return
       if (ev.eventId <= lastSentId) return
       lastSentId = ev.eventId
-      try {
-        res.write(formatSseFrame(ev))
-      } catch {
-        detach()
-      }
+      safeWrite(formatSseFrame(ev))
     }
 
     const sub: LiveSubscriber = {
@@ -229,27 +326,20 @@ export class TaskBoardEventBus {
           writeEvent(ev)
         }
       },
+      onHeartbeat: (ts) => {
+        safeWrite(`: heartbeat ${ts}\n\n`)
+      },
       onClose: () => detach(),
     }
-
-    const heartbeat = setInterval(() => {
-      if (closed || res.writableEnded || res.destroyed) {
-        detach()
-        return
-      }
-      try {
-        res.write(`: heartbeat ${Date.now()}\n\n`)
-      } catch {
-        detach()
-      }
-    }, this.heartbeatMs)
-    heartbeat.unref?.()
 
     const detach = () => {
       if (closed) return
       closed = true
-      clearInterval(heartbeat)
       this.subscribers.delete(sub)
+      this.sseSubscribers.delete(sub)
+      if (this.sseSubscribers.size === 0) {
+        this.stopSharedHeartbeat()
+      }
       req.off('close', detach)
       req.off('error', detach)
       res.off('close', detach)
@@ -264,13 +354,22 @@ export class TaskBoardEventBus {
     }
 
     this.subscribers.add(sub)
+    this.sseSubscribers.add(sub)
+    this.ensureSharedHeartbeat()
     req.once('close', detach)
     req.once('error', detach)
     res.once('close', detach)
     res.once('error', detach)
 
     // Replay backlog synchronously from SQLite before flushing live buffer
-    res.write(`: connected latest=${this.store.getLatestEventId()}\n\n`)
+    safeWrite(`: connected latest=${this.store.getLatestEventId()}\n\n`)
+    const minRetained = this.store.getMinRetainedEventId()
+    if (cursor > 0 && minRetained > 1 && cursor < minRetained - 1) {
+      safeWrite(
+        `event: resync_required\ndata: ${JSON.stringify({ reason: 'cursor_pruned', minRetainedEventId: minRetained })}\n\n`,
+      )
+    }
+
     const backlog = this.store.listEventsAfter(cursor, {
       limit: 500,
       projectId: options.filter?.projectId,
@@ -291,6 +390,7 @@ export class TaskBoardEventBus {
   disposeAll(): void {
     if (this.disposed) return
     this.disposed = true
+    this.stopSharedHeartbeat()
     this.store.setEventListener(undefined)
     for (const sub of Array.from(this.subscribers)) {
       try {
@@ -300,6 +400,8 @@ export class TaskBoardEventBus {
       }
     }
     this.subscribers.clear()
+    this.sseSubscribers.clear()
+    this.longPollWaiters.clear()
   }
 
   private safeLatestEventId(): number {

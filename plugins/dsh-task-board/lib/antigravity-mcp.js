@@ -4,13 +4,81 @@ import { createInterface } from "node:readline";
 
 // src/agent-bridge-auth.ts
 import { timingSafeEqual, randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import {
+  closeSync,
+  constants as fsConstants,
+  existsSync,
+  mkdirSync as mkdirSync2,
+  openSync,
+  readFileSync,
+  renameSync,
+  unlinkSync as unlinkSync2,
+  writeFileSync
+} from "node:fs";
+import { homedir as homedir2 } from "node:os";
+import { dirname as dirname2, join as join2 } from "node:path";
+
+// src/schema.ts
+import { execFileSync } from "node:child_process";
+import { chmodSync, mkdirSync, readdirSync, statSync, unlinkSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+
+// src/types.ts
+var TASK_RUN_ROLES = ["research", "implement", "review"];
+var COMPLETE_RUN_OUTCOMES = ["accepted", "failed"];
+function isTaskRunRole(value) {
+  return typeof value === "string" && TASK_RUN_ROLES.includes(value);
+}
+function isCompleteRunOutcome(value) {
+  return typeof value === "string" && COMPLETE_RUN_OUTCOMES.includes(value);
+}
+var BoardDomainError = class extends Error {
+  code;
+  httpStatus;
+  details;
+  constructor(code, message, httpStatus = 400, details) {
+    super(message);
+    this.name = "BoardDomainError";
+    this.code = code;
+    this.httpStatus = httpStatus;
+    this.details = details;
+  }
+};
+
+// src/agent-bridge-auth.ts
 var AGENT_TOKEN_HEADER = "x-task-board-agent-token";
 function resolveRuntimeInfoPath(dshHome) {
-  const base = (dshHome ?? process.env.DSH_HOME ?? join(homedir(), ".dsh")).trim();
-  return join(base, "task-board", "runtime.json");
+  const base = (dshHome ?? process.env.DSH_HOME ?? join2(homedir2(), ".dsh")).trim();
+  return join2(base, "task-board", "runtime.json");
+}
+function isLoopbackHostname(rawHost) {
+  if (!rawHost) return false;
+  const clean = rawHost.trim().replace(/^\[|\]$/g, "").toLowerCase();
+  return clean === "127.0.0.1" || clean === "::1" || clean === "localhost" || clean === "::ffff:127.0.0.1";
+}
+function assertLoopbackUrl(rawUrl, label = "TASK_BOARD_URL") {
+  let parsed;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    throw new BoardDomainError("INVALID_INPUT", `${label} is not a valid URL`, 400);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new BoardDomainError(
+      "INVALID_INPUT",
+      `${label} must use http: or https: protocol`,
+      400
+    );
+  }
+  if (!isLoopbackHostname(parsed.hostname)) {
+    throw new BoardDomainError(
+      "FORBIDDEN_NON_OWNER",
+      `${label} must target a loopback address (127.0.0.1 / ::1 / localhost)`,
+      403
+    );
+  }
+  return parsed;
 }
 function readRuntimeInfo(dshHome) {
   const filePath = resolveRuntimeInfoPath(dshHome);
@@ -28,17 +96,9 @@ function readRuntimeInfo(dshHome) {
 function resolveBaseUrlFromRuntime(info) {
   const host = info.host === "::" || info.host === "0.0.0.0" || !info.host ? "127.0.0.1" : info.host;
   const formattedHost = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
-  return `http://${formattedHost}:${info.port}${info.apiPrefix}`;
-}
-
-// src/types.ts
-var TASK_RUN_ROLES = ["research", "implement", "review"];
-var COMPLETE_RUN_OUTCOMES = ["accepted", "failed"];
-function isTaskRunRole(value) {
-  return typeof value === "string" && TASK_RUN_ROLES.includes(value);
-}
-function isCompleteRunOutcome(value) {
-  return typeof value === "string" && COMPLETE_RUN_OUTCOMES.includes(value);
+  const url = `http://${formattedHost}:${info.port}${info.apiPrefix}`;
+  assertLoopbackUrl(url, "runtime.json");
+  return url;
 }
 
 // src/antigravity-mcp.ts
@@ -48,22 +108,38 @@ var DEFAULT_CAPS = ["code_edit", "explore", "test_run", "cross_model_review", "i
 var DEFAULT_MAX_CONCURRENCY = Math.max(1, Number.parseInt(process.env.TASK_BOARD_MAX_CONCURRENCY || "2", 10) || 2);
 var HEARTBEAT_INTERVAL_MS = 15e3;
 var RETRY_REGISTER_MS = 5e3;
+var MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 function resolveEndpoint() {
   const envUrl = (process.env.TASK_BOARD_URL || "").trim().replace(/\/+$/, "");
   const envToken = (process.env.TASK_BOARD_AGENT_TOKEN || "").trim();
   if (envUrl && envToken) {
+    try {
+      assertLoopbackUrl(envUrl, "TASK_BOARD_URL");
+    } catch {
+      return null;
+    }
     return { baseUrl: envUrl, token: envToken };
   }
   const info = readRuntimeInfo(process.env.DSH_HOME);
   if (!info) return null;
-  return {
-    baseUrl: resolveBaseUrlFromRuntime(info),
-    token: info.agentToken
-  };
+  try {
+    return {
+      baseUrl: resolveBaseUrlFromRuntime(info),
+      token: info.agentToken
+    };
+  } catch {
+    return null;
+  }
 }
 function requestJson(endpoint, method, subPath, body, timeoutMs = 15e3) {
-  return new Promise((resolve, reject) => {
-    const fullUrl = new URL(`${endpoint.baseUrl}${subPath}`);
+  return new Promise((resolve2, reject) => {
+    let fullUrl;
+    try {
+      fullUrl = assertLoopbackUrl(`${endpoint.baseUrl}${subPath}`, "TASK_BOARD_URL");
+    } catch (err) {
+      reject(err);
+      return;
+    }
     const payload = body !== void 0 ? JSON.stringify(body) : void 0;
     const req = http.request(
       {
@@ -82,14 +158,26 @@ function requestJson(endpoint, method, subPath, body, timeoutMs = 15e3) {
       },
       (res) => {
         const chunks = [];
-        res.on("data", (c) => chunks.push(c));
+        let totalBytes = 0;
+        let overflowed = false;
+        res.on("data", (c) => {
+          totalBytes += c.byteLength;
+          if (totalBytes > MAX_RESPONSE_BYTES) {
+            overflowed = true;
+            res.destroy();
+            req.destroy(new Error(`Task board response exceeded ${MAX_RESPONSE_BYTES} bytes`));
+            return;
+          }
+          chunks.push(c);
+        });
         res.on("end", () => {
+          if (overflowed) return;
           const text = Buffer.concat(chunks).toString("utf8");
           try {
             const data = text ? JSON.parse(text) : {};
-            resolve({ status: res.statusCode ?? 0, data });
+            resolve2({ status: res.statusCode ?? 0, data });
           } catch {
-            resolve({ status: res.statusCode ?? 0, data: { ok: false, raw: text } });
+            resolve2({ status: res.statusCode ?? 0, data: { ok: false, raw: text } });
           }
         });
       }

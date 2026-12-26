@@ -2,6 +2,7 @@ import {
   loadNativeIroh,
   type IrohRelayMode,
   type NativeIrohTunnelClientInstance,
+  type NativePathInfo,
   type NativeTunnelClientEvent,
   type NativeTunnelClientInfo,
 } from './native-loader.js'
@@ -25,6 +26,8 @@ export interface IrohTunnelClientOptions {
   reconnectMaxDelayMs?: number
   maxReconnectAttempts?: number
   idleTimeoutMs?: number
+  maxConcurrentStreams?: number
+  stopOnForbidden?: boolean
 }
 
 export type IrohTunnelClientEventKind = 'connected' | 'reconnecting' | 'stopped' | 'error'
@@ -138,6 +141,8 @@ export class IrohTunnelClient {
         reconnectMaxDelayMs: this.options.reconnectMaxDelayMs,
         maxReconnectAttempts: this.options.maxReconnectAttempts,
         idleTimeoutMs: this.options.idleTimeoutMs,
+        maxConcurrentStreams: this.options.maxConcurrentStreams,
+        stopOnForbidden: this.options.stopOnForbidden,
       })
 
       native.setEventHandler((raw) => {
@@ -180,6 +185,17 @@ export class IrohTunnelClient {
   async isConnected(): Promise<boolean> {
     if (!this.native) return false
     return this.native.isConnected()
+  }
+
+  async getPathInfo(): Promise<NativePathInfo | undefined> {
+    if (!this.native?.getPathInfo) return undefined
+    const info = await this.native.getPathInfo()
+    return info ?? undefined
+  }
+
+  async networkChange(): Promise<void> {
+    if (!this.native?.networkChange) return
+    await this.native.networkChange()
   }
 
   async stop(): Promise<void> {

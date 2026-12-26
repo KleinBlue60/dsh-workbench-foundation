@@ -1,0 +1,29 @@
+#!/usr/bin/env sh
+set -eu
+
+msg_file="${1:-}"
+if [ -z "$msg_file" ] || [ ! -f "$msg_file" ]; then
+  echo "[commit-msg] Missing commit message file argument." >&2
+  exit 1
+fi
+
+# Strip comment lines and inspect subject (first non-empty line)
+cleaned=$(grep -Ev '^[[:space:]]*#' "$msg_file" || true)
+subject=$(printf '%s\n' "$cleaned" | awk 'NF { print; exit }')
+
+if [ -z "$subject" ]; then
+  echo "[commit-msg] Blocked: empty commit message." >&2
+  exit 1
+fi
+
+if ! printf '%s\n' "$subject" | grep -Eq '^(feat|fix|chore|docs|refactor|test|perf|ci|build|revert)(\([a-z0-9,._/-]+\))?!?: .+'; then
+  echo "[commit-msg] Blocked: subject must follow Conventional Commits:" >&2
+  echo "  ^(feat|fix|chore|docs|refactor|test|perf|ci|build|revert)(\\([a-z0-9,._/-]+\\))?!?: .+" >&2
+  echo "  Got: $subject" >&2
+  exit 1
+fi
+
+if printf '%s\n' "$cleaned" | grep -iEq '^[[:space:]]*co-authored-by:'; then
+  echo "[commit-msg] Blocked: Co-Authored-By trailers are forbidden in this repository." >&2
+  exit 1
+fi

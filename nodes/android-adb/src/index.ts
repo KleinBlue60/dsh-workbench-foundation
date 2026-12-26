@@ -1,3 +1,7 @@
 export * from './adb.js'
+export * from './adb-socket.js'
+export * from './screenshot.js'
+export * from './ui-tree.js'
+export * from './handlers-control.js'
 export * from './handlers.js'
 export * from './node.js'

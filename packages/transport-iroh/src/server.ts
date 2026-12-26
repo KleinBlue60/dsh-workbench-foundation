@@ -3,12 +3,15 @@ import {
   validateWireFrame,
   type TransportChannel,
   type TransportEndpoint,
+  type TransportSendOptions,
   type WireFrame,
 } from '@workbench/protocol'
 import {
   loadNativeIroh,
   type IrohRelayMode,
   type NativeIrohServerInstance,
+  type NativePathInfo,
+  type NativePendingPairing,
   type NativeServerEvent,
 } from './native-loader.js'
 import {
@@ -133,21 +136,32 @@ export class IrohServerTransportChannel implements TransportChannel {
     }
   }
 
-  async send(frame: WireFrame): Promise<void> {
+  async send(frame: WireFrame, opts?: TransportSendOptions): Promise<void> {
     if (this.closed || this.closing) {
       throw new Error('IrohServerTransportChannel is closed')
     }
     const payload = JSON.stringify(frame)
+    const priority = opts?.priority ?? 'control'
+    if (priority === 'telemetry') {
+      await this.native.sendFrame(this.connId, payload, 'telemetry')
+      return
+    }
     const run = this.sendChain
       .catch(() => {})
       .then(async () => {
-        await this.native.sendFrame(this.connId, payload)
+        await this.native.sendFrame(this.connId, payload, 'control')
         if (frame.type === 'hello:ack' && frame.ok === true) {
           this.handshakeCompleted = true
         }
       })
     this.sendChain = run.catch(() => {})
     return run
+  }
+
+  async getPathInfo(): Promise<NativePathInfo | undefined> {
+    if (this.closed || !this.native.getConnectionPathInfo) return undefined
+    const info = await this.native.getConnectionPathInfo(this.connId)
+    return info ?? undefined
   }
 
   onFrame(handler: (frame: WireFrame) => void): () => void {
@@ -317,6 +331,28 @@ export class IrohServerEndpoint implements TransportEndpoint {
   async listAllowedPeers(): Promise<string[]> {
     if (!this.native) throw new Error('IrohServerEndpoint is not started')
     return this.native.listAllowedPeers()
+  }
+
+  async openPairingWindow(token: string, ttlMs = 60_000): Promise<string> {
+    if (!this.native?.openPairingWindow) {
+      throw new Error('IrohServerEndpoint is not started or pairing window unavailable')
+    }
+    return this.native.openPairingWindow(token, ttlMs)
+  }
+
+  closePairingWindow(): void {
+    this.native?.closePairingWindow?.()
+  }
+
+  listPendingPairings(): NativePendingPairing[] {
+    if (!this.native?.listPendingPairings) return []
+    return this.native.listPendingPairings()
+  }
+
+  async getConnectionPathInfo(connId: number): Promise<NativePathInfo | undefined> {
+    if (!this.native?.getConnectionPathInfo) return undefined
+    const info = await this.native.getConnectionPathInfo(connId)
+    return info ?? undefined
   }
 
   async setPeerTunnelTarget(endpointId: string, targetPort: number): Promise<void> {

@@ -4,9 +4,11 @@ on:
   push:
     branches:
       - main
+      - 'feat/**'
   pull_request:
     branches:
       - main
+  merge_group:
   workflow_dispatch:
 
 concurrency:
@@ -18,8 +20,9 @@ permissions:
 
 jobs:
   verify:
-    name: Build, Arch Check, Typecheck & Test
+    name: Build, Arch Check, Typecheck, Bundles, Bench & Test (Linux)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     env:
       WORKBENCH_SKIP_NATIVE_REBUILD: "1"
 
@@ -38,6 +41,11 @@ jobs:
           node-version: 22
           cache: pnpm
 
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
@@ -45,13 +53,19 @@ jobs:
         uses: actions/cache@v4
         with:
           path: packages/transport-iroh/dist/workbench-transport-iroh.linux-x64.node
-          key: iroh-native-linux-x64-${{ hashFiles('packages/transport-iroh/native/Cargo.toml', 'packages/transport-iroh/native/Cargo.lock', 'packages/transport-iroh/native/src/**') }}
+          key: iroh-native-${{ runner.os }}-x64-${{ hashFiles('packages/transport-iroh/Cargo.toml', 'packages/transport-iroh/Cargo.lock', 'packages/transport-iroh/core/**', 'packages/transport-iroh/native/Cargo.toml', 'packages/transport-iroh/native/src/**') }}
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Rust core unit & async tests (workbench-iroh-core)
+        run: cargo test --manifest-path packages/transport-iroh/Cargo.toml -p workbench-iroh-core
+
       - name: Build workspace
         run: pnpm run build
+
+      - name: Bundle freshness gate
+        run: pnpm run check:bundles
 
       - name: Architecture & boundary gate
         run: pnpm run check:arch
@@ -59,5 +73,72 @@ jobs:
       - name: Typecheck
         run: pnpm run typecheck
 
+      - name: Python asyncio SDK tests
+        run: pnpm run test:py
+
       - name: Test suite
         run: pnpm run test
+
+      - name: R0 performance gate
+        run: node scripts/bench/run-perf-gate.mjs --suite=r0 --json
+
+      - name: Isolated shadow DSH E2E gate
+        run: node scripts/e2e/shadow-dsh-e2e.mjs
+
+  verify-windows:
+    name: Fast Arch, Typecheck & Scripts/Contracts Gate (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      WORKBENCH_SKIP_NATIVE_REBUILD: "1"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Emit workspace TypeScript declarations (no native rebuild)
+        shell: pwsh
+        run: |
+          pnpm --filter @workbench/protocol build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm --filter @workbench/node-sdk build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm --filter @workbench/transport-iroh exec tsc -p tsconfig.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm --filter @workbench/node-android-adb build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm --filter @workbench/node-wifi-robot-arm build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm --filter @workbench/dsh-cua-mobile-view build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Architecture & boundary gate
+        run: pnpm run check:arch
+
+      - name: Typecheck
+        run: pnpm run typecheck
+
+      - name: Python asyncio SDK tests
+        run: pnpm run test:py
+
+      - name: Scripts & frozen contract tests
+        run: pnpm vitest run scripts/test tests/contracts

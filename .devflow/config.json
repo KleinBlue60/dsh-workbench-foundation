@@ -126,8 +126,8 @@
     },
     {
       "id": "dsh-task-board-boundary",
-      "description": "plugins/dsh-task-board 遵守 DSH 0.3.x 插件红线，严禁引入未稳定内部包或冲突前端/服务器框架",
-      "from": "plugins/dsh-task-board/src/**",
+      "description": "plugins/* 遵守 DSH 0.3.x/0.4.x 插件红线，严禁引入未稳定内部包或冲突前端/服务器框架",
+      "from": "plugins/*/src/**",
       "forbidImports": [
         "vue",
         "vue-router",

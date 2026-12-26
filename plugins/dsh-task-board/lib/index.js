@@ -2,38 +2,761 @@ import { createRequire as __dshCreateRequire } from 'node:module';
 const require = __dshCreateRequire(import.meta.url);
 
 // src/index.ts
-import { homedir as homedir6 } from "node:os";
-import { join as join10 } from "node:path";
+import http2 from "node:http";
+import { homedir as homedir10 } from "node:os";
+import { join as join14 } from "node:path";
 
 // src/agent-bridge-auth.ts
 import { timingSafeEqual, randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import {
+  closeSync,
+  constants as fsConstants,
+  existsSync,
+  mkdirSync as mkdirSync2,
+  openSync,
+  readFileSync,
+  renameSync,
+  unlinkSync as unlinkSync2,
+  writeFileSync
+} from "node:fs";
+import { homedir as homedir2 } from "node:os";
+import { dirname as dirname2, join as join2 } from "node:path";
+
+// src/schema.ts
+import { execFileSync } from "node:child_process";
+import { chmodSync, mkdirSync, readdirSync, statSync, unlinkSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+
+// src/types.ts
+var NODE_CONN_STATES = [
+  "active_online",
+  "standby_wakeable",
+  "offline_pending",
+  "error",
+  "unavailable"
+];
+var HARNESS_NODE_KINDS = ["dsh_local", "external_agent"];
+function isHarnessNodeKind(value) {
+  return typeof value === "string" && HARNESS_NODE_KINDS.includes(value);
+}
+var TASK_STAGES = [
+  "confirm",
+  "queued",
+  "developing",
+  "verifying",
+  "testing",
+  "pr_open",
+  "done",
+  "cancelled"
+];
+var TERMINAL_TASK_STAGES = /* @__PURE__ */ new Set([
+  "done",
+  "cancelled"
+]);
+var TASK_MESSAGE_SENDER_KINDS = [
+  "human",
+  "ai",
+  "system"
+];
+function isTaskMessageSenderKind(value) {
+  return typeof value === "string" && TASK_MESSAGE_SENDER_KINDS.includes(value);
+}
+var TASK_RUN_ROLES = ["research", "implement", "review"];
+var COMPLETE_RUN_OUTCOMES = ["accepted", "failed"];
+function isTaskRunRole(value) {
+  return typeof value === "string" && TASK_RUN_ROLES.includes(value);
+}
+function isCompleteRunOutcome(value) {
+  return typeof value === "string" && COMPLETE_RUN_OUTCOMES.includes(value);
+}
+var BoardDomainError = class extends Error {
+  code;
+  httpStatus;
+  details;
+  constructor(code, message, httpStatus = 400, details) {
+    super(message);
+    this.name = "BoardDomainError";
+    this.code = code;
+    this.httpStatus = httpStatus;
+    this.details = details;
+  }
+};
+
+// src/schema.ts
+var CURRENT_SCHEMA_VERSION = 5;
+var MAX_RETAINED_BACKUPS = 5;
+var cachedWinSid;
+function resolveWindowsUserSid() {
+  if (process.platform !== "win32") return null;
+  if (cachedWinSid !== void 0) return cachedWinSid;
+  try {
+    const out = execFileSync("whoami", ["/user", "/fo", "csv", "/nh"], {
+      encoding: "utf8",
+      windowsHide: true,
+      timeout: 5e3,
+      stdio: ["ignore", "pipe", "ignore"]
+    }).trim();
+    const match = /"(S-\d-\d+(?:-\d+)+)"/.exec(out) ?? /(S-\d-\d+(?:-\d+)+)/.exec(out);
+    cachedWinSid = match?.[1] ?? null;
+  } catch {
+    cachedWinSid = null;
+  }
+  return cachedWinSid;
+}
+function applyOwnerOnlyAcl(targetPath, isDirectory) {
+  if (process.platform === "win32") {
+    const sid = resolveWindowsUserSid();
+    if (!sid) return;
+    const grant = isDirectory ? `*${sid}:(OI)(CI)(F)` : `*${sid}:(F)`;
+    try {
+      execFileSync("icacls", [targetPath, "/inheritance:r", "/grant:r", grant], {
+        windowsHide: true,
+        timeout: 5e3,
+        stdio: ["ignore", "ignore", "ignore"]
+      });
+    } catch {
+    }
+    return;
+  }
+  try {
+    chmodSync(targetPath, isDirectory ? 448 : 384);
+  } catch {
+  }
+}
+function resolveDefaultDbPath(dshHome) {
+  const baseHome = dshHome?.trim() || process.env.DSH_HOME?.trim() || join(homedir(), ".dsh");
+  return resolve(baseHome, "task-board", "board.sqlite");
+}
+function ensureParentDir(dbPath) {
+  if (dbPath === ":memory:") return;
+  mkdirSync(dirname(dbPath), { recursive: true });
+}
+var MIGRATION_V1_SQL = `
+CREATE TABLE IF NOT EXISTS schema_migrations (
+  version INTEGER PRIMARY KEY,
+  applied_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS harness_nodes (
+  id TEXT PRIMARY KEY,
+  display_name TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  conn_state TEXT NOT NULL,
+  load_state TEXT NOT NULL DEFAULT 'idle',
+  declared_capabilities_json TEXT NOT NULL DEFAULT '[]',
+  verified_capabilities_json TEXT NOT NULL DEFAULT '[]',
+  max_concurrency INTEGER NOT NULL DEFAULT 1,
+  error_reason TEXT,
+  last_heartbeat_at INTEGER,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS projects (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  root_path TEXT NOT NULL UNIQUE,
+  is_git_repo INTEGER NOT NULL DEFAULT 1,
+  default_branch TEXT,
+  status TEXT NOT NULL DEFAULT 'active',
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS tasks (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  title TEXT NOT NULL,
+  summary TEXT NOT NULL DEFAULT '',
+  stage TEXT NOT NULL DEFAULT 'confirm',
+  spec_version INTEGER NOT NULL DEFAULT 0,
+  locked_spec_text TEXT,
+  locked_spec_hash TEXT,
+  paused INTEGER NOT NULL DEFAULT 0,
+  paused_at INTEGER,
+  stopped_reason TEXT,
+  stopped_node_id TEXT,
+  claimed_by_node_id TEXT,
+  assigned_node_id TEXT,
+  reviewer_node_id TEXT,
+  device_test_target TEXT NOT NULL DEFAULT 'both',
+  must_preserve_item_ids_json TEXT NOT NULL DEFAULT '[]',
+  acceptance_items_json TEXT NOT NULL DEFAULT '[]',
+  rework_count INTEGER NOT NULL DEFAULT 0,
+  same_root_cause_streak INTEGER NOT NULL DEFAULT 0,
+  last_failure_fingerprint TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  FOREIGN KEY (project_id) REFERENCES projects(id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_tasks_project_stage ON tasks(project_id, stage);
+CREATE INDEX IF NOT EXISTS idx_tasks_updated_at ON tasks(updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS task_messages (
+  id TEXT PRIMARY KEY,
+  task_id TEXT NOT NULL,
+  spec_version INTEGER NOT NULL,
+  sender_kind TEXT NOT NULL,
+  sender_id TEXT NOT NULL,
+  sender_session_id TEXT,
+  target_recipients_json TEXT NOT NULL DEFAULT '[]',
+  reply_to_message_id TEXT,
+  content TEXT NOT NULL,
+  attachments_json TEXT NOT NULL DEFAULT '[]',
+  created_at INTEGER NOT NULL,
+  FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_task_messages_task_created ON task_messages(task_id, created_at ASC);
+
+CREATE TABLE IF NOT EXISTS task_runs (
+  id TEXT PRIMARY KEY,
+  task_id TEXT NOT NULL,
+  spec_version INTEGER NOT NULL,
+  role TEXT NOT NULL,
+  node_id TEXT NOT NULL,
+  session_id TEXT NOT NULL,
+  status TEXT NOT NULL,
+  summary TEXT,
+  artifact_hash TEXT,
+  created_at INTEGER NOT NULL,
+  finished_at INTEGER,
+  FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_task_runs_task_spec ON task_runs(task_id, spec_version);
+
+CREATE TABLE IF NOT EXISTS preview_registrations (
+  id TEXT PRIMARY KEY,
+  task_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  cap_token_hash TEXT NOT NULL,
+  port INTEGER,
+  pid INTEGER,
+  process_started_at INTEGER,
+  round INTEGER NOT NULL DEFAULT 1,
+  artifact_hash TEXT,
+  status TEXT NOT NULL DEFAULT 'active',
+  last_accessed_at INTEGER NOT NULL,
+  created_at INTEGER NOT NULL,
+  FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_previews_task_status ON preview_registrations(task_id, status);
+
+CREATE TABLE IF NOT EXISTS memory_outbox (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  task_id TEXT NOT NULL,
+  spec_version INTEGER NOT NULL,
+  kind TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending',
+  attempts INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  sent_at INTEGER,
+  FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_memory_outbox_status ON memory_outbox(status, id ASC);
+
+CREATE TABLE IF NOT EXISTS board_events (
+  event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+  type TEXT NOT NULL,
+  project_id TEXT,
+  task_id TEXT,
+  spec_version INTEGER,
+  payload_json TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_board_events_task ON board_events(task_id, event_id ASC);
+CREATE INDEX IF NOT EXISTS idx_board_events_project ON board_events(project_id, event_id ASC);
+`;
+var MIGRATION_V2_SUBSTEPS_SQL = `
+CREATE TABLE IF NOT EXISTS task_substeps (
+  id TEXT PRIMARY KEY,
+  task_id TEXT NOT NULL,
+  parent_substep_id TEXT,
+  title TEXT NOT NULL,
+  mode TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  allowed_paths_json TEXT NOT NULL DEFAULT '[]',
+  status TEXT NOT NULL DEFAULT 'pending',
+  worktree_path TEXT,
+  branch_name TEXT,
+  base_head_sha TEXT,
+  verified_at_head_sha TEXT,
+  stale INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_task_substeps_task ON task_substeps(task_id, created_at ASC);
+`;
+var MIGRATION_V3_SLICE3_SQL = `
+CREATE TABLE IF NOT EXISTS pending_cleanups (
+  id TEXT PRIMARY KEY,
+  task_id TEXT NOT NULL,
+  project_id TEXT NOT NULL,
+  project_root TEXT NOT NULL,
+  worktree_path TEXT NOT NULL,
+  reason TEXT NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_pending_cleanups_task ON pending_cleanups(task_id, updated_at ASC);
+
+CREATE TABLE IF NOT EXISTS repo_merge_locks (
+  repo_key TEXT PRIMARY KEY,
+  task_id TEXT NOT NULL,
+  holder_id TEXT NOT NULL,
+  acquired_at INTEGER NOT NULL
+);
+`;
+var MIGRATION_V4_WORKTREES_SQL = `
+CREATE TABLE IF NOT EXISTS task_worktrees (
+  task_id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  worktree_path TEXT NOT NULL,
+  branch_name TEXT NOT NULL,
+  base_head_sha TEXT NOT NULL,
+  last_artifact_hash TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
+);
+`;
+var MIGRATION_V5_INDEXES_AND_TABLES_SQL = `
+UPDATE memory_outbox SET next_retry_at = 0 WHERE next_retry_at IS NULL;
+
+CREATE INDEX IF NOT EXISTS idx_harness_nodes_kind_id
+  ON harness_nodes(kind ASC, id ASC);
+CREATE INDEX IF NOT EXISTS idx_harness_nodes_heartbeat
+  ON harness_nodes(conn_state, last_heartbeat_at)
+  WHERE conn_state IN ('active_online', 'standby_wakeable');
+CREATE INDEX IF NOT EXISTS idx_projects_updated_id
+  ON projects(updated_at DESC, id ASC);
+CREATE INDEX IF NOT EXISTS idx_tasks_updated_id
+  ON tasks(updated_at DESC, id ASC);
+CREATE INDEX IF NOT EXISTS idx_tasks_stage_updated
+  ON tasks(stage, updated_at DESC, id ASC);
+CREATE INDEX IF NOT EXISTS idx_tasks_project_updated
+  ON tasks(project_id, updated_at DESC, id ASC);
+CREATE INDEX IF NOT EXISTS idx_tasks_project_stage_updated
+  ON tasks(project_id, stage, updated_at DESC, id ASC);
+CREATE INDEX IF NOT EXISTS idx_tasks_active_claimed
+  ON tasks(claimed_by_node_id, stage, id)
+  WHERE stopped_reason IS NULL AND stage IN ('developing', 'verifying');
+CREATE INDEX IF NOT EXISTS idx_task_messages_task_created_id
+  ON task_messages(task_id, created_at ASC, id ASC);
+CREATE INDEX IF NOT EXISTS idx_task_runs_task_created
+  ON task_runs(task_id, created_at ASC, id ASC);
+CREATE INDEX IF NOT EXISTS idx_task_runs_running
+  ON task_runs(task_id, spec_version, id)
+  WHERE status = 'running';
+CREATE INDEX IF NOT EXISTS idx_previews_cap_token_hash
+  ON preview_registrations(cap_token_hash);
+CREATE INDEX IF NOT EXISTS idx_previews_created_id
+  ON preview_registrations(created_at DESC, id ASC);
+CREATE INDEX IF NOT EXISTS idx_previews_task_created_id
+  ON preview_registrations(task_id, created_at DESC, id ASC);
+CREATE INDEX IF NOT EXISTS idx_previews_active_lru
+  ON preview_registrations(status, last_accessed_at ASC, created_at ASC)
+  WHERE status = 'active';
+CREATE INDEX IF NOT EXISTS idx_memory_outbox_status_due
+  ON memory_outbox(status, next_retry_at ASC, id ASC);
+CREATE INDEX IF NOT EXISTS idx_memory_outbox_status_sent
+  ON memory_outbox(status, sent_at ASC);
+CREATE INDEX IF NOT EXISTS idx_board_events_type_id
+  ON board_events(type, event_id DESC);
+CREATE INDEX IF NOT EXISTS idx_board_events_created_id
+  ON board_events(created_at ASC, event_id ASC);
+
+CREATE TABLE IF NOT EXISTS task_attachments (
+  id TEXT PRIMARY KEY,
+  task_id TEXT NOT NULL,
+  message_id TEXT,
+  original_name TEXT NOT NULL,
+  stored_rel_path TEXT NOT NULL UNIQUE,
+  thumb_rel_path TEXT,
+  mime_type TEXT NOT NULL,
+  size_bytes INTEGER NOT NULL,
+  width INTEGER,
+  height INTEGER,
+  sha256 TEXT NOT NULL,
+  state TEXT NOT NULL DEFAULT 'staged' CHECK (state IN ('staged', 'linked', 'deleted')),
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER,
+  FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_task_attachments_task_created
+  ON task_attachments(task_id, created_at ASC, id ASC);
+CREATE INDEX IF NOT EXISTS idx_task_attachments_sha256
+  ON task_attachments(sha256);
+CREATE INDEX IF NOT EXISTS idx_task_attachments_staged_exp
+  ON task_attachments(expires_at ASC)
+  WHERE state = 'staged';
+
+CREATE TABLE IF NOT EXISTS approvals (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  request_key TEXT NOT NULL UNIQUE,
+  tenant_id TEXT NOT NULL DEFAULT 'default',
+  task_id TEXT,
+  spec_version INTEGER NOT NULL DEFAULT 0,
+  policy_version INTEGER NOT NULL DEFAULT 1,
+  node_id TEXT NOT NULL,
+  method TEXT NOT NULL,
+  side_effects TEXT NOT NULL CHECK (side_effects IN ('write', 'physical')),
+  params_sha256 TEXT NOT NULL,
+  params_summary_json TEXT NOT NULL,
+  requester_principal TEXT NOT NULL,
+  state TEXT NOT NULL DEFAULT 'pending' CHECK (
+    state IN ('pending', 'approved', 'denied', 'expired', 'superseded', 'executing', 'executed', 'failed', 'uncertain')
+  ),
+  decision_actor TEXT,
+  decision_reason TEXT,
+  created_at_ms INTEGER NOT NULL,
+  expires_at_ms INTEGER NOT NULL,
+  decided_at_ms INTEGER,
+  executed_at_ms INTEGER,
+  execution_error TEXT,
+  manifest_fingerprint TEXT
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_approvals_pending_expiry
+  ON approvals(expires_at_ms ASC, id ASC)
+  WHERE state = 'pending';
+CREATE INDEX IF NOT EXISTS idx_approvals_task_spec
+  ON approvals(task_id, spec_version, state)
+  WHERE task_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_approvals_node_state
+  ON approvals(tenant_id, node_id, state);
+CREATE INDEX IF NOT EXISTS idx_approvals_executing
+  ON approvals(id)
+  WHERE state = 'executing';
+
+CREATE TABLE IF NOT EXISTS estop_latches (
+  scope_key TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL DEFAULT 'default',
+  node_id TEXT,
+  latched INTEGER NOT NULL DEFAULT 1 CHECK (latched IN (0, 1)),
+  reason TEXT NOT NULL,
+  latched_by TEXT NOT NULL,
+  latched_at_ms INTEGER NOT NULL,
+  reset_by TEXT,
+  reset_at_ms INTEGER
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_estop_latches_active
+  ON estop_latches(latched, scope_key);
+
+CREATE TABLE IF NOT EXISTS task_substep_deps (
+  substep_id TEXT NOT NULL,
+  depends_on_substep_id TEXT NOT NULL,
+  PRIMARY KEY (substep_id, depends_on_substep_id),
+  FOREIGN KEY (substep_id) REFERENCES task_substeps(id) ON DELETE CASCADE,
+  FOREIGN KEY (depends_on_substep_id) REFERENCES task_substeps(id) ON DELETE CASCADE
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_task_substep_deps_dep
+  ON task_substep_deps(depends_on_substep_id);
+
+CREATE TABLE IF NOT EXISTS merge_queue (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  repo_key TEXT NOT NULL,
+  task_id TEXT NOT NULL UNIQUE,
+  branch_name TEXT NOT NULL,
+  base_branch TEXT NOT NULL,
+  priority INTEGER NOT NULL DEFAULT 0,
+  state TEXT NOT NULL DEFAULT 'queued' CHECK (state IN ('queued', 'running', 'merged', 'failed', 'cancelled')),
+  attempts INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_merge_queue_repo_state
+  ON merge_queue(repo_key, state, priority DESC, id ASC);
+
+CREATE TABLE IF NOT EXISTS delivery_signoffs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  task_id TEXT NOT NULL,
+  spec_version INTEGER NOT NULL,
+  bundle_root_sha256 TEXT NOT NULL,
+  verdict TEXT NOT NULL CHECK (verdict IN ('approved', 'rejected')),
+  actor TEXT NOT NULL,
+  device TEXT,
+  viewport TEXT,
+  notes TEXT,
+  signed_at INTEGER NOT NULL,
+  FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_delivery_signoffs_task_spec
+  ON delivery_signoffs(task_id, spec_version, signed_at DESC);
+`;
+function hasTable(db, table) {
+  const row = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?;").get(table);
+  return Boolean(row);
+}
+function hasColumn(db, table, column) {
+  const rows = db.prepare(`PRAGMA table_info(${table});`).all();
+  return rows.some((r) => String(r.name) === column);
+}
+function addColumnIfMissing(db, table, column, ddl) {
+  if (!hasColumn(db, table, column)) {
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${ddl};`);
+  }
+}
+function applyMigrationV1(db) {
+  db.exec(MIGRATION_V1_SQL);
+}
+function applyMigrationV2(db) {
+  db.exec(MIGRATION_V2_SUBSTEPS_SQL);
+  addColumnIfMissing(db, "tasks", "fingerprint_history_json", "fingerprint_history_json TEXT NOT NULL DEFAULT '[]'");
+  addColumnIfMissing(db, "tasks", "circuit_breaker_reason", "circuit_breaker_reason TEXT");
+  addColumnIfMissing(db, "tasks", "stopped_head_sha", "stopped_head_sha TEXT");
+  addColumnIfMissing(db, "memory_outbox", "last_error", "last_error TEXT");
+  addColumnIfMissing(db, "memory_outbox", "next_retry_at", "next_retry_at INTEGER");
+  addColumnIfMissing(db, "memory_outbox", "archive_ref", "archive_ref TEXT");
+}
+function applyMigrationV3(db) {
+  addColumnIfMissing(db, "preview_registrations", "spec_version", "spec_version INTEGER NOT NULL DEFAULT 0");
+  addColumnIfMissing(db, "preview_registrations", "worktree_path", "worktree_path TEXT");
+  addColumnIfMissing(db, "preview_registrations", "static_dir", "static_dir TEXT");
+  addColumnIfMissing(db, "preview_registrations", "doc_root", "doc_root TEXT");
+  addColumnIfMissing(db, "preview_registrations", "shadow_dsh_home", "shadow_dsh_home TEXT");
+  addColumnIfMissing(db, "preview_registrations", "runner_schema_json", "runner_schema_json TEXT");
+  addColumnIfMissing(
+    db,
+    "preview_registrations",
+    "device_test_target",
+    "device_test_target TEXT NOT NULL DEFAULT 'both'"
+  );
+  addColumnIfMissing(db, "preview_registrations", "metadata_json", "metadata_json TEXT NOT NULL DEFAULT '{}'");
+  addColumnIfMissing(db, "preview_registrations", "stopped_at", "stopped_at INTEGER");
+  db.exec(MIGRATION_V3_SLICE3_SQL);
+}
+function applyMigrationV4(db) {
+  db.exec(MIGRATION_V4_WORKTREES_SQL);
+}
+function applyMigrationV5(db) {
+  addColumnIfMissing(db, "repo_merge_locks", "holder_pid", "holder_pid INTEGER");
+  addColumnIfMissing(db, "repo_merge_locks", "lease_expires_at", "lease_expires_at INTEGER NOT NULL DEFAULT 0");
+  db.exec(MIGRATION_V5_INDEXES_AND_TABLES_SQL);
+  addColumnIfMissing(db, "approvals", "manifest_fingerprint", "manifest_fingerprint TEXT");
+}
+var MIGRATIONS = [
+  { version: 1, apply: applyMigrationV1 },
+  { version: 2, apply: applyMigrationV2 },
+  { version: 3, apply: applyMigrationV3 },
+  { version: 4, apply: applyMigrationV4 },
+  { version: 5, apply: applyMigrationV5 }
+];
+function formatBackupTimestamp(nowMs) {
+  const iso = new Date(nowMs).toISOString();
+  return iso.replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z");
+}
+function pruneOldBackups(backupsDir, keepCount = MAX_RETAINED_BACKUPS) {
+  try {
+    const entries = readdirSync(backupsDir).filter((name2) => /^board\.sqlite\.v\d+\..+\.bak$/.test(name2)).map((name2) => {
+      const full = join(backupsDir, name2);
+      const mtimeMs = (() => {
+        try {
+          return statSync(full).mtimeMs;
+        } catch {
+          return 0;
+        }
+      })();
+      return { name: name2, full, mtimeMs };
+    }).sort((a, b) => b.mtimeMs - a.mtimeMs || b.name.localeCompare(a.name));
+    for (const stale of entries.slice(keepCount)) {
+      try {
+        unlinkSync(stale.full);
+      } catch {
+      }
+    }
+  } catch {
+  }
+}
+function createPreMigrationBackup(db, dbPath, fromVersion) {
+  const qc = db.prepare("PRAGMA quick_check;").get();
+  const qcVal = String(qc?.quick_check ?? "").trim().toLowerCase();
+  if (qcVal !== "ok") {
+    throw new BoardDomainError(
+      "DB_INTEGRITY_FAILED",
+      `SQLite quick_check failed before migrating from v${fromVersion}: ${qcVal || "unknown"}`,
+      503,
+      { fromVersion, quickCheck: qcVal }
+    );
+  }
+  const backupsDir = join(dirname(dbPath), "backups");
+  mkdirSync(backupsDir, { recursive: true });
+  applyOwnerOnlyAcl(backupsDir, true);
+  const nowMs = Date.now();
+  const stamp = `${formatBackupTimestamp(nowMs)}-${nowMs % 1e3}`;
+  const backupPath = join(backupsDir, `board.sqlite.v${fromVersion}.${stamp}.bak`);
+  db.prepare("VACUUM INTO ?;").run(backupPath);
+  applyOwnerOnlyAcl(backupPath, false);
+  pruneOldBackups(backupsDir, MAX_RETAINED_BACKUPS);
+  return backupPath;
+}
+function initializeDatabase(db, isMemory, dbPath) {
+  db.exec("PRAGMA foreign_keys = ON;");
+  db.exec("PRAGMA busy_timeout = 5000;");
+  let journalMode = "memory";
+  if (!isMemory) {
+    const row = db.prepare("PRAGMA journal_mode = WAL;").get();
+    journalMode = String(row?.journal_mode ?? "unknown").toLowerCase();
+    db.exec("PRAGMA synchronous = FULL;");
+    db.exec("PRAGMA temp_store = MEMORY;");
+    db.exec("PRAGMA cache_size = -65536;");
+    db.exec(`PRAGMA mmap_size = ${process.platform === "win32" ? 0 : 268435456};`);
+    db.exec("PRAGMA wal_autocheckpoint = 1000;");
+    db.exec("PRAGMA journal_size_limit = 67108864;");
+  }
+  const migTable = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations';").get();
+  let maxVersion = 0;
+  if (migTable) {
+    const maxRow = db.prepare("SELECT COALESCE(MAX(version), 0) AS max_v FROM schema_migrations;").get();
+    maxVersion = Number(maxRow?.max_v ?? 0);
+  }
+  if (maxVersion > CURRENT_SCHEMA_VERSION) {
+    throw new BoardDomainError(
+      "SCHEMA_VERSION_UNSUPPORTED",
+      `Database schema v${maxVersion} is newer than supported v${CURRENT_SCHEMA_VERSION}; downgrade is forbidden`,
+      503,
+      { databaseVersion: maxVersion, supportedVersion: CURRENT_SCHEMA_VERSION }
+    );
+  }
+  let backupPath = null;
+  if (maxVersion > 0 && maxVersion < CURRENT_SCHEMA_VERSION && !isMemory && dbPath) {
+    backupPath = createPreMigrationBackup(db, dbPath, maxVersion);
+  }
+  for (const step of MIGRATIONS) {
+    if (step.version <= maxVersion) continue;
+    db.exec("BEGIN IMMEDIATE;");
+    try {
+      step.apply(db);
+      db.prepare("INSERT OR REPLACE INTO schema_migrations (version, applied_at) VALUES (?, ?);").run(
+        step.version,
+        Date.now()
+      );
+      db.exec("COMMIT;");
+    } catch (err) {
+      try {
+        db.exec("ROLLBACK;");
+      } catch {
+      }
+      throw new BoardDomainError(
+        "DB_MIGRATION_FAILED",
+        `SQLite schema migration to v${step.version} failed: ${err instanceof Error ? err.message : String(err)}`,
+        503,
+        { targetVersion: step.version, previousVersion: maxVersion }
+      );
+    }
+  }
+  if (hasTable(db, "approvals")) {
+    addColumnIfMissing(db, "approvals", "manifest_fingerprint", "manifest_fingerprint TEXT");
+  }
+  const fkViolations = db.prepare("PRAGMA foreign_key_check;").all();
+  if (fkViolations.length > 0) {
+    throw new BoardDomainError(
+      "DB_INTEGRITY_FAILED",
+      `SQLite foreign_key_check found ${fkViolations.length} violation(s) after initialization`,
+      503,
+      { violationCount: fkViolations.length }
+    );
+  }
+  return { journalMode, schemaVersion: CURRENT_SCHEMA_VERSION, backupPath };
+}
+
+// src/agent-bridge-auth.ts
 var AGENT_TOKEN_HEADER = "x-task-board-agent-token";
 function resolveRuntimeInfoPath(dshHome) {
-  const base = (dshHome ?? process.env.DSH_HOME ?? join(homedir(), ".dsh")).trim();
-  return join(base, "task-board", "runtime.json");
+  const base = (dshHome ?? process.env.DSH_HOME ?? join2(homedir2(), ".dsh")).trim();
+  return join2(base, "task-board", "runtime.json");
 }
 function createAgentToken() {
   return randomBytes(32).toString("base64url");
 }
+function isLoopbackHostname(rawHost) {
+  if (!rawHost) return false;
+  const clean = rawHost.trim().replace(/^\[|\]$/g, "").toLowerCase();
+  return clean === "127.0.0.1" || clean === "::1" || clean === "localhost" || clean === "::ffff:127.0.0.1";
+}
+function assertLoopbackUrl(rawUrl, label = "TASK_BOARD_URL") {
+  let parsed;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    throw new BoardDomainError("INVALID_INPUT", `${label} is not a valid URL`, 400);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new BoardDomainError(
+      "INVALID_INPUT",
+      `${label} must use http: or https: protocol`,
+      400
+    );
+  }
+  if (!isLoopbackHostname(parsed.hostname)) {
+    throw new BoardDomainError(
+      "FORBIDDEN_NON_OWNER",
+      `${label} must target a loopback address (127.0.0.1 / ::1 / localhost)`,
+      403
+    );
+  }
+  return parsed;
+}
+function isAgentTokenRouteAllowed(method, subPath) {
+  const m = method.toUpperCase();
+  const p = subPath || "/";
+  if (m === "GET") {
+    if (p === "/health" || p === "/nodes" || p === "/projects" || p === "/tasks" || p === "/events/wait" || p === "/events/poll" || p === "/pool/summary") {
+      return true;
+    }
+    if (/^\/tasks\/[^/]+$/.test(p)) return true;
+    if (/^\/tasks\/[^/]+\/(?:substeps|evidence)$/.test(p)) return true;
+    return false;
+  }
+  if (m === "POST") {
+    if (p === "/nodes") return true;
+    if (/^\/nodes\/[^/]+\/heartbeat$/.test(p)) return true;
+    if (/^\/tasks\/[^/]+\/(?:messages|claim|runs)$/.test(p)) return true;
+    if (/^\/tasks\/[^/]+\/runs\/[^/]+\/complete$/.test(p)) return true;
+    return false;
+  }
+  return false;
+}
 function writeRuntimeInfo(info) {
   const filePath = resolveRuntimeInfoPath(info.dshHome);
-  const dir = dirname(filePath);
-  mkdirSync(dir, { recursive: true });
+  const dir = dirname2(filePath);
+  mkdirSync2(dir, { recursive: true });
   const serialized = JSON.stringify(info, null, 2);
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  writeFileSync(tmpPath, serialized, { encoding: "utf8", mode: 384 });
+  const tmpPath = `${filePath}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+  const fd = openSync(
+    tmpPath,
+    fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL,
+    384
+  );
+  try {
+    writeFileSync(fd, serialized, "utf8");
+  } finally {
+    closeSync(fd);
+  }
+  applyOwnerOnlyAcl(tmpPath, false);
   try {
     renameSync(tmpPath, filePath);
   } catch {
     writeFileSync(filePath, serialized, { encoding: "utf8", mode: 384 });
     try {
-      unlinkSync(tmpPath);
+      unlinkSync2(tmpPath);
     } catch {
     }
   }
+  applyOwnerOnlyAcl(filePath, false);
   return filePath;
 }
 function readRuntimeInfo(dshHome) {
@@ -54,7 +777,7 @@ function removeRuntimeInfoIfOwned(filePath, expectedPid, expectedToken) {
   try {
     const raw = JSON.parse(readFileSync(filePath, "utf8"));
     if (raw.pid === expectedPid && raw.agentToken === expectedToken) {
-      unlinkSync(filePath);
+      unlinkSync2(filePath);
     }
   } catch {
   }
@@ -68,9 +791,7 @@ function isSameMachineRequest(req) {
   if (typeof origin === "string" && origin.trim().length > 0) return false;
   if (Array.isArray(origin) && origin.length > 0) return false;
   const remote = req.socket?.remoteAddress;
-  const local = req.socket?.localAddress;
   if (isLoopbackAddr(remote)) return true;
-  if (remote && local && remote === local) return true;
   return false;
 }
 function readSingleHeader(req, lowerName) {
@@ -111,7 +832,29 @@ function createLocalAgentMiddleware(opts) {
         "Content-Type": "application/json; charset=utf-8",
         "Cache-Control": "no-store"
       });
-      res.end(JSON.stringify({ ok: false, error: "Forbidden (invalid local agent token)" }));
+      res.end(
+        JSON.stringify({
+          ok: false,
+          code: "FORBIDDEN_NON_OWNER",
+          error: "Forbidden (invalid local agent token)"
+        })
+      );
+      return;
+    }
+    const subPath = pathname.startsWith(prefix) ? pathname.slice(prefix.length) || "/" : pathname;
+    const method = (req.method ?? "GET").toUpperCase();
+    if (!isAgentTokenRouteAllowed(method, subPath)) {
+      res.writeHead(403, {
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": "no-store"
+      });
+      res.end(
+        JSON.stringify({
+          ok: false,
+          code: "FORBIDDEN_NON_OWNER",
+          error: `Local agent token is not permitted to invoke ${method} ${subPath}`
+        })
+      );
       return;
     }
     await opts.handler(req, res);
@@ -120,62 +863,22 @@ function createLocalAgentMiddleware(opts) {
 function resolveBaseUrlFromRuntime(info) {
   const host = info.host === "::" || info.host === "0.0.0.0" || !info.host ? "127.0.0.1" : info.host;
   const formattedHost = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
-  return `http://${formattedHost}:${info.port}${info.apiPrefix}`;
+  const url = `http://${formattedHost}:${info.port}${info.apiPrefix}`;
+  assertLoopbackUrl(url, "runtime.json");
+  return url;
 }
 
 // src/project-binder.ts
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync as execFileSync2 } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync as existsSync2, lstatSync, mkdirSync as mkdirSync2, readdirSync, readFileSync as readFileSync2, statSync } from "node:fs";
-import { join as join2, relative, resolve } from "node:path";
-
-// src/types.ts
-var NODE_CONN_STATES = [
-  "active_online",
-  "standby_wakeable",
-  "offline_pending",
-  "error",
-  "unavailable"
-];
-var TASK_STAGES = [
-  "confirm",
-  "queued",
-  "developing",
-  "verifying",
-  "testing",
-  "pr_open",
-  "done",
-  "cancelled"
-];
-var TERMINAL_TASK_STAGES = /* @__PURE__ */ new Set([
-  "done",
-  "cancelled"
-]);
-var TASK_RUN_ROLES = ["research", "implement", "review"];
-var COMPLETE_RUN_OUTCOMES = ["accepted", "failed"];
-function isTaskRunRole(value) {
-  return typeof value === "string" && TASK_RUN_ROLES.includes(value);
-}
-function isCompleteRunOutcome(value) {
-  return typeof value === "string" && COMPLETE_RUN_OUTCOMES.includes(value);
-}
-var BoardDomainError = class extends Error {
-  code;
-  httpStatus;
-  details;
-  constructor(code, message, httpStatus = 400, details) {
-    super(message);
-    this.name = "BoardDomainError";
-    this.code = code;
-    this.httpStatus = httpStatus;
-    this.details = details;
-  }
-};
-
-// src/project-binder.ts
+import { existsSync as existsSync2, lstatSync, mkdirSync as mkdirSync3, readdirSync as readdirSync2, readFileSync as readFileSync2, realpathSync, statSync as statSync2 } from "node:fs";
+import { homedir as homedir3 } from "node:os";
+import { dirname as dirname3, isAbsolute, join as join3, parse, relative, resolve as resolve2 } from "node:path";
+import { promisify } from "node:util";
+var execFileAsync = promisify(execFile);
 function runGit(cwd, args, maxBuffer = 16 * 1024 * 1024) {
   try {
-    const stdout = execFileSync("git", ["-c", "core.quotepath=false", ...args], {
+    const stdout = execFileSync2("git", ["-c", "core.quotepath=false", ...args], {
       cwd,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
@@ -193,6 +896,38 @@ function runGit(cwd, args, maxBuffer = 16 * 1024 * 1024) {
       status: typeof e.status === "number" ? e.status : 1
     };
   }
+}
+async function runGitAsync(cwd, args, maxBuffer = 16 * 1024 * 1024) {
+  try {
+    const { stdout } = await execFileAsync("git", ["-c", "core.quotepath=false", ...args], {
+      cwd,
+      encoding: "utf8",
+      windowsHide: true,
+      maxBuffer,
+      timeout: 3e4
+    });
+    return { ok: true, stdout: String(stdout ?? ""), stderr: "", status: 0 };
+  } catch (err) {
+    const e = err;
+    return {
+      ok: false,
+      stdout: typeof e.stdout === "string" ? e.stdout : e.stdout ? e.stdout.toString("utf8") : "",
+      stderr: typeof e.stderr === "string" ? e.stderr : e.stderr ? e.stderr.toString("utf8") : e.message ?? "git command failed",
+      status: typeof e.code === "number" ? e.code : 1
+    };
+  }
+}
+function assertValidGitRef(rawRef, label = "gitRef") {
+  const ref = rawRef.trim();
+  if (!ref || ref.startsWith("-") || ref.startsWith("/") || ref.endsWith("/") || ref.endsWith(".") || ref.endsWith(".lock") || ref.includes("..") || ref.includes("@{") || ref.includes("//") || /[\x00-\x1f\x7f\s\\?*\[\]]/.test(ref)) {
+    throw new BoardDomainError(
+      "GIT_INVALID_REF",
+      `Invalid Git ref for ${label}: "${rawRef}"`,
+      400,
+      { label }
+    );
+  }
+  return ref;
 }
 function parsePorcelainZ(raw) {
   if (!raw) return [];
@@ -218,8 +953,7 @@ function parsePorcelainZ(raw) {
   return entries;
 }
 function normalizeRepoRelPath(raw) {
-  const normalized = raw.replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+$/, "");
-  return normalized;
+  return raw.replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+$/, "");
 }
 function globSegmentToRegex(pattern) {
   const norm = normalizeRepoRelPath(pattern);
@@ -237,21 +971,71 @@ function matchesAllowedPattern(candidatePath, allowedPattern) {
   }
   return cand === pat || cand.startsWith(`${pat}/`);
 }
-function allowedPathsOverlap(aList, bList) {
-  const stripWildcard = (p) => {
-    const norm = normalizeRepoRelPath(p);
-    const wildcardIdx = norm.search(/[*?]/);
-    if (wildcardIdx === -1) return norm;
-    const prefix = norm.slice(0, wildcardIdx).replace(/\/+$/, "");
-    return prefix || "**";
+function splitGlobMeta(pattern) {
+  const norm = normalizeRepoRelPath(pattern);
+  const wildIdx = norm.search(/[*?]/);
+  if (wildIdx === -1) {
+    return { norm, hasWildcard: false, dirPrefix: norm, literalSuffix: "", endsWithWildcard: false };
+  }
+  const before = norm.slice(0, wildIdx);
+  const lastSlash = before.lastIndexOf("/");
+  const dirPrefix = lastSlash >= 0 ? before.slice(0, lastSlash) : "";
+  const lastWild = Math.max(norm.lastIndexOf("*"), norm.lastIndexOf("?"));
+  const literalSuffix = norm.slice(lastWild + 1);
+  return {
+    norm,
+    hasWildcard: true,
+    dirPrefix,
+    literalSuffix,
+    endsWithWildcard: lastWild === norm.length - 1
   };
+}
+function pathsContainOrEqual(a, b) {
+  if (!a || !b) return true;
+  return a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
+}
+function singlePatternsOverlap(rawA, rawB) {
+  const a = splitGlobMeta(rawA);
+  const b = splitGlobMeta(rawB);
+  if (!a.norm || !b.norm) return false;
+  if (a.norm === "**" || b.norm === "**" || a.norm === "." || b.norm === ".") return true;
+  if (!a.hasWildcard && !b.hasWildcard) {
+    return pathsContainOrEqual(a.norm, b.norm);
+  }
+  if (!a.hasWildcard && b.hasWildcard) {
+    if (matchesAllowedPattern(a.norm, b.norm)) return true;
+    if (b.dirPrefix && !pathsContainOrEqual(a.norm, b.dirPrefix)) return false;
+    if (!b.norm.includes("**") && b.dirPrefix && a.norm === b.dirPrefix) return true;
+    if (b.dirPrefix.startsWith(`${a.norm}/`)) return true;
+    return matchesAllowedPattern(`${a.norm}/__probe__`, b.norm);
+  }
+  if (a.hasWildcard && !b.hasWildcard) {
+    return singlePatternsOverlap(b.norm, a.norm);
+  }
+  if (a.dirPrefix && b.dirPrefix && !pathsContainOrEqual(a.dirPrefix, b.dirPrefix)) {
+    return false;
+  }
+  if (!a.endsWithWildcard && !b.endsWithWildcard && a.literalSuffix && b.literalSuffix && !a.literalSuffix.endsWith(b.literalSuffix) && !b.literalSuffix.endsWith(a.literalSuffix)) {
+    return false;
+  }
+  if (!a.norm.includes("**") && !b.norm.includes("**")) {
+    const aSegs = a.norm.split("/");
+    const bSegs = b.norm.split("/");
+    if (aSegs.length !== bSegs.length) return false;
+    for (let i = 0; i < aSegs.length; i += 1) {
+      const sa = aSegs[i];
+      const sb = bSegs[i];
+      if (!sa.includes("*") && !sa.includes("?") && !sb.includes("*") && !sb.includes("?") && sa !== sb) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+function allowedPathsOverlap(aList, bList) {
   for (const aRaw of aList) {
-    const a = stripWildcard(aRaw);
     for (const bRaw of bList) {
-      const b = stripWildcard(bRaw);
-      if (!a || !b) continue;
-      if (a === "**" || b === "**" || a === "." || b === ".") return true;
-      if (a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`)) return true;
+      if (singlePatternsOverlap(aRaw, bRaw)) return true;
     }
   }
   return false;
@@ -267,15 +1051,116 @@ function readGitHeadSha(repoRoot) {
   const sha = res.stdout.trim();
   return sha || null;
 }
-function probeProjectDirectory(rawRootPath, options = {}) {
-  const trimmed = rawRootPath.trim();
-  if (!trimmed) {
-    throw new BoardDomainError("INVALID_INPUT", "project.rootPath must be a non-empty string", 400);
+function normalizePathForCompare(p) {
+  const resolved = resolve2(p);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+function resolveCanonicalPath(targetPath) {
+  const abs = resolve2(targetPath);
+  const missing = [];
+  let cursor = abs;
+  while (!existsSync2(cursor)) {
+    const parent = dirname3(cursor);
+    if (parent === cursor) break;
+    missing.unshift(relative(parent, cursor));
+    cursor = parent;
   }
-  const absPath = resolve(trimmed);
+  let base = cursor;
+  if (existsSync2(cursor)) {
+    try {
+      base = realpathSync(cursor);
+    } catch {
+      base = cursor;
+    }
+  }
+  return missing.length > 0 ? resolve2(base, ...missing) : base;
+}
+function isEqualOrInside(candidate, root) {
+  const c = normalizePathForCompare(candidate);
+  const r = normalizePathForCompare(root);
+  if (c === r) return true;
+  const rel = relative(r, c);
+  return Boolean(rel) && rel !== "." && !rel.startsWith("..") && !isAbsolute(rel);
+}
+function getSensitiveSystemDirs(dshHome) {
+  const home = homedir3();
+  const dirs = [
+    join3(home, ".ssh"),
+    join3(home, ".gnupg"),
+    join3(home, ".aws"),
+    join3(home, ".kube"),
+    join3(home, ".docker"),
+    join3(home, ".dsh")
+  ];
+  const envDsh = (dshHome ?? process.env.DSH_HOME ?? "").trim();
+  if (envDsh) dirs.push(envDsh);
+  if (process.platform === "win32") {
+    const sysDrive = process.env.SystemDrive || "C:";
+    const winDir = process.env.SystemRoot || `${sysDrive}\\Windows`;
+    dirs.push(
+      winDir,
+      `${sysDrive}\\Program Files`,
+      `${sysDrive}\\Program Files (x86)`,
+      `${sysDrive}\\ProgramData`
+    );
+  } else {
+    dirs.push("/etc", "/proc", "/sys", "/dev", "/bin", "/sbin", "/usr/bin", "/usr/sbin", "/var/run", "/root");
+  }
+  return dirs.map(resolveCanonicalPath);
+}
+function assertWorkspacePathAllowed(rawRootPath, options = {}) {
+  const trimmed = rawRootPath.trim();
+  if (!trimmed || trimmed.includes("\0")) {
+    throw new BoardDomainError("INVALID_INPUT", "project.rootPath must be a valid non-empty string", 400);
+  }
+  const canonical = resolveCanonicalPath(trimmed);
+  const parsedRoot = parse(canonical).root;
+  if (normalizePathForCompare(canonical) === normalizePathForCompare(parsedRoot)) {
+    throw new BoardDomainError(
+      "WORKTREE_BOUNDARY_VIOLATION",
+      "Binding filesystem root directory is forbidden",
+      403
+    );
+  }
+  const canonicalHome = resolveCanonicalPath(homedir3());
+  if (normalizePathForCompare(canonical) === normalizePathForCompare(canonicalHome)) {
+    throw new BoardDomainError(
+      "WORKTREE_BOUNDARY_VIOLATION",
+      "Binding entire user home directory directly is forbidden",
+      403
+    );
+  }
+  for (const denied of getSensitiveSystemDirs(options.dshHome)) {
+    if (isEqualOrInside(canonical, denied)) {
+      throw new BoardDomainError(
+        "WORKTREE_BOUNDARY_VIOLATION",
+        "Project directory resides inside a restricted sensitive/system directory",
+        403
+      );
+    }
+  }
+  const configuredRoots = options.allowedWorkspaceRoots?.filter(Boolean);
+  if (configuredRoots && configuredRoots.length > 0) {
+    const canonicalRoots = configuredRoots.map(resolveCanonicalPath);
+    const allowed = canonicalRoots.some((root) => isEqualOrInside(canonical, root));
+    if (!allowed) {
+      throw new BoardDomainError(
+        "WORKTREE_BOUNDARY_VIOLATION",
+        "Project directory is outside configured allowedWorkspaceRoots",
+        403
+      );
+    }
+  }
+  return canonical;
+}
+function probeProjectDirectory(rawRootPath, options = {}) {
+  const absPath = assertWorkspacePathAllowed(rawRootPath, {
+    allowedWorkspaceRoots: options.allowedWorkspaceRoots,
+    dshHome: options.dshHome
+  });
   if (!existsSync2(absPath)) {
     if (options.createIfMissing) {
-      mkdirSync2(absPath, { recursive: true });
+      mkdirSync3(absPath, { recursive: true });
     } else {
       throw new BoardDomainError(
         "INVALID_INPUT",
@@ -284,15 +1169,16 @@ function probeProjectDirectory(rawRootPath, options = {}) {
       );
     }
   }
-  const st = statSync(absPath);
+  const realAbs = resolveCanonicalPath(absPath);
+  const st = statSync2(realAbs);
   if (!st.isDirectory()) {
-    throw new BoardDomainError("INVALID_INPUT", `Project path is not a directory: "${absPath}"`, 400);
+    throw new BoardDomainError("INVALID_INPUT", `Project path is not a directory: "${realAbs}"`, 400);
   }
-  const inside = runGit(absPath, ["rev-parse", "--is-inside-work-tree"]);
+  const inside = runGit(realAbs, ["rev-parse", "--is-inside-work-tree"]);
   const isGitRepo = inside.ok && inside.stdout.trim() === "true";
   if (!isGitRepo) {
     return {
-      rootPath: absPath,
+      rootPath: realAbs,
       exists: true,
       isGitRepo: false,
       gitTopLevel: null,
@@ -303,22 +1189,22 @@ function probeProjectDirectory(rawRootPath, options = {}) {
       isolationBanner: "\u65E0\u5206\u652F\u9694\u79BB \xB7 \u6587\u4EF6\u7EA7\u5FEB\u7167\u6BD4\u5BF9\uFF08\u975E Git \u76EE\u5F55\u5DF2\u5F3A\u5236\u7981\u7528\u5E76\u884C\u5199\u7801\u5B50\u6B65\u9AA4\uFF09"
     };
   }
-  const topRes = runGit(absPath, ["rev-parse", "--show-toplevel"]);
-  const gitTopLevel = topRes.ok && topRes.stdout.trim() ? resolve(topRes.stdout.trim()) : absPath;
-  const symBranch = runGit(absPath, ["symbolic-ref", "--short", "HEAD"]);
+  const topRes = runGit(realAbs, ["rev-parse", "--show-toplevel"]);
+  const gitTopLevel = topRes.ok && topRes.stdout.trim() ? resolve2(topRes.stdout.trim()) : realAbs;
+  const symBranch = runGit(realAbs, ["symbolic-ref", "--short", "HEAD"]);
   let defaultBranch = symBranch.ok ? symBranch.stdout.trim() || null : null;
   if (!defaultBranch) {
-    const abbrev = runGit(absPath, ["rev-parse", "--abbrev-ref", "HEAD"]);
+    const abbrev = runGit(realAbs, ["rev-parse", "--abbrev-ref", "HEAD"]);
     if (abbrev.ok) {
       const candidate = abbrev.stdout.trim();
       defaultBranch = candidate && candidate !== "HEAD" ? candidate : null;
     }
   }
-  const headSha = readGitHeadSha(absPath);
-  const dirtyCount = countDirtyEntries(absPath);
+  const headSha = readGitHeadSha(realAbs);
+  const dirtyCount = countDirtyEntries(realAbs);
   const isolationBanner = dirtyCount > 0 ? `Git \u4ED3\u5916 worktree \u9694\u79BB\uFF08\u6CE8\u610F\uFF1A\u65B0\u9694\u79BB\u526F\u672C\u672A\u5305\u542B\u4E3B\u5DE5\u4F5C\u533A ${dirtyCount} \u4E2A\u672A\u63D0\u4EA4\u6539\u52A8\uFF09` : "Git \u4ED3\u5916 worktree \u9694\u79BB\uFF08\u4E3B\u5DE5\u4F5C\u533A\u5E72\u51C0\uFF09";
   return {
-    rootPath: absPath,
+    rootPath: realAbs,
     exists: true,
     isGitRepo: true,
     gitTopLevel,
@@ -331,7 +1217,9 @@ function probeProjectDirectory(rawRootPath, options = {}) {
 }
 function bindProjectDirectory(store, input) {
   const probe = probeProjectDirectory(input.rootPath, {
-    createIfMissing: input.createIfMissing
+    createIfMissing: input.createIfMissing,
+    allowedWorkspaceRoots: input.allowedWorkspaceRoots,
+    dshHome: input.dshHome
   });
   const project = store.createProject({
     id: input.id,
@@ -354,16 +1242,16 @@ function assertSubstepAllowedForProject(project, mode, kind) {
 }
 var DEFAULT_SNAPSHOT_IGNORES = /* @__PURE__ */ new Set([".git", "node_modules", ".DS_Store"]);
 function captureDirectorySnapshot(rawRootPath, options = {}) {
-  const rootPath = resolve(rawRootPath);
+  const rootPath = resolve2(rawRootPath);
   const ignore = options.ignoreNames ?? DEFAULT_SNAPSHOT_IGNORES;
   const files = {};
   const walk = (dir) => {
-    const entries = readdirSync(dir, { withFileTypes: true }).sort(
+    const entries = readdirSync2(dir, { withFileTypes: true }).sort(
       (a, b) => a.name.localeCompare(b.name)
     );
     for (const ent of entries) {
       if (ignore.has(ent.name)) continue;
-      const fullPath = join2(dir, ent.name);
+      const fullPath = join3(dir, ent.name);
       const st = lstatSync(fullPath);
       if (st.isSymbolicLink()) continue;
       if (st.isDirectory()) {
@@ -620,10 +1508,6 @@ var DISPATCHABLE_CONN_STATES = /* @__PURE__ */ new Set([
   "active_online",
   "standby_wakeable"
 ]);
-var HEARTBEAT_MONITORED_STATES = /* @__PURE__ */ new Set([
-  "active_online",
-  "standby_wakeable"
-]);
 var HarnessPool = class {
   store;
   heartbeatTimeoutMs;
@@ -711,11 +1595,14 @@ var HarnessPool = class {
   sweepStaleHeartbeats(nowMs = this.nowFn()) {
     const timedOutNodeIds = [];
     const stoppedTaskIds = [];
+    const cutoff = nowMs - this.heartbeatTimeoutMs;
     const staleNodes = this.store.readControl((db) => {
-      const rows = db.prepare("SELECT * FROM harness_nodes;").all();
-      return rows.map(decodeNodeRow).filter(
-        (n) => HEARTBEAT_MONITORED_STATES.has(n.connState) && n.lastHeartbeatAt !== null && nowMs - n.lastHeartbeatAt > this.heartbeatTimeoutMs
-      );
+      const rows = db.prepare(
+        `SELECT * FROM harness_nodes
+           WHERE conn_state IN ('active_online', 'standby_wakeable')
+             AND last_heartbeat_at < ?;`
+      ).all(cutoff);
+      return rows.map(decodeNodeRow);
     });
     for (const node of staleNodes) {
       this.store.writeControlTx((db, emit) => {
@@ -1186,13 +2073,9 @@ var DshModelDiscovery = class {
   }
 };
 
-// src/dsh-session-orchestrator.ts
-import { randomUUID as randomUUID2 } from "node:crypto";
-import { existsSync as existsSync7 } from "node:fs";
-
 // src/dsh-orchestrator-helpers.ts
-import { existsSync as existsSync3, mkdirSync as mkdirSync3, symlinkSync, writeFileSync as writeFileSync2 } from "node:fs";
-import { join as join3, resolve as resolve2 } from "node:path";
+import { existsSync as existsSync3, mkdirSync as mkdirSync4, symlinkSync, writeFileSync as writeFileSync2 } from "node:fs";
+import { join as join4, resolve as resolve3 } from "node:path";
 function extractAssistantTextFromWaitOutput(records) {
   if (!Array.isArray(records) || records.length === 0) return "";
   const ordered = [...records].reverse();
@@ -1305,12 +2188,12 @@ function escapeHtml(raw) {
   return raw.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 }
 function writeDeliveryReportHtml(input) {
-  const baseHome = input.dshHome?.trim() || process.env.DSH_HOME?.trim() || resolve2(process.cwd(), ".dsh");
+  const baseHome = input.dshHome?.trim() || process.env.DSH_HOME?.trim() || resolve3(process.cwd(), ".dsh");
   const safeTask = input.task.id.replace(/[^a-zA-Z0-9._-]/g, "_");
-  const docRoot = join3(baseHome, "task-board", "preview-docs", safeTask, `v${input.task.specVersion}`);
-  mkdirSync3(docRoot, { recursive: true });
+  const docRoot = join4(baseHome, "task-board", "preview-docs", safeTask, `v${input.task.specVersion}`);
+  mkdirSync4(docRoot, { recursive: true });
   const entryFile = "report.html";
-  const fullPath = join3(docRoot, entryFile);
+  const fullPath = join4(docRoot, entryFile);
   const changedRows = input.gate.changedPaths.map((p) => `<li><code>${escapeHtml(p)}</code></li>`).join("");
   const html = `<!doctype html>
 <html lang="zh-CN">
@@ -1361,33 +2244,35 @@ function attachWorkspaceNodeModulesJunctions(repoRoot, worktreePath) {
   const linkIfNeeded = (src, dst) => {
     if (!existsSync3(src) || existsSync3(dst)) return;
     try {
-      const parent = resolve2(dst, "..");
+      const parent = resolve3(dst, "..");
       if (!existsSync3(parent)) return;
       symlinkSync(src, dst, process.platform === "win32" ? "junction" : "dir");
       count += 1;
     } catch {
     }
   };
-  linkIfNeeded(join3(repoRoot, "node_modules"), join3(worktreePath, "node_modules"));
+  linkIfNeeded(join4(repoRoot, "node_modules"), join4(worktreePath, "node_modules"));
   return count;
 }
 
-// src/dsh-orchestrator-verify.ts
-import { existsSync as existsSync6 } from "node:fs";
+// src/dsh-orchestrator-session.ts
+import { randomUUID as randomUUID2 } from "node:crypto";
+import { createReadStream, existsSync as existsSync6, readFileSync as readFileSync3 } from "node:fs";
 
-// src/mechanical-gate.ts
-import { createHash as createHash2 } from "node:crypto";
-import { existsSync as existsSync5, lstatSync as lstatSync3, readdirSync as readdirSync3, readFileSync as readFileSync3 } from "node:fs";
-import { isAbsolute as isAbsolute2, join as join5, relative as relative3, resolve as resolve4 } from "node:path";
+// src/store-attachments.ts
+import { randomUUID } from "node:crypto";
+import { existsSync as existsSync5, mkdirSync as mkdirSync6, rmSync, unlinkSync as unlinkSync4 } from "node:fs";
+import { homedir as homedir5 } from "node:os";
+import { join as join6, posix, resolve as resolve5 } from "node:path";
 
 // src/worktree-manager.ts
-import { existsSync as existsSync4, lstatSync as lstatSync2, mkdirSync as mkdirSync4, readdirSync as readdirSync2, rmdirSync, unlinkSync as unlinkSync2 } from "node:fs";
-import { homedir as homedir2 } from "node:os";
-import { isAbsolute, join as join4, relative as relative2, resolve as resolve3 } from "node:path";
+import { existsSync as existsSync4, lstatSync as lstatSync2, mkdirSync as mkdirSync5, readdirSync as readdirSync3, rmdirSync, unlinkSync as unlinkSync3 } from "node:fs";
+import { homedir as homedir4 } from "node:os";
+import { isAbsolute as isAbsolute2, join as join5, relative as relative2, resolve as resolve4 } from "node:path";
 var TASK_BRANCH_PREFIX = "task/";
 function resolveWorktreesRoot(dshHome) {
-  const baseHome = dshHome?.trim() || process.env.DSH_HOME?.trim() || join4(homedir2(), ".dsh");
-  return resolve3(baseHome, "task-board", "worktrees");
+  const baseHome = dshHome?.trim() || process.env.DSH_HOME?.trim() || join5(homedir4(), ".dsh");
+  return resolve4(baseHome, "task-board", "worktrees");
 }
 function sanitizePathSegment(raw, label) {
   const trimmed = raw.trim();
@@ -1407,31 +2292,48 @@ function sanitizePathSegment(raw, label) {
   }
   return safe;
 }
+function normCmp(p) {
+  return process.platform === "win32" ? p.toLowerCase() : p;
+}
 function assertInsideRoot(targetPath, rootPath, label) {
-  const absRoot = resolve3(rootPath);
-  const absTarget = resolve3(targetPath);
-  const rel = relative2(absRoot, absTarget);
-  if (!rel || rel === "." || rel.startsWith("..") || isAbsolute(rel)) {
+  const absRoot = resolveCanonicalPath(rootPath);
+  const absTarget = resolveCanonicalPath(targetPath);
+  const rel = relative2(normCmp(absRoot), normCmp(absTarget));
+  if (!rel || rel === "." || rel.startsWith("..") || isAbsolute2(rel)) {
     throw new BoardDomainError(
       "WORKTREE_BOUNDARY_VIOLATION",
-      `${label} "${absTarget}" escapes allowed root "${absRoot}"`,
+      `${label} escapes allowed root boundary`,
       403,
-      { targetPath: absTarget, rootPath: absRoot }
+      { label }
+    );
+  }
+  return absTarget;
+}
+function assertInsideOrEqualRoot(targetPath, rootPath, label) {
+  const absRoot = resolveCanonicalPath(rootPath);
+  const absTarget = resolveCanonicalPath(targetPath);
+  if (normCmp(absRoot) === normCmp(absTarget)) return absTarget;
+  const rel = relative2(normCmp(absRoot), normCmp(absTarget));
+  if (!rel || rel.startsWith("..") || isAbsolute2(rel)) {
+    throw new BoardDomainError(
+      "WORKTREE_BOUNDARY_VIOLATION",
+      `${label} escapes allowed root boundary`,
+      403,
+      { label }
     );
   }
   return absTarget;
 }
 function assertOutsideRepo(targetPath, repoRoot) {
-  const absRepo = resolve3(repoRoot);
-  const absTarget = resolve3(targetPath);
-  const rel = relative2(absRepo, absTarget);
-  const isInsideOrEqual = !rel || rel === "." || !rel.startsWith("..") && !isAbsolute(rel);
+  const absRepo = resolveCanonicalPath(repoRoot);
+  const absTarget = resolveCanonicalPath(targetPath);
+  const rel = relative2(normCmp(absRepo), normCmp(absTarget));
+  const isInsideOrEqual = !rel || rel === "." || !rel.startsWith("..") && !isAbsolute2(rel);
   if (isInsideOrEqual) {
     throw new BoardDomainError(
       "WORKTREE_BOUNDARY_VIOLATION",
-      `Worktree path "${absTarget}" must reside outside repository "${absRepo}"`,
-      403,
-      { worktreePath: absTarget, repoRoot: absRepo }
+      `Worktree path must reside outside repository`,
+      403
     );
   }
 }
@@ -1453,11 +2355,11 @@ function resolveTaskWorktreePath(projectId, taskId, options = {}) {
   const root = resolveWorktreesRoot(options.dshHome);
   const projSeg = sanitizePathSegment(projectId, "projectId");
   const taskSeg = sanitizePathSegment(taskId, "taskId");
-  const candidate = options.substepId !== void 0 ? resolve3(root, "_substeps", projSeg, taskSeg, sanitizePathSegment(options.substepId, "substepId")) : resolve3(root, projSeg, taskSeg);
+  const candidate = options.substepId !== void 0 ? resolve4(root, "_substeps", projSeg, taskSeg, sanitizePathSegment(options.substepId, "substepId")) : resolve4(root, projSeg, taskSeg);
   return assertInsideRoot(candidate, root, "worktreePath");
 }
 function createTaskWorktree(input) {
-  const repoRoot = resolve3(input.projectRoot);
+  const repoRoot = resolve4(input.projectRoot);
   const insideRes = runGit(repoRoot, ["rev-parse", "--is-inside-work-tree"]);
   if (!insideRes.ok || insideRes.stdout.trim() !== "true") {
     throw new BoardDomainError(
@@ -1489,9 +2391,10 @@ function createTaskWorktree(input) {
   const branchName = buildTaskBranchName(input.projectId, input.taskId, input.substepId);
   const mainDirtyCount = countDirtyEntries(repoRoot);
   const dirtyWarning = mainDirtyCount > 0 ? `\u672A\u5305\u542B\u4E3B\u5DE5\u4F5C\u533A ${mainDirtyCount} \u4E2A\u672A\u63D0\u4EA4\u6539\u52A8` : null;
-  const parentDir = resolve3(worktreePath, "..");
-  mkdirSync4(parentDir, { recursive: true });
-  const baseRef = input.baseRef?.trim() || "HEAD";
+  const parentDir = resolve4(worktreePath, "..");
+  mkdirSync5(parentDir, { recursive: true });
+  const baseRef = input.baseRef?.trim() ? assertValidGitRef(input.baseRef, "baseRef") : "HEAD";
+  assertValidGitRef(branchName, "branchName");
   const addRes = runGit(repoRoot, ["worktree", "add", "-b", branchName, worktreePath, baseRef]);
   if (!addRes.ok) {
     throw new BoardDomainError(
@@ -1521,7 +2424,7 @@ function createSubstepWorktree(input) {
   });
 }
 function collectWorktreeChangedPaths(worktreePath, baseRef) {
-  const absWt = resolve3(worktreePath);
+  const absWt = resolve4(worktreePath);
   const found = /* @__PURE__ */ new Set();
   const statusRes = runGit(absWt, ["status", "--porcelain=v1", "-uall", "-z"]);
   if (!statusRes.ok) {
@@ -1536,7 +2439,8 @@ function collectWorktreeChangedPaths(worktreePath, baseRef) {
     if (entry.origPath) found.add(entry.origPath);
   }
   if (baseRef?.trim()) {
-    const diffRes = runGit(absWt, ["diff", "--name-only", "-z", `${baseRef.trim()}...HEAD`]);
+    const safeRef = assertValidGitRef(baseRef, "baseRef");
+    const diffRes = runGit(absWt, ["diff", "--name-only", "-z", `${safeRef}...HEAD`, "--"]);
     if (diffRes.ok && diffRes.stdout) {
       for (const p of diffRes.stdout.split("\0")) {
         const norm = normalizeRepoRelPath(p);
@@ -1556,7 +2460,7 @@ function assertWorktreeAllowedPaths(worktreePath, allowedPaths, baseRef) {
     );
   }
   for (const pat of normalizedAllowed) {
-    if (isAbsolute(pat) || pat.split("/").includes("..")) {
+    if (isAbsolute2(pat) || pat.split("/").includes("..")) {
       throw new BoardDomainError(
         "WORKTREE_BOUNDARY_VIOLATION",
         `allowedPaths entry escapes worktree boundary: "${pat}"`,
@@ -1573,7 +2477,7 @@ function assertWorktreeAllowedPaths(worktreePath, allowedPaths, baseRef) {
       "WORKTREE_BOUNDARY_VIOLATION",
       `Worktree modified path(s) outside allowedPaths: ${violations.join(", ")}`,
       409,
-      { worktreePath: resolve3(worktreePath), allowedPaths: normalizedAllowed, violations }
+      { worktreePath: resolve4(worktreePath), allowedPaths: normalizedAllowed, violations }
     );
   }
   return { ok: true, changedPaths, violations: [] };
@@ -1584,25 +2488,25 @@ function unlinkLinkOnly(linkPath) {
       rmdirSync(linkPath);
       return;
     } catch {
-      unlinkSync2(linkPath);
+      unlinkSync3(linkPath);
       return;
     }
   }
-  unlinkSync2(linkPath);
+  unlinkSync3(linkPath);
 }
 function detachNtfsJunctions(dirPath, rootBoundary) {
-  const absDir = rootBoundary ? assertInsideRoot(dirPath, rootBoundary, "detachDir") : resolve3(dirPath);
+  const absDir = rootBoundary ? assertInsideRoot(dirPath, rootBoundary, "detachDir") : resolve4(dirPath);
   if (!existsSync4(absDir)) return [];
   const detached = [];
   const walk = (current) => {
     let entries;
     try {
-      entries = readdirSync2(current);
+      entries = readdirSync3(current);
     } catch {
       return;
     }
     for (const name2 of entries) {
-      const child = join4(current, name2);
+      const child = join5(current, name2);
       let st;
       try {
         st = lstatSync2(child);
@@ -1623,7 +2527,7 @@ function detachNtfsJunctions(dirPath, rootBoundary) {
 function removeTaskWorktree(input) {
   const worktreesRoot = resolveWorktreesRoot(input.dshHome);
   const absWt = assertInsideRoot(input.worktreePath, worktreesRoot, "worktreePath");
-  const repoRoot = resolve3(input.projectRoot);
+  const repoRoot = resolve4(input.projectRoot);
   assertOutsideRepo(absWt, repoRoot);
   if (!existsSync4(absWt)) {
     runGit(repoRoot, ["worktree", "prune"]);
@@ -1647,9 +2551,604 @@ function removeTaskWorktree(input) {
   return { removed: true, status: "removed", detachedJunctions };
 }
 
+// src/store-attachments.ts
+var MAX_ATTACHMENTS_PER_TASK = 20;
+var MAX_ATTACHMENT_TOTAL_BYTES_PER_TASK = 50 * 1024 * 1024;
+var DEFAULT_STAGED_ATTACHMENT_TTL_MS = 24 * 60 * 60 * 1e3;
+function resolveAttachmentsRoot(dshHome) {
+  const baseHome = dshHome?.trim() || process.env.DSH_HOME?.trim() || join6(homedir5(), ".dsh");
+  return resolve5(baseHome, "task-board", "attachments");
+}
+function resolveTaskAttachmentsDir(taskId, dshHome) {
+  const root = resolveAttachmentsRoot(dshHome);
+  const safeTask = sanitizePathSegment(taskId, "taskId");
+  return assertInsideRoot(resolve5(root, safeTask), root, "taskAttachmentsDir");
+}
+function ensureTaskAttachmentsDir(taskId, dshHome) {
+  const root = resolveAttachmentsRoot(dshHome);
+  mkdirSync6(root, { recursive: true });
+  const dir = resolveTaskAttachmentsDir(taskId, dshHome);
+  mkdirSync6(dir, { recursive: true });
+  return dir;
+}
+function resolveAttachmentDiskPath(storedRelPath, dshHome) {
+  const cleaned = storedRelPath.trim().replace(/\\/g, "/");
+  if (!cleaned || cleaned.startsWith("/") || cleaned.includes("\0") || cleaned.includes(":") || cleaned.split("/").some((seg) => !seg || seg === "." || seg === "..")) {
+    throw new BoardDomainError(
+      "WORKTREE_BOUNDARY_VIOLATION",
+      "Attachment relative path escapes attachments root",
+      403
+    );
+  }
+  const root = resolveAttachmentsRoot(dshHome);
+  const segments = cleaned.split("/");
+  return assertInsideRoot(resolve5(root, ...segments), root, "attachmentDiskPath");
+}
+function buildAttachmentRelPath(taskId, fileName) {
+  const safeTask = sanitizePathSegment(taskId, "taskId");
+  const safeFile = sanitizePathSegment(fileName, "attachmentFile");
+  return posix.join(safeTask, safeFile);
+}
+function decodeAttachmentRow(row) {
+  return {
+    id: String(row.id),
+    taskId: String(row.task_id),
+    messageId: row.message_id == null ? null : String(row.message_id),
+    originalName: String(row.original_name),
+    storedRelPath: String(row.stored_rel_path),
+    thumbRelPath: row.thumb_rel_path == null ? null : String(row.thumb_rel_path),
+    mimeType: String(row.mime_type),
+    sizeBytes: Number(row.size_bytes),
+    width: row.width == null ? null : Number(row.width),
+    height: row.height == null ? null : Number(row.height),
+    sha256: String(row.sha256),
+    state: String(row.state),
+    createdAt: Number(row.created_at),
+    expiresAt: row.expires_at == null ? null : Number(row.expires_at)
+  };
+}
+function reserveAndInsertAttachment(store, input) {
+  const maxFiles = input.maxFilesPerTask ?? MAX_ATTACHMENTS_PER_TASK;
+  const maxTotalBytes = input.maxTotalBytesPerTask ?? MAX_ATTACHMENT_TOTAL_BYTES_PER_TASK;
+  const stagedTtlMs = input.stagedTtlMs ?? DEFAULT_STAGED_ATTACHMENT_TTL_MS;
+  const id = input.id?.trim() || `att_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
+  return store.writeControlTx((db, emit, now) => {
+    const taskRow = db.prepare("SELECT id, project_id, stage, spec_version FROM tasks WHERE id = ?;").get(input.taskId);
+    if (!taskRow) {
+      throw new BoardDomainError("NOT_FOUND", `Task "${input.taskId}" not found`, 404);
+    }
+    const stage = String(taskRow.stage);
+    if (stage === "cancelled") {
+      throw new BoardDomainError(
+        "CONFLICT",
+        `Cannot attach files to cancelled task "${input.taskId}"`,
+        409
+      );
+    }
+    const quotaRow = db.prepare(
+      `SELECT COUNT(*) AS cnt, COALESCE(SUM(size_bytes), 0) AS total_bytes
+         FROM task_attachments
+         WHERE task_id = ? AND state IN ('staged', 'linked');`
+    ).get(input.taskId);
+    const currentCount = Number(quotaRow?.cnt ?? 0);
+    const currentBytes = Number(quotaRow?.total_bytes ?? 0);
+    if (currentCount + 1 > maxFiles || currentBytes + input.sizeBytes > maxTotalBytes) {
+      throw new BoardDomainError(
+        "ATTACHMENT_QUOTA_EXCEEDED",
+        `Task "${input.taskId}" attachment quota exceeded (${currentCount}/${maxFiles} files, ${currentBytes + input.sizeBytes}/${maxTotalBytes} B)`,
+        507,
+        {
+          taskId: input.taskId,
+          currentCount,
+          currentBytes,
+          requestedBytes: input.sizeBytes,
+          maxFiles,
+          maxTotalBytes
+        }
+      );
+    }
+    const ts = now();
+    const state = input.messageId ? "linked" : "staged";
+    const expiresAt = state === "staged" ? ts + stagedTtlMs : null;
+    db.prepare(
+      `INSERT INTO task_attachments (
+        id, task_id, message_id, original_name, stored_rel_path, thumb_rel_path,
+        mime_type, size_bytes, width, height, sha256, state, created_at, expires_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`
+    ).run(
+      id,
+      input.taskId,
+      input.messageId ?? null,
+      input.originalName,
+      input.storedRelPath,
+      input.thumbRelPath ?? null,
+      input.mimeType,
+      input.sizeBytes,
+      input.width ?? null,
+      input.height ?? null,
+      input.sha256,
+      state,
+      ts,
+      expiresAt
+    );
+    db.prepare("UPDATE tasks SET updated_at = ? WHERE id = ?;").run(ts, input.taskId);
+    db.prepare("UPDATE projects SET updated_at = ? WHERE id = ?;").run(ts, String(taskRow.project_id));
+    const inserted = db.prepare("SELECT * FROM task_attachments WHERE id = ?;").get(id);
+    const record = decodeAttachmentRow(inserted);
+    emit({
+      type: "task.attachment_added",
+      projectId: String(taskRow.project_id),
+      taskId: input.taskId,
+      specVersion: Number(taskRow.spec_version),
+      payload: { attachment: record }
+    });
+    return record;
+  });
+}
+function getTaskAttachment(store, taskId, attachmentId, options = {}) {
+  return store.readControl((db) => {
+    const row = db.prepare("SELECT * FROM task_attachments WHERE id = ? AND task_id = ?;").get(attachmentId, taskId);
+    if (!row) return null;
+    const decoded = decodeAttachmentRow(row);
+    if (!options.includeDeleted && decoded.state === "deleted") return null;
+    return decoded;
+  });
+}
+function listTaskAttachments(store, taskId, options = {}) {
+  return store.readControl((db) => {
+    const sql = options.includeDeleted ? "SELECT * FROM task_attachments WHERE task_id = ? ORDER BY created_at ASC, id ASC;" : "SELECT * FROM task_attachments WHERE task_id = ? AND state IN ('staged', 'linked') ORDER BY created_at ASC, id ASC;";
+    const rows = db.prepare(sql).all(taskId);
+    return rows.map(decodeAttachmentRow);
+  });
+}
+function linkAttachmentsToMessage(store, taskId, messageId, attachmentRefs) {
+  if (!attachmentRefs.length) return 0;
+  return store.writeControlTx((db) => {
+    let linked = 0;
+    const stmt = db.prepare(
+      `UPDATE task_attachments
+       SET state = 'linked', message_id = ?, expires_at = NULL
+       WHERE id = ? AND task_id = ? AND state = 'staged';`
+    );
+    for (const ref of attachmentRefs) {
+      const clean = ref.trim();
+      if (!clean) continue;
+      const res = stmt.run(messageId, clean, taskId);
+      linked += Number(res.changes ?? 0);
+    }
+    return linked;
+  });
+}
+function resolveMessageAttachments(store, taskId, rawAttachments) {
+  if (!rawAttachments.length) return [];
+  const byId = /* @__PURE__ */ new Map();
+  for (const att of listTaskAttachments(store, taskId)) {
+    byId.set(att.id, att);
+  }
+  return rawAttachments.map((entry) => {
+    const found = byId.get(entry);
+    return found ? { kind: "attachment", id: found.id, attachment: found } : { kind: "legacy", name: entry };
+  });
+}
+function safeUnlinkAttachmentFiles(record, dshHome) {
+  const rels = [record.storedRelPath, record.thumbRelPath].filter(
+    (v) => typeof v === "string" && v.length > 0
+  );
+  for (const rel of new Set(rels)) {
+    try {
+      const abs = resolveAttachmentDiskPath(rel, dshHome);
+      if (existsSync5(abs)) unlinkSync4(abs);
+    } catch {
+    }
+  }
+}
+function deleteStagedAttachment(store, taskId, attachmentId, dshHome) {
+  const deleted = store.writeControlTx((db, emit) => {
+    const taskRow = db.prepare("SELECT id, project_id, stage, spec_version FROM tasks WHERE id = ?;").get(taskId);
+    if (!taskRow) {
+      throw new BoardDomainError("NOT_FOUND", `Task "${taskId}" not found`, 404);
+    }
+    if (String(taskRow.stage) === "done") {
+      throw new BoardDomainError("CONFLICT", "Cannot delete attachments on completed task history", 409);
+    }
+    const row = db.prepare("SELECT * FROM task_attachments WHERE id = ? AND task_id = ?;").get(attachmentId, taskId);
+    if (!row) {
+      throw new BoardDomainError("ATTACHMENT_NOT_FOUND", `Attachment "${attachmentId}" not found`, 404);
+    }
+    const existing = decodeAttachmentRow(row);
+    if (existing.state === "deleted") {
+      throw new BoardDomainError("ATTACHMENT_NOT_FOUND", `Attachment "${attachmentId}" not found`, 404);
+    }
+    if (existing.state !== "staged") {
+      throw new BoardDomainError("CONFLICT", "Only staged attachments can be deleted directly", 409);
+    }
+    db.prepare("UPDATE task_attachments SET state = 'deleted', expires_at = NULL WHERE id = ?;").run(
+      existing.id
+    );
+    const updated = { ...existing, state: "deleted", expiresAt: null };
+    emit({
+      type: "task.attachment_deleted",
+      projectId: String(taskRow.project_id),
+      taskId,
+      specVersion: Number(taskRow.spec_version),
+      payload: { attachmentId: existing.id, reason: "staged_removed" }
+    });
+    return updated;
+  });
+  safeUnlinkAttachmentFiles(deleted, dshHome);
+  return deleted;
+}
+function cleanupCancelledTaskAttachments(store, taskId, dshHome) {
+  const { skipped, records } = store.writeControlTx((db, emit) => {
+    const taskRow = db.prepare("SELECT id, project_id, stage, spec_version FROM tasks WHERE id = ?;").get(taskId);
+    if (!taskRow || String(taskRow.stage) !== "cancelled") {
+      return { skipped: true, records: [] };
+    }
+    const rows = db.prepare("SELECT * FROM task_attachments WHERE task_id = ? AND state != 'deleted';").all(taskId);
+    const decoded = rows.map(decodeAttachmentRow);
+    if (decoded.length > 0) {
+      db.prepare("UPDATE task_attachments SET state = 'deleted', expires_at = NULL WHERE task_id = ?;").run(
+        taskId
+      );
+      emit({
+        type: "task.attachment_deleted",
+        projectId: String(taskRow.project_id),
+        taskId,
+        specVersion: Number(taskRow.spec_version),
+        payload: { count: decoded.length, reason: "task_cancelled" }
+      });
+    }
+    return { skipped: false, records: decoded };
+  });
+  if (skipped) {
+    return { skipped: true, deletedCount: 0, detachedJunctions: [] };
+  }
+  let detachedJunctions = [];
+  try {
+    const root = resolveAttachmentsRoot(dshHome);
+    const taskDir = resolveTaskAttachmentsDir(taskId, dshHome);
+    if (existsSync5(taskDir)) {
+      detachedJunctions = detachNtfsJunctions(taskDir, root);
+      rmSync(taskDir, { recursive: true, force: true });
+    }
+  } catch {
+    for (const rec of records) safeUnlinkAttachmentFiles(rec, dshHome);
+  }
+  return { skipped: false, deletedCount: records.length, detachedJunctions };
+}
+function cleanupExpiredStagedAttachments(store, options = {}) {
+  const limit = Math.max(1, Math.min(options.limit ?? 200, 1e3));
+  const expired = store.writeControlTx((db, emit, now) => {
+    const cutoff = options.nowMs ?? now();
+    const rows = db.prepare(
+      `SELECT a.*, t.project_id, t.spec_version, t.stage
+         FROM task_attachments a
+         INNER JOIN tasks t ON t.id = a.task_id
+         WHERE a.state = 'staged' AND a.expires_at IS NOT NULL AND a.expires_at <= ?
+           AND t.stage != 'done'
+         ORDER BY a.expires_at ASC
+         LIMIT ?;`
+    ).all(cutoff, limit);
+    const records = [];
+    const markDel = db.prepare(
+      "UPDATE task_attachments SET state = 'deleted', expires_at = NULL WHERE id = ? AND state = 'staged';"
+    );
+    for (const row of rows) {
+      const rec = decodeAttachmentRow(row);
+      const res = markDel.run(rec.id);
+      if (Number(res.changes ?? 0) === 1) {
+        records.push(rec);
+        emit({
+          type: "task.attachment_deleted",
+          projectId: String(row.project_id),
+          taskId: rec.taskId,
+          specVersion: Number(row.spec_version),
+          payload: { attachmentId: rec.id, reason: "staged_expired" }
+        });
+      }
+    }
+    return records;
+  });
+  for (const rec of expired) {
+    safeUnlinkAttachmentFiles(rec, options.dshHome);
+  }
+  return { deletedIds: expired.map((r) => r.id) };
+}
+
+// src/dsh-orchestrator-session.ts
+var MAX_PROMOTED_ATTACHMENTS = 10;
+var MAX_INLINE_IMAGE_BYTES = 4 * 1024 * 1024;
+var MAX_INLINE_TEXT_BYTES = 16 * 1024;
+function safeCancelOrchestratorSession(sc, sessionId) {
+  if (!sessionId || typeof sc.cancel !== "function") return;
+  void Promise.resolve().then(() => sc.cancel?.({ sessionId })).catch(() => {
+  });
+}
+async function pickOrchestratorNodeId(deps) {
+  const { store, discovery, task, role, forbidNodeId } = deps;
+  if (role === "review") {
+    if (task.reviewerNodeId && task.reviewerNodeId !== forbidNodeId) {
+      const node = store.getNode(task.reviewerNodeId);
+      if (node && node.connState === "active_online") return node.id;
+    }
+    if (discovery) {
+      return discovery.getDistinctReviewerNodeId(forbidNodeId ?? "");
+    }
+  }
+  if (task.assignedNodeId && task.assignedNodeId !== forbidNodeId) {
+    const assigned = store.getNode(task.assignedNodeId);
+    if (assigned && assigned.connState === "active_online") return assigned.id;
+  }
+  if (discovery) {
+    const def = discovery.getDefaultNodeId();
+    if (def) return def;
+    await discovery.syncModels().catch(() => {
+    });
+    return discovery.getDefaultNodeId();
+  }
+  const online = store.listNodes().find((n) => n.kind === "dsh_local" && n.connState === "active_online");
+  return online?.id ?? null;
+}
+async function ensureSessionModelAndTitle(deps) {
+  if (deps.nodeId !== "dsh:default") {
+    const binding = deps.discovery?.getModelBinding(deps.nodeId);
+    if (binding && typeof deps.sc.selectModel === "function") {
+      try {
+        await deps.sc.selectModel(
+          { sessionId: deps.sessionId, provider: binding.provider, model: binding.model },
+          deps.signal
+        );
+      } catch (err) {
+        deps.logger?.warn?.(`dsh-task-board: selectModel failed for ${deps.nodeId}:`, err);
+      }
+    }
+  }
+  if (typeof deps.sc.rename === "function") {
+    try {
+      await deps.sc.rename({ sessionId: deps.sessionId, title: deps.title }, deps.signal);
+    } catch {
+    }
+  }
+}
+async function createRealOrchestratorSession(deps) {
+  let workspaceId;
+  if (deps.attachWorkspaceName) {
+    if (typeof deps.workspaceRegistry?.findByMainDirectory === "function") {
+      try {
+        const existing = await deps.workspaceRegistry.findByMainDirectory(deps.cwd);
+        workspaceId = existing?.[0]?.id;
+      } catch {
+        workspaceId = void 0;
+      }
+    }
+    if (!workspaceId && typeof deps.workspaceRegistry?.create === "function") {
+      try {
+        const ws = await deps.workspaceRegistry.create(deps.cwd, deps.attachWorkspaceName);
+        workspaceId = ws?.id;
+      } catch {
+        workspaceId = void 0;
+      }
+    }
+  }
+  const created = await deps.sc.create(
+    workspaceId ? { workspaceId } : { cwd: deps.cwd },
+    deps.signal
+  );
+  await ensureSessionModelAndTitle({
+    sc: deps.sc,
+    discovery: deps.discovery,
+    sessionId: created.sessionId,
+    nodeId: deps.nodeId,
+    title: deps.title,
+    signal: deps.signal,
+    logger: deps.logger
+  });
+  return created.sessionId;
+}
+function extractReceiptId(raw) {
+  if (typeof raw === "string" && raw.trim()) return raw.trim();
+  if (raw && typeof raw === "object" && typeof raw.receiptId === "string" && raw.receiptId.trim()) {
+    return raw.receiptId.trim();
+  }
+  return null;
+}
+function formatReadOnlyImageFallback(att, diskPath) {
+  const dims = att.width && att.height ? `, ${att.width}x${att.height}` : "";
+  return `[\u53EA\u8BFB\u9644\u4EF6\u53E5\u67C4] ${att.originalName} (id=${att.id}, mime=${att.mimeType}${dims}, size=${att.sizeBytes}B, path=${diskPath}) \u2014 \u5F53\u524D\u6A21\u578B\u4E0D\u652F\u6301\u56FE\u50CF\u8F93\u5165\uFF0C\u5DF2\u81EA\u52A8\u964D\u7EA7\u4E3A\u53EA\u8BFB\u6587\u4EF6\u8BF4\u660E\u3002`;
+}
+async function promoteTaskAttachmentsToPromptParts(input) {
+  const attachments = listTaskAttachments(input.store, input.taskId).slice(0, MAX_PROMOTED_ATTACHMENTS);
+  if (attachments.length === 0) {
+    return { parts: [], degradedParts: [], hasImageParts: false };
+  }
+  const parts = [];
+  const degradedParts = [];
+  let hasImageParts = false;
+  for (const att of attachments) {
+    let diskPath;
+    try {
+      diskPath = resolveAttachmentDiskPath(att.storedRelPath, input.dshHome);
+    } catch {
+      continue;
+    }
+    if (!existsSync6(diskPath)) continue;
+    if (att.mimeType.startsWith("image/")) {
+      const fallbackNote = {
+        type: "text",
+        text: formatReadOnlyImageFallback(att, diskPath)
+      };
+      let promoted = false;
+      if (typeof input.fileUploads?.uploadImageStream === "function") {
+        try {
+          const uploaded = await input.fileUploads.uploadImageStream(
+            {
+              sessionId: input.sessionId,
+              stream: createReadStream(diskPath),
+              filename: att.originalName,
+              mimeType: att.mimeType,
+              sizeBytes: att.sizeBytes
+            },
+            input.signal
+          );
+          const receiptId = extractReceiptId(uploaded);
+          if (receiptId) {
+            parts.push({
+              type: "file",
+              receiptId,
+              name: att.originalName,
+              mimeType: att.mimeType
+            });
+            hasImageParts = true;
+            promoted = true;
+          }
+        } catch (err) {
+          input.logger?.warn?.("dsh-task-board: uploadImageStream failed, falling back inline:", err);
+        }
+      }
+      if (!promoted) {
+        if (att.sizeBytes <= MAX_INLINE_IMAGE_BYTES) {
+          const data = readFileSync3(diskPath).toString("base64");
+          parts.push({ type: "image", data, mimeType: att.mimeType });
+          hasImageParts = true;
+        } else {
+          parts.push(fallbackNote);
+        }
+      }
+      degradedParts.push(fallbackNote);
+      continue;
+    }
+    if (att.mimeType === "text/plain") {
+      let promoted = false;
+      if (typeof input.fileUploads?.uploadStream === "function") {
+        try {
+          const uploaded = await input.fileUploads.uploadStream(
+            {
+              sessionId: input.sessionId,
+              stream: createReadStream(diskPath),
+              filename: att.originalName,
+              mimeType: att.mimeType,
+              sizeBytes: att.sizeBytes
+            },
+            input.signal
+          );
+          const receiptId = extractReceiptId(uploaded);
+          if (receiptId) {
+            const filePart = {
+              type: "file",
+              receiptId,
+              name: att.originalName,
+              mimeType: att.mimeType
+            };
+            parts.push(filePart);
+            degradedParts.push(filePart);
+            promoted = true;
+          }
+        } catch (err) {
+          input.logger?.warn?.("dsh-task-board: uploadStream failed, falling back inline text:", err);
+        }
+      }
+      if (!promoted) {
+        const raw = readFileSync3(diskPath);
+        const truncated = raw.length > MAX_INLINE_TEXT_BYTES;
+        const body = raw.subarray(0, MAX_INLINE_TEXT_BYTES).toString("utf8");
+        const textPart = {
+          type: "text",
+          text: `[\u9644\u4EF6: ${att.originalName} (${att.sizeBytes} B${truncated ? ", \u5DF2\u622A\u65AD\u81F3 16 KiB" : ""})]
+${body}`
+        };
+        parts.push(textPart);
+        degradedParts.push(textPart);
+      }
+    }
+  }
+  return { parts, degradedParts, hasImageParts };
+}
+function isModelImagesUnsupportedError(err) {
+  if (!err) return false;
+  if (typeof err === "object" && "code" in err && String(err.code) === "MODEL_DOES_NOT_SUPPORT_IMAGES") {
+    return true;
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  return /MODEL_DOES_NOT_SUPPORT_IMAGES/i.test(msg);
+}
+async function runOrchestratorTurn(deps) {
+  const baseTextPart = { type: "text", text: deps.promptText };
+  const initialContent = deps.promoted && deps.promoted.parts.length > 0 ? [baseTextPart, ...deps.promoted.parts] : [baseTextPart];
+  let imageDegraded = false;
+  let promptRes;
+  try {
+    promptRes = await deps.sc.prompt(
+      {
+        sessionId: deps.sessionId,
+        requestId: `tb_${randomUUID2().slice(0, 12)}`,
+        content: initialContent,
+        mode: "queue"
+      },
+      deps.signal
+    );
+  } catch (err) {
+    if (deps.promoted?.hasImageParts && isModelImagesUnsupportedError(err)) {
+      deps.logger?.warn?.(
+        "dsh-task-board: model rejected images (MODEL_DOES_NOT_SUPPORT_IMAGES), retrying with read-only file handles"
+      );
+      imageDegraded = true;
+      const fallbackContent = [baseTextPart, ...deps.promoted.degradedParts];
+      promptRes = await deps.sc.prompt(
+        {
+          sessionId: deps.sessionId,
+          requestId: `tb_${randomUUID2().slice(0, 12)}`,
+          content: fallbackContent,
+          mode: "queue"
+        },
+        deps.signal
+      );
+    } else {
+      throw err;
+    }
+  }
+  if (promptRes && promptRes.accepted === false) {
+    throw new Error("DSH session rejected prompt");
+  }
+  const waited = await deps.sc.wait(
+    {
+      sessionId: deps.sessionId,
+      afterSeq: deps.afterSeq,
+      timeoutMs: deps.turnTimeoutMs,
+      maxMessages: 24
+    },
+    deps.signal
+  );
+  if (waited.reason === "timeout" || waited.state?.running === true) {
+    throw new Error(`DSH turn incomplete: reason=${waited.reason}`);
+  }
+  const text = extractAssistantTextFromWaitOutput(waited.output?.records);
+  const cursor = typeof waited.state?.cursor === "number" ? waited.state.cursor : deps.afterSeq;
+  return { text, cursor, reason: waited.reason, imageDegraded };
+}
+
+// src/dsh-orchestrator-verify.ts
+import { existsSync as existsSync8 } from "node:fs";
+
 // src/mechanical-gate.ts
+import { createHash as createHash2 } from "node:crypto";
+import { existsSync as existsSync7, lstatSync as lstatSync3, readdirSync as readdirSync4, readFileSync as readFileSync4 } from "node:fs";
+import { isAbsolute as isAbsolute3, join as join7, relative as relative3, resolve as resolve6 } from "node:path";
+var MAX_HASH_FILE_BYTES = 16 * 1024 * 1024;
+var MAX_ANTICHEAT_SCAN_BYTES = 1 * 1024 * 1024;
 var HARD_BLOCK_PATTERNS = [
   { test: (p) => p === ".git" || p.startsWith(".git/"), reason: "Git internal metadata is forbidden" },
+  {
+    test: (p) => p === ".githooks" || p.startsWith(".githooks/"),
+    reason: "Git hooks are protected verification infrastructure"
+  },
+  {
+    test: (p) => p === ".devflow/config.json",
+    reason: "Architecture boundary config (.devflow/config.json) is protected"
+  },
+  {
+    test: (p) => p === "tests/contracts" || p.startsWith("tests/contracts/"),
+    reason: "Frozen contract test suite (tests/contracts/) is immutable to AI edits"
+  },
   {
     test: (p) => p.startsWith("archive/") || p.startsWith(".devflow/archive/") || p.startsWith(".dsh-task-board/"),
     reason: "Archive and board state paths are immutable to AI edits"
@@ -1661,6 +3160,14 @@ var HARD_BLOCK_PATTERNS = [
   {
     test: (p) => /(?:^|\/)tsconfig[^/]*\.json$/i.test(p),
     reason: "TypeScript compiler config is protected verification infrastructure"
+  },
+  {
+    test: (p) => p === "scripts" || p.startsWith("scripts/"),
+    reason: "Root verification & delivery scripts (scripts/**) are protected"
+  },
+  {
+    test: (p) => p === "scripts/build.mjs" || p.endsWith("/scripts/build.mjs"),
+    reason: "Plugin/package build script (**/scripts/build.mjs) is protected"
   },
   {
     test: (p) => p === "scripts/check-arch.mjs" || p.endsWith("/scripts/check-arch.mjs"),
@@ -1770,6 +3277,60 @@ var ANTI_CHEAT_ADDED_LINE_RULES = [
   { re: /\bnoqa\b/i, label: "added_noqa_suppression" },
   { re: /--no-verify\b/, label: "added_no_verify_flag" }
 ];
+function scanAntiCheatAddedLines(addedDiffText) {
+  const violations = [];
+  if (!addedDiffText) return violations;
+  const lines = addedDiffText.split(/\r?\n/);
+  for (const line of lines) {
+    if (!line.startsWith("+") || line.startsWith("+++ ")) continue;
+    const content = line.slice(1);
+    for (const rule of ANTI_CHEAT_ADDED_LINE_RULES) {
+      if (rule.re.test(content)) {
+        violations.push(`${rule.label}: "${content.trim().slice(0, 120)}"`);
+      }
+    }
+  }
+  return violations;
+}
+function scanUntrackedFilesAntiCheat(worktreePath) {
+  const absWt = resolve6(worktreePath);
+  const untrackedRes = runGit(absWt, ["ls-files", "--others", "--exclude-standard", "-z"]);
+  if (!untrackedRes.ok || !untrackedRes.stdout) return [];
+  const violations = [];
+  const files = untrackedRes.stdout.split("\0").map(normalizeRepoRelPath).filter(Boolean).sort();
+  for (const rel of files) {
+    let full;
+    try {
+      full = assertInsideRoot(join7(absWt, rel), absWt, "untrackedFile");
+    } catch {
+      continue;
+    }
+    if (!existsSync7(full)) continue;
+    let st;
+    try {
+      st = lstatSync3(full);
+    } catch {
+      continue;
+    }
+    if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_ANTICHEAT_SCAN_BYTES) continue;
+    let buf;
+    try {
+      buf = readFileSync4(full);
+    } catch {
+      continue;
+    }
+    if (buf.includes(0)) continue;
+    const lines = buf.toString("utf8").split(/\r?\n/);
+    for (const content of lines) {
+      for (const rule of ANTI_CHEAT_ADDED_LINE_RULES) {
+        if (rule.re.test(content)) {
+          violations.push(`${rule.label} (${rel}): "${content.trim().slice(0, 120)}"`);
+        }
+      }
+    }
+  }
+  return violations;
+}
 function evaluateTestBaseline(baseline, current, addedDiffText) {
   const violations = [];
   if (current.failed !== 0) {
@@ -1786,16 +3347,7 @@ function evaluateTestBaseline(baseline, current, addedDiffText) {
     );
   }
   if (addedDiffText) {
-    const lines = addedDiffText.split(/\r?\n/);
-    for (const line of lines) {
-      if (!line.startsWith("+") || line.startsWith("+++ ")) continue;
-      const content = line.slice(1);
-      for (const rule of ANTI_CHEAT_ADDED_LINE_RULES) {
-        if (rule.re.test(content)) {
-          violations.push(`${rule.label}: "${content.trim().slice(0, 120)}"`);
-        }
-      }
-    }
+    violations.push(...scanAntiCheatAddedLines(addedDiffText));
   }
   return {
     passed: violations.length === 0,
@@ -1842,13 +3394,20 @@ function hashFileOrDir(hasher, worktreeRoot, absTarget) {
   if (st.isSymbolicLink()) {
     throw new BoardDomainError(
       "WORKTREE_BOUNDARY_VIOLATION",
-      `Artifact path must not traverse symlink/junction: "${absTarget}"`,
+      "Artifact path must not traverse symlink/junction",
       403
     );
   }
   if (st.isFile()) {
+    if (st.size > MAX_HASH_FILE_BYTES) {
+      throw new BoardDomainError(
+        "GATE_VIOLATION",
+        `Artifact file exceeds ${MAX_HASH_FILE_BYTES} byte hash limit`,
+        413
+      );
+    }
     const rel = normalizeRepoRelPath(relative3(worktreeRoot, absTarget));
-    const bytes = readFileSync3(absTarget);
+    const bytes = readFileSync4(absTarget);
     hasher.update(`FILE:${rel}:${bytes.byteLength}
 `);
     hasher.update(bytes);
@@ -1856,15 +3415,66 @@ function hashFileOrDir(hasher, worktreeRoot, absTarget) {
     return;
   }
   if (st.isDirectory()) {
-    const names = readdirSync3(absTarget).sort((a, b) => a.localeCompare(b));
+    const names = readdirSync4(absTarget).sort((a, b) => a.localeCompare(b));
     for (const name2 of names) {
-      hashFileOrDir(hasher, worktreeRoot, join5(absTarget, name2));
+      hashFileOrDir(hasher, worktreeRoot, join7(absTarget, name2));
     }
   }
 }
-function computeWorktreeArtifactHash(worktreePath, artifactPaths = []) {
-  const absWt = resolve4(worktreePath);
+function computeFrozenContractsHash(repoRoot) {
+  const absRoot = resolve6(repoRoot);
+  const targets = ["tests/contracts", "scripts/check-arch.mjs", ".devflow/config.json", ".githooks"];
+  const files = [];
+  const walk = (absTarget) => {
+    if (!existsSync7(absTarget)) return;
+    let st;
+    try {
+      st = lstatSync3(absTarget);
+    } catch {
+      return;
+    }
+    if (st.isSymbolicLink()) return;
+    if (st.isFile()) {
+      if (st.size > MAX_HASH_FILE_BYTES) return;
+      const rel = normalizeRepoRelPath(relative3(absRoot, absTarget));
+      const sha256 = createHash2("sha256").update(readFileSync4(absTarget)).digest("hex");
+      files.push({ path: rel, sha256 });
+      return;
+    }
+    if (st.isDirectory()) {
+      const entries = readdirSync4(absTarget).sort((a, b) => a.localeCompare(b));
+      for (const name2 of entries) {
+        walk(join7(absTarget, name2));
+      }
+    }
+  };
+  for (const relTarget of targets) {
+    walk(join7(absRoot, relTarget));
+  }
+  files.sort((a, b) => a.path.localeCompare(b.path));
+  const rootHasher = createHash2("sha256");
+  for (const f of files) {
+    rootHasher.update(`${f.path}:${f.sha256}
+`);
+  }
+  return { rootSha256: rootHasher.digest("hex"), files };
+}
+function computeWorktreeArtifactHash(worktreePath, artifactPaths = [], options = {}) {
+  const absWt = resolve6(worktreePath);
   const hasher = createHash2("sha256");
+  if (options.baseHeadSha?.trim()) {
+    hasher.update("TARGET_BASE_SHA\n");
+    hasher.update(options.baseHeadSha.trim(), "utf8");
+    hasher.update("\n");
+  } else if (options.targetBaseRef?.trim()) {
+    const safeTarget = assertValidGitRef(options.targetBaseRef, "targetBaseRef");
+    const baseRes = runGit(absWt, ["rev-parse", safeTarget]);
+    if (baseRes.ok && baseRes.stdout.trim()) {
+      hasher.update("TARGET_BASE_SHA\n");
+      hasher.update(baseRes.stdout.trim(), "utf8");
+      hasher.update("\n");
+    }
+  }
   const headRes = runGit(absWt, ["rev-parse", "HEAD"]);
   if (headRes.ok && headRes.stdout.trim()) {
     hasher.update("HEAD_SHA\n");
@@ -1887,8 +3497,8 @@ function computeWorktreeArtifactHash(worktreePath, artifactPaths = []) {
     const untracked = untrackedRes.stdout.split("\0").map(normalizeRepoRelPath).filter(Boolean).sort();
     hasher.update("UNTRACKED\n");
     for (const rel of untracked) {
-      const full = assertInsideRoot(join5(absWt, rel), absWt, "untrackedFile");
-      if (existsSync5(full)) {
+      const full = assertInsideRoot(join7(absWt, rel), absWt, "untrackedFile");
+      if (existsSync7(full)) {
         hashFileOrDir(hasher, absWt, full);
       }
     }
@@ -1896,15 +3506,15 @@ function computeWorktreeArtifactHash(worktreePath, artifactPaths = []) {
   if (artifactPaths.length > 0) {
     hasher.update("EXPLICIT_ARTIFACTS\n");
     for (const rawArt of [...artifactPaths].map(normalizeRepoRelPath).filter(Boolean).sort()) {
-      if (isAbsolute2(rawArt) || rawArt.split("/").includes("..")) {
+      if (isAbsolute3(rawArt) || rawArt.split("/").includes("..")) {
         throw new BoardDomainError(
           "WORKTREE_BOUNDARY_VIOLATION",
           `artifactPath escapes worktree: "${rawArt}"`,
           403
         );
       }
-      const full = assertInsideRoot(join5(absWt, rawArt), absWt, "artifactPath");
-      if (existsSync5(full)) {
+      const full = assertInsideRoot(join7(absWt, rawArt), absWt, "artifactPath");
+      if (existsSync7(full)) {
         hashFileOrDir(hasher, absWt, full);
       } else {
         hasher.update(`MISSING:${rawArt}
@@ -1921,43 +3531,72 @@ function runMechanicalGate(input) {
     ...input.packageJsonComparisons ?? {}
   };
   let artifactHash = null;
+  const untrackedAntiCheat = [];
+  const allowedPathViolations = [];
   if (input.worktreePath) {
-    const absWt = resolve4(input.worktreePath);
-    const baseRef = input.baseRef?.trim() || void 0;
+    const absWt = resolve6(input.worktreePath);
+    const baseRef = input.baseRef?.trim() ? assertValidGitRef(input.baseRef, "baseRef") : void 0;
     if (!input.changedPaths) {
       changedPaths = collectWorktreeChangedPaths(absWt, baseRef);
     }
+    if (input.allowedPaths && input.allowedPaths.length > 0) {
+      try {
+        assertWorktreeAllowedPaths(absWt, input.allowedPaths, baseRef);
+      } catch (err) {
+        if (err instanceof BoardDomainError && err.code === "WORKTREE_BOUNDARY_VIOLATION") {
+          allowedPathViolations.push(err.message);
+        } else {
+          throw err;
+        }
+      }
+    }
     if (addedDiffText === void 0) {
-      const diffRes = runGit(absWt, baseRef ? ["diff", baseRef] : ["diff", "HEAD"]);
+      const diffRes = runGit(absWt, baseRef ? ["diff", baseRef, "--"] : ["diff", "HEAD", "--"]);
       addedDiffText = diffRes.ok ? diffRes.stdout : "";
     }
+    untrackedAntiCheat.push(...scanUntrackedFilesAntiCheat(absWt));
     for (const rel of changedPaths) {
       if ((rel === "package.json" || rel.endsWith("/package.json")) && !pkgComparisons[rel]) {
         const refForBase = baseRef ?? "HEAD";
         const beforeRes = runGit(absWt, ["show", `${refForBase}:${rel}`]);
-        const full = resolve4(absWt, rel);
-        const after = existsSync5(full) ? readFileSync3(full, "utf8") : null;
+        const full = resolve6(absWt, rel);
+        const after = existsSync7(full) ? readFileSync4(full, "utf8") : null;
         pkgComparisons[rel] = {
           before: beforeRes.ok ? beforeRes.stdout : null,
           after
         };
       }
     }
-    artifactHash = computeWorktreeArtifactHash(absWt, input.artifactPaths);
+    artifactHash = computeWorktreeArtifactHash(absWt, input.artifactPaths, {
+      targetBaseRef: input.targetBaseRef
+    });
   }
   const pathPolicy = evaluatePathPolicy(changedPaths, {
     packageJsonComparisons: pkgComparisons
   });
+  const diffAntiCheat = addedDiffText ? scanAntiCheatAddedLines(addedDiffText) : [];
+  const antiCheatViolations = [...diffAntiCheat, ...untrackedAntiCheat];
   const testBaseline = input.baseline && input.currentTests ? evaluateTestBaseline(input.baseline, input.currentTests, addedDiffText) : null;
-  const violations = [
-    ...pathPolicy.hardBlocked.map((f) => `hard_blocked:${f.path} (${f.reason})`),
-    ...testBaseline?.violations ?? []
-  ];
-  const passed = pathPolicy.status === "passed" && (testBaseline === null || testBaseline.passed);
+  const seenViolations = /* @__PURE__ */ new Set();
+  const violations = [];
+  const pushUnique = (v) => {
+    if (!seenViolations.has(v)) {
+      seenViolations.add(v);
+      violations.push(v);
+    }
+  };
+  for (const f of pathPolicy.hardBlocked) {
+    pushUnique(`hard_blocked:${f.path} (${f.reason})`);
+  }
+  for (const v of allowedPathViolations) pushUnique(v);
+  for (const v of testBaseline?.violations ?? []) pushUnique(v);
+  for (const v of antiCheatViolations) pushUnique(v);
+  const passed = pathPolicy.status === "passed" && allowedPathViolations.length === 0 && antiCheatViolations.length === 0 && (testBaseline === null || testBaseline.passed);
   return {
     passed,
     pathPolicy,
     testBaseline,
+    antiCheatViolations,
     artifactHash,
     changedPaths,
     violations
@@ -1978,7 +3617,7 @@ function buildBlindReviewPacket(input) {
     artifactHash: input.gateResult.artifactHash,
     mechanicalGateSummary: {
       pathPolicyStatus: input.gateResult.pathPolicy.status,
-      testBaselinePassed: input.gateResult.testBaseline?.passed ?? true,
+      testBaselinePassed: (input.gateResult.testBaseline?.passed ?? true) && input.gateResult.antiCheatViolations.length === 0,
       changedPaths: [...input.gateResult.changedPaths],
       violations: [...input.gateResult.violations]
     },
@@ -1987,10 +3626,13 @@ function buildBlindReviewPacket(input) {
 }
 
 // src/store-slice2.ts
-import { randomUUID } from "node:crypto";
+import { randomUUID as randomUUID3 } from "node:crypto";
 
 // src/memory-outbox-worker.ts
 import { createHash as createHash3 } from "node:crypto";
+var MAX_MEMD_RESPONSE_BYTES = 64 * 1024;
+var SENT_OUTBOX_RETENTION_MS = 7 * 24 * 60 * 60 * 1e3;
+var SENT_OUTBOX_MAX_ROWS = 1e4;
 var REDACT_PATTERNS = [
   {
     re: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
@@ -1999,12 +3641,26 @@ var REDACT_PATTERNS = [
   { re: /\bsk-[A-Za-z0-9_-]{16,}\b/g, replacement: "[REDACTED_API_KEY]" },
   { re: /\bgh[pousr]_[A-Za-z0-9]{20,}\b/g, replacement: "[REDACTED_GH_TOKEN]" },
   { re: /\bAIza[0-9A-Za-z_-]{20,}\b/g, replacement: "[REDACTED_GOOGLE_KEY]" },
+  { re: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, replacement: "[REDACTED_AWS_KEY]" },
+  {
+    re: /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g,
+    replacement: "[REDACTED_JWT]"
+  },
+  {
+    re: /\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|rediss?|amqp|mssql):\/\/[^\s:@'"]+:[^\s@'"]+@[^\s'"]+/gi,
+    replacement: "[REDACTED_DSN]"
+  },
   { re: /(Bearer\s+)[A-Za-z0-9._~+/=-]{12,}/gi, replacement: "$1[REDACTED_TOKEN]" },
   {
-    re: /\b((?:api[_-]?key|access[_-]?token|auth[_-]?token|password|secret)\s*[:=]\s*['"]?)([^\s'"&;]{6,})/gi,
+    re: /\b((?:set-cookie|cookie)\s*[:=]\s*)(?!\[REDACTED)([^\r\n;]{6,})/gi,
+    replacement: "$1[REDACTED_COOKIE]"
+  },
+  {
+    re: /\b((?:api[_-]?key|access[_-]?token|auth[_-]?token|agent[_-]?token|cap[_-]?token|x-task-board-agent-token|private[_-]?key|password|secret|token)\s*[:=]\s*['"]?)(?!\[REDACTED)([^\s'"&;]{6,})/gi,
     replacement: "$1[REDACTED]"
   }
 ];
+var SENSITIVE_KEY_RE = /^(?:password|secret|apiKey|api_key|accessToken|access_token|authorization|token|agentToken|agent_token|capToken|cap_token|cookie|set-cookie|privateKey|private_key|refreshToken|refresh_token|clientSecret|client_secret|dsn|databaseUrl|database_url|x-task-board-agent-token)$/i;
 function redactSensitiveText(input) {
   let out = input;
   for (const rule of REDACT_PATTERNS) {
@@ -2022,7 +3678,7 @@ function redactPayload(value) {
   if (value !== null && typeof value === "object") {
     const out = {};
     for (const [k, v] of Object.entries(value)) {
-      if (/^(?:password|secret|apiKey|api_key|accessToken|access_token|authorization)$/i.test(k)) {
+      if (SENSITIVE_KEY_RE.test(k)) {
         out[k] = "[REDACTED]";
       } else {
         out[k] = redactPayload(v);
@@ -2060,13 +3716,62 @@ function sanitizeMemdSegment(raw, fallback, maxLen = 64) {
   const safeFallback = fallback.replace(/[^a-zA-Z0-9._-]+/g, "_").replace(/^[^a-zA-Z0-9]+/, "");
   return (safeFallback || "tb_id").slice(0, limit);
 }
+function validateLoopbackMemoryEndpoint(rawBase, rawPath) {
+  let parsed;
+  try {
+    parsed = new URL(rawBase);
+  } catch {
+    throw new BoardDomainError("INVALID_INPUT", `Invalid memoryEndpoint URL: "${rawBase}"`, 400);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new BoardDomainError(
+      "INVALID_INPUT",
+      `memoryEndpoint must use http: or https: protocol, got "${parsed.protocol}"`,
+      400
+    );
+  }
+  const host = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  if (host !== "127.0.0.1" && host !== "::1" && host !== "localhost") {
+    throw new BoardDomainError(
+      "INVALID_INPUT",
+      `memoryEndpoint must target a loopback host (127.0.0.1 / ::1 / localhost), got "${host}"`,
+      400
+    );
+  }
+  const base = rawBase.replace(/\/+$/, "");
+  const path = rawPath.startsWith("/") ? rawPath : `/${rawPath}`;
+  return `${base}${path}`;
+}
+async function readBoundedResponseText(res, maxBytes) {
+  const reader = res.body?.getReader();
+  if (!reader) return "";
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {
+        });
+        throw new Error(`memd response exceeded ${maxBytes} byte limit`);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
 var HttpMemoryArchiveTransport = class {
   endpointUrl;
   timeoutMs;
   constructor(options = {}) {
-    const base = (options.endpoint ?? "http://127.0.0.1:7799").replace(/\/+$/, "");
-    const path = (options.path ?? "/local/capture").startsWith("/") ? options.path ?? "/local/capture" : `/${options.path}`;
-    this.endpointUrl = `${base}${path}`;
+    const rawBase = (options.endpoint ?? "http://127.0.0.1:7799").trim();
+    const rawPath = (options.path ?? "/local/capture").trim();
+    this.endpointUrl = validateLoopbackMemoryEndpoint(rawBase, rawPath);
     this.timeoutMs = Math.max(500, options.timeoutMs ?? 5e3);
   }
   async send(item, signal) {
@@ -2130,7 +3835,8 @@ var HttpMemoryArchiveTransport = class {
       }
       let archiveRef;
       try {
-        const json = await res.json();
+        const rawText = await readBoundedResponseText(res, MAX_MEMD_RESPONSE_BYTES);
+        const json = rawText ? JSON.parse(rawText) : {};
         if (typeof json.archiveRef === "string") archiveRef = json.archiveRef;
         else if (typeof json.ref === "string") archiveRef = json.ref;
         else if (typeof json.idempotencyKey === "string") {
@@ -2138,7 +3844,10 @@ var HttpMemoryArchiveTransport = class {
         } else if (typeof json.eventId === "string") {
           archiveRef = `memd://raw/${sessionId}/${json.eventId}`;
         }
-      } catch {
+      } catch (parseErr) {
+        if (parseErr instanceof Error && parseErr.message.includes("byte limit")) {
+          return { ok: false, error: parseErr.message };
+        }
       }
       return { ok: true, archiveRef };
     } catch (err) {
@@ -2185,8 +3894,8 @@ var MemoryOutboxWorker = class {
       }
       const ts = now();
       const res = db.prepare(
-        `INSERT INTO memory_outbox (task_id, spec_version, kind, payload_json, status, attempts, created_at)
-           VALUES (?, ?, ?, ?, 'pending', 0, ?);`
+        `INSERT INTO memory_outbox (task_id, spec_version, kind, payload_json, status, attempts, next_retry_at, created_at)
+           VALUES (?, ?, ?, ?, 'pending', 0, 0, ?);`
       ).run(input.taskId, input.specVersion, input.kind, JSON.stringify(cleanPayload), ts);
       const row = db.prepare("SELECT * FROM memory_outbox WHERE id = ?;").get(Number(res.lastInsertRowid));
       const outbox = decodeOutboxRow(row);
@@ -2244,11 +3953,42 @@ var MemoryOutboxWorker = class {
   requeueFailed(id) {
     return this.store.writeControlTx((db) => {
       const res = id !== void 0 ? db.prepare(
-        "UPDATE memory_outbox SET status = 'pending', attempts = 0, last_error = NULL, next_retry_at = NULL WHERE id = ? AND status = 'failed';"
+        "UPDATE memory_outbox SET status = 'pending', attempts = 0, last_error = NULL, next_retry_at = 0 WHERE id = ? AND status = 'failed';"
       ).run(id) : db.prepare(
-        "UPDATE memory_outbox SET status = 'pending', attempts = 0, last_error = NULL, next_retry_at = NULL WHERE status = 'failed';"
+        "UPDATE memory_outbox SET status = 'pending', attempts = 0, last_error = NULL, next_retry_at = 0 WHERE status = 'failed';"
       ).run();
       return Number(res.changes ?? 0);
+    });
+  }
+  pruneSentOutbox(retentionMs = SENT_OUTBOX_RETENTION_MS, maxRows = SENT_OUTBOX_MAX_ROWS) {
+    return this.store.writeControlTx((db) => {
+      const cutoff = this.nowFn() - Math.max(0, retentionMs);
+      let deleted = 0;
+      const expired = db.prepare(
+        `DELETE FROM memory_outbox
+           WHERE id IN (
+             SELECT id FROM memory_outbox
+             WHERE status = 'sent' AND sent_at < ?
+             ORDER BY sent_at ASC, id ASC
+             LIMIT 1000
+           );`
+      ).run(cutoff);
+      deleted += Number(expired.changes ?? 0);
+      const countRow = db.prepare("SELECT COUNT(*) AS cnt FROM memory_outbox WHERE status = 'sent';").get();
+      const totalSent = Number(countRow?.cnt ?? 0);
+      if (totalSent > maxRows) {
+        const overflow = db.prepare(
+          `DELETE FROM memory_outbox
+             WHERE id IN (
+               SELECT id FROM memory_outbox
+               WHERE status = 'sent'
+               ORDER BY sent_at ASC, id ASC
+               LIMIT ?
+             );`
+        ).run(totalSent - maxRows);
+        deleted += Number(overflow.changes ?? 0);
+      }
+      return deleted;
     });
   }
   flushOnce() {
@@ -2269,8 +4009,8 @@ var MemoryOutboxWorker = class {
       due = this.store.readControl((db) => {
         const rows = db.prepare(
           `SELECT * FROM memory_outbox
-             WHERE status = 'pending' AND (next_retry_at IS NULL OR next_retry_at <= ?)
-             ORDER BY id ASC LIMIT ?;`
+             WHERE status = 'pending' AND next_retry_at <= ?
+             ORDER BY next_retry_at ASC, id ASC LIMIT ?;`
         ).all(nowMs, this.batchSize);
         return rows.map(decodeOutboxRow);
       });
@@ -2293,7 +4033,7 @@ var MemoryOutboxWorker = class {
             const ts = now();
             db.prepare(
               `UPDATE memory_outbox
-               SET status = 'sent', sent_at = ?, last_error = NULL, next_retry_at = NULL, archive_ref = ?
+               SET status = 'sent', sent_at = ?, last_error = NULL, next_retry_at = 0, archive_ref = ?
                WHERE id = ?;`
             ).run(ts, res.archiveRef ?? null, item.id);
             emit({
@@ -2311,7 +4051,7 @@ var MemoryOutboxWorker = class {
             this.maxBackoffMs,
             this.baseBackoffMs * Math.pow(2, Math.max(0, nextAttempts - 1))
           );
-          const nextRetryAt = exhausted ? null : this.nowFn() + backoff;
+          const nextRetryAt = exhausted ? 0 : this.nowFn() + backoff;
           this.store.writeControlTx((db, emit) => {
             db.prepare(
               `UPDATE memory_outbox
@@ -2334,16 +4074,249 @@ var MemoryOutboxWorker = class {
         break;
       }
     }
+    if (report.sent > 0 && !this.stopped) {
+      try {
+        this.pruneSentOutbox();
+      } catch {
+      }
+    }
     return report;
   }
 };
 
+// src/state-machine.ts
+import { createHash as createHash4 } from "node:crypto";
+var ALLOWED_STAGE_TRANSITIONS = {
+  confirm: /* @__PURE__ */ new Set(["queued", "cancelled"]),
+  queued: /* @__PURE__ */ new Set(["confirm", "developing", "cancelled"]),
+  developing: /* @__PURE__ */ new Set(["confirm", "queued", "verifying", "cancelled"]),
+  verifying: /* @__PURE__ */ new Set(["confirm", "developing", "testing", "cancelled"]),
+  testing: /* @__PURE__ */ new Set(["confirm", "developing", "pr_open", "done", "cancelled"]),
+  pr_open: /* @__PURE__ */ new Set(["developing", "done", "cancelled"]),
+  done: /* @__PURE__ */ new Set([]),
+  cancelled: /* @__PURE__ */ new Set([])
+};
+var PAUSABLE_STAGES = /* @__PURE__ */ new Set(["developing", "verifying"]);
+function isTaskActive(stage) {
+  return !TERMINAL_TASK_STAGES.has(stage);
+}
+function canTransitionStage(from, to) {
+  if (from === to) return false;
+  return ALLOWED_STAGE_TRANSITIONS[from].has(to);
+}
+function assertLegalStageTransition(task, to) {
+  if (!canTransitionStage(task.stage, to)) {
+    throw new BoardDomainError(
+      "INVALID_STAGE_TRANSITION",
+      `Illegal stage transition: "${task.stage}" -> "${to}" for task "${task.id}"`,
+      409,
+      { taskId: task.id, from: task.stage, to }
+    );
+  }
+  if (to === "queued" && task.stage === "confirm" && task.specVersion < 1) {
+    throw new BoardDomainError(
+      "INVALID_STAGE_TRANSITION",
+      `Task "${task.id}" must lock spec (specVersion >= 1) before entering queued stage`,
+      409,
+      { taskId: task.id, specVersion: task.specVersion }
+    );
+  }
+  if (task.stoppedReason && to !== "cancelled" && to !== "confirm") {
+    throw new BoardDomainError(
+      "TASK_STOPPED_OFFLINE",
+      `Task "${task.id}" is stopped due to offline/errored node (${task.stoppedReason}); wait for recovery or manually reassign first`,
+      409,
+      { taskId: task.id, stoppedReason: task.stoppedReason, stoppedNodeId: task.stoppedNodeId }
+    );
+  }
+}
+function assertCanPause(task) {
+  if (!PAUSABLE_STAGES.has(task.stage)) {
+    throw new BoardDomainError(
+      "PAUSE_FORBIDDEN",
+      `Cannot pause task "${task.id}" in stage "${task.stage}" (only active developing/verifying tasks can be paused)`,
+      409,
+      { taskId: task.id, stage: task.stage }
+    );
+  }
+  if (!task.claimedByNodeId) {
+    throw new BoardDomainError(
+      "PAUSE_FORBIDDEN",
+      `Cannot pause unclaimed task "${task.id}" (must be claimed and actively running)`,
+      409,
+      { taskId: task.id, stage: task.stage }
+    );
+  }
+  if (task.stoppedReason) {
+    throw new BoardDomainError(
+      "TASK_STOPPED_OFFLINE",
+      `Task "${task.id}" is already stopped due to node unavailability (${task.stoppedReason})`,
+      409,
+      { taskId: task.id, stoppedReason: task.stoppedReason }
+    );
+  }
+  if (task.paused) {
+    throw new BoardDomainError("PAUSE_FORBIDDEN", `Task "${task.id}" is already paused`, 409, {
+      taskId: task.id
+    });
+  }
+}
+function assertCanResume(task) {
+  if (!task.paused) {
+    throw new BoardDomainError("PAUSE_FORBIDDEN", `Task "${task.id}" is not paused`, 409, {
+      taskId: task.id
+    });
+  }
+  if (task.stoppedReason) {
+    throw new BoardDomainError(
+      "TASK_STOPPED_OFFLINE",
+      `Task "${task.id}" cannot resume while stopped for offline node (${task.stoppedReason})`,
+      409,
+      { taskId: task.id, stoppedReason: task.stoppedReason }
+    );
+  }
+}
+function assertSpecVersionFence(task, expectedSpecVersion) {
+  if (!Number.isInteger(expectedSpecVersion) || expectedSpecVersion < 0) {
+    throw new BoardDomainError(
+      "INVALID_INPUT",
+      `expectedSpecVersion must be a non-negative integer, got ${String(expectedSpecVersion)}`,
+      400
+    );
+  }
+  if (expectedSpecVersion !== task.specVersion) {
+    throw new BoardDomainError(
+      "STALE_SPEC_VERSION",
+      `Stale specVersion for task "${task.id}": expected v${task.specVersion}, received v${expectedSpecVersion}`,
+      409,
+      {
+        taskId: task.id,
+        currentSpecVersion: task.specVersion,
+        submittedSpecVersion: expectedSpecVersion
+      }
+    );
+  }
+}
+function assertDistinctReviewSession(implementerSessionId, reviewerSessionId) {
+  const reviewer = reviewerSessionId.trim();
+  if (!reviewer) {
+    throw new BoardDomainError("INVALID_INPUT", "reviewerSessionId must be non-empty", 400);
+  }
+  const implementer = implementerSessionId?.trim();
+  if (implementer && implementer === reviewer) {
+    throw new BoardDomainError(
+      "SAME_SESSION_REVIEW_FORBIDDEN",
+      `Independent blind review cannot share implementer session "${reviewer}"`,
+      409,
+      { sessionId: reviewer }
+    );
+  }
+}
+function normalizeTextHash(text) {
+  const normalized = text.replace(/\r\n/g, "\n");
+  return createHash4("sha256").update(normalized, "utf8").digest("hex");
+}
+var PAUSE_NEGATION_RE = /(?:先别|不要|别|不用|不必|切勿|千万别|do\s+not|don't|dont)\s*(?:暂停|停下|停止|pause|stop)/i;
+var PAUSE_POSITIVE_RE = /(?:^|[\s，,。!！?？;；])(?:暂停|先暂停|停一下|停下来|先停下|pause|hold\s+on)(?:$|[\s，,。!！?？;；]|吧|一下|任务|当前)/i;
+function assertSubstepsJoinBarrier(taskId, toStage, substeps) {
+  if (toStage !== "verifying" && toStage !== "done") return;
+  const blocking = substeps.filter(
+    (s) => s.stale || s.status !== "passed" && s.status !== "integrated"
+  );
+  if (blocking.length > 0) {
+    throw new BoardDomainError(
+      "INVALID_STAGE_TRANSITION",
+      `Cannot transition task "${taskId}" to "${toStage}" while ${blocking.length} unfinished or stale substep(s) remain`,
+      409,
+      {
+        taskId,
+        toStage,
+        blockingSubstepIds: blocking.map((b) => b.id)
+      }
+    );
+  }
+}
+function assertSubstepWriteAllowed(task, kind) {
+  if (kind === "write_code" && task.specVersion < 1) {
+    throw new BoardDomainError(
+      "INVALID_STAGE_TRANSITION",
+      `Cannot create write_code substep for task "${task.id}" before locking spec (specVersion >= 1)`,
+      409,
+      { taskId: task.id, specVersion: task.specVersion }
+    );
+  }
+}
+function detectPauseIntent(text) {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  if (PAUSE_NEGATION_RE.test(trimmed)) return false;
+  return PAUSE_POSITIVE_RE.test(trimmed);
+}
+
 // src/store-slice2.ts
+function loadSubstepDepsMap(db, taskId) {
+  const rows = db.prepare(
+    `SELECT d.substep_id, d.depends_on_substep_id
+       FROM task_substep_deps d
+       INNER JOIN task_substeps s ON s.id = d.substep_id
+       WHERE s.task_id = ?
+       ORDER BY d.depends_on_substep_id ASC;`
+  ).all(taskId);
+  const map = /* @__PURE__ */ new Map();
+  for (const r of rows) {
+    const subId = String(r.substep_id);
+    const depId = String(r.depends_on_substep_id);
+    const list = map.get(subId) ?? [];
+    list.push(depId);
+    map.set(subId, list);
+  }
+  return map;
+}
+function assertNoSubstepCycle(existingEdges, substepId, newDeps) {
+  const adj = /* @__PURE__ */ new Map();
+  for (const [k, v] of existingEdges) {
+    adj.set(k, [...v]);
+  }
+  const cur = new Set(adj.get(substepId) ?? []);
+  for (const d of newDeps) cur.add(d);
+  adj.set(substepId, Array.from(cur));
+  const WHITE = 0;
+  const GRAY = 1;
+  const BLACK = 2;
+  const color = /* @__PURE__ */ new Map();
+  const stack = [];
+  const dfs = (node) => {
+    color.set(node, GRAY);
+    stack.push(node);
+    for (const next of adj.get(node) ?? []) {
+      const c = color.get(next) ?? WHITE;
+      if (c === GRAY) {
+        const cycleStart = stack.indexOf(next);
+        const cycle = [...stack.slice(Math.max(0, cycleStart)), next];
+        throw new BoardDomainError(
+          "SUBSTEP_CYCLE_DETECTED",
+          `Substep dependency cycle detected: ${cycle.join(" -> ")}`,
+          409,
+          { cycle }
+        );
+      }
+      if (c === WHITE) dfs(next);
+    }
+    stack.pop();
+    color.set(node, BLACK);
+  };
+  for (const node of adj.keys()) {
+    if ((color.get(node) ?? WHITE) === WHITE) dfs(node);
+  }
+}
 function createSubstep(store, input) {
   const taskId = assertNonEmptyString(input.taskId, "substep.taskId");
   const title = assertNonEmptyString(input.title, "substep.title");
-  const id = input.id?.trim() || `sub_${randomUUID().slice(0, 8)}`;
+  const id = input.id?.trim() || `sub_${randomUUID3().slice(0, 8)}`;
   const allowedPaths = (input.allowedPaths ?? []).map(normalizeRepoRelPath).filter(Boolean);
+  const dependsOn = Array.from(
+    new Set((input.dependsOnSubstepIds ?? []).map((d) => String(d).trim()).filter(Boolean))
+  );
   return store.writeControlTx((db, emit, now) => {
     const taskRow = db.prepare("SELECT * FROM tasks WHERE id = ?;").get(taskId);
     if (!taskRow) {
@@ -2356,6 +4329,29 @@ function createSubstep(store, input) {
     }
     const project = decodeProjectRow(projRow);
     assertSubstepAllowedForProject(project, input.mode, input.kind);
+    assertSubstepWriteAllowed(task, input.kind);
+    if (dependsOn.length > 0) {
+      if (dependsOn.includes(id)) {
+        throw new BoardDomainError(
+          "SUBSTEP_CYCLE_DETECTED",
+          `Substep "${id}" cannot depend on itself`,
+          409,
+          { cycle: [id, id] }
+        );
+      }
+      for (const depId of dependsOn) {
+        const depRow = db.prepare("SELECT id FROM task_substeps WHERE id = ? AND task_id = ?;").get(depId, taskId);
+        if (!depRow) {
+          throw new BoardDomainError(
+            "NOT_FOUND",
+            `Dependency substep "${depId}" not found on task "${taskId}"`,
+            404
+          );
+        }
+      }
+      const depsMap = loadSubstepDepsMap(db, taskId);
+      assertNoSubstepCycle(depsMap, id, dependsOn);
+    }
     if (input.mode === "parallel" && input.kind === "write_code") {
       if (allowedPaths.length === 0) {
         throw new BoardDomainError(
@@ -2407,10 +4403,21 @@ function createSubstep(store, input) {
       ts,
       ts
     );
+    if (dependsOn.length > 0) {
+      const insertDep = db.prepare(
+        "INSERT INTO task_substep_deps (substep_id, depends_on_substep_id) VALUES (?, ?);"
+      );
+      for (const depId of dependsOn) {
+        insertDep.run(id, depId);
+      }
+    }
     db.prepare("UPDATE tasks SET updated_at = ? WHERE id = ?;").run(ts, taskId);
     db.prepare("UPDATE projects SET updated_at = ? WHERE id = ?;").run(ts, task.projectId);
     const createdRow = db.prepare("SELECT * FROM task_substeps WHERE id = ?;").get(id);
-    const created = decodeSubstepRow(createdRow);
+    const created = {
+      ...decodeSubstepRow(createdRow),
+      dependsOnSubstepIds: dependsOn
+    };
     emit({
       type: "task.substep_created",
       projectId: task.projectId,
@@ -2421,10 +4428,47 @@ function createSubstep(store, input) {
     return created;
   });
 }
+function addSubstepDependency(store, substepId, dependsOnSubstepId) {
+  const cleanSub = assertNonEmptyString(substepId, "substepId");
+  const cleanDep = assertNonEmptyString(dependsOnSubstepId, "dependsOnSubstepId");
+  return store.writeControlTx((db, _emit, now) => {
+    const subRow = db.prepare("SELECT * FROM task_substeps WHERE id = ?;").get(cleanSub);
+    if (!subRow) {
+      throw new BoardDomainError("NOT_FOUND", `Substep "${cleanSub}" not found`, 404);
+    }
+    const sub = decodeSubstepRow(subRow);
+    const depRow = db.prepare("SELECT id FROM task_substeps WHERE id = ? AND task_id = ?;").get(cleanDep, sub.taskId);
+    if (!depRow) {
+      throw new BoardDomainError(
+        "NOT_FOUND",
+        `Dependency substep "${cleanDep}" not found on task "${sub.taskId}"`,
+        404
+      );
+    }
+    const depsMap = loadSubstepDepsMap(db, sub.taskId);
+    assertNoSubstepCycle(depsMap, cleanSub, [cleanDep]);
+    db.prepare(
+      "INSERT OR IGNORE INTO task_substep_deps (substep_id, depends_on_substep_id) VALUES (?, ?);"
+    ).run(cleanSub, cleanDep);
+    db.prepare("UPDATE task_substeps SET updated_at = ? WHERE id = ?;").run(now(), cleanSub);
+    const updatedMap = loadSubstepDepsMap(db, sub.taskId);
+    return {
+      ...sub,
+      dependsOnSubstepIds: updatedMap.get(cleanSub) ?? []
+    };
+  });
+}
 function listSubsteps(store, taskId) {
   return store.readControl((db) => {
     const rows = db.prepare("SELECT * FROM task_substeps WHERE task_id = ? ORDER BY created_at ASC, id ASC;").all(taskId);
-    return rows.map(decodeSubstepRow);
+    const depsMap = loadSubstepDepsMap(db, taskId);
+    return rows.map((row) => {
+      const decoded = decodeSubstepRow(row);
+      return {
+        ...decoded,
+        dependsOnSubstepIds: depsMap.get(decoded.id) ?? []
+      };
+    });
   });
 }
 function updateSubstepStatus(store, substepId, status, verifiedAtHeadSha) {
@@ -2432,6 +4476,27 @@ function updateSubstepStatus(store, substepId, status, verifiedAtHeadSha) {
     const existing = db.prepare("SELECT * FROM task_substeps WHERE id = ?;").get(substepId);
     if (!existing) {
       throw new BoardDomainError("NOT_FOUND", `Substep "${substepId}" not found`, 404);
+    }
+    const sub = decodeSubstepRow(existing);
+    if (status === "running" || status === "passed") {
+      const depRows = db.prepare(
+        `SELECT s.id, s.status, s.stale
+           FROM task_substep_deps d
+           INNER JOIN task_substeps s ON s.id = d.depends_on_substep_id
+           WHERE d.substep_id = ?;`
+      ).all(substepId);
+      const unsatisfied = depRows.filter((r) => {
+        const st = String(r.status);
+        return Number(r.stale) === 1 || st !== "passed" && st !== "integrated";
+      });
+      if (unsatisfied.length > 0) {
+        throw new BoardDomainError(
+          "CONFLICT",
+          `Substep "${substepId}" has unsatisfied upstream dependencies: ${unsatisfied.map((u) => String(u.id)).join(", ")}`,
+          409,
+          { unsatisfiedDependencyIds: unsatisfied.map((u) => String(u.id)) }
+        );
+      }
     }
     const ts = now();
     db.prepare(
@@ -2442,7 +4507,11 @@ function updateSubstepStatus(store, substepId, status, verifiedAtHeadSha) {
        WHERE id = ?;`
     ).run(status, verifiedAtHeadSha ?? null, status, ts, substepId);
     const row = db.prepare("SELECT * FROM task_substeps WHERE id = ?;").get(substepId);
-    return decodeSubstepRow(row);
+    const depsMap = loadSubstepDepsMap(db, sub.taskId);
+    return {
+      ...decodeSubstepRow(row),
+      dependsOnSubstepIds: depsMap.get(substepId) ?? []
+    };
   });
 }
 function markSubstepIntegrated(store, substepId, integratedHeadSha) {
@@ -2602,8 +4671,8 @@ function enqueueFinalArchive(store, taskId) {
     });
     const ts = now();
     const res = db.prepare(
-      `INSERT INTO memory_outbox (task_id, spec_version, kind, payload_json, status, attempts, created_at)
-         VALUES (?, ?, 'final_archive', ?, 'pending', 0, ?);`
+      `INSERT INTO memory_outbox (task_id, spec_version, kind, payload_json, status, attempts, next_retry_at, created_at)
+         VALUES (?, ?, 'final_archive', ?, 'pending', 0, 0, ?);`
     ).run(task.id, task.specVersion, JSON.stringify(payload), ts);
     const outboxRow = db.prepare("SELECT * FROM memory_outbox WHERE id = ?;").get(Number(res.lastInsertRowid));
     const outbox = decodeOutboxRow(outboxRow);
@@ -2687,10 +4756,15 @@ async function executeVerifyAndReview(deps, taskId, implSummary, explicitImplSes
   const project = deps.resolveProject(task.projectId);
   if (!project) return;
   const wt = project.isGitRepo ? getTaskWorktree(store, task.id) : null;
-  const wtPath = wt && existsSync6(wt.worktreePath) ? wt.worktreePath : void 0;
+  const wtPath = wt && existsSync8(wt.worktreePath) ? wt.worktreePath : void 0;
+  const activeSubsteps = listSubsteps(store, task.id).filter(
+    (s) => s.kind === "write_code" && s.allowedPaths.length > 0
+  );
+  const allowedPaths = activeSubsteps.length > 0 ? Array.from(new Set(activeSubsteps.flatMap((s) => s.allowedPaths))) : void 0;
   const gate = runMechanicalGate({
     worktreePath: wtPath,
-    baseRef: wt?.baseHeadSha ?? void 0
+    baseRef: wt?.baseHeadSha ?? void 0,
+    allowedPaths
   });
   if (gate.artifactHash && wt) {
     updateTaskWorktreeHash(store, task.id, gate.artifactHash);
@@ -2893,6 +4967,211 @@ async function executeVerifyAndReview(deps, taskId, implSummary, explicitImplSes
   }
 }
 
+// src/dsh-orchestrator-worktree.ts
+import { existsSync as existsSync9 } from "node:fs";
+function prepareTaskExecutionWorktree(deps) {
+  if (!deps.project.isGitRepo) {
+    return { execCwd: deps.project.rootPath, branchName: null, baseHeadSha: null };
+  }
+  const existingWt = getTaskWorktree(deps.store, deps.task.id);
+  if (existingWt && existsSync9(existingWt.worktreePath)) {
+    return {
+      execCwd: existingWt.worktreePath,
+      branchName: existingWt.branchName,
+      baseHeadSha: existingWt.baseHeadSha
+    };
+  }
+  const wt = createTaskWorktree({
+    projectRoot: deps.project.rootPath,
+    projectId: deps.project.id,
+    taskId: deps.task.id,
+    dshHome: deps.dshHome
+  });
+  upsertTaskWorktree(deps.store, {
+    taskId: deps.task.id,
+    projectId: deps.project.id,
+    worktreePath: wt.worktreePath,
+    branchName: wt.branchName,
+    baseHeadSha: wt.baseHeadSha
+  });
+  attachWorkspaceNodeModulesJunctions(deps.project.rootPath, wt.worktreePath);
+  return { execCwd: wt.worktreePath, branchName: wt.branchName, baseHeadSha: wt.baseHeadSha };
+}
+function commitWorktreeChangesIfClean(input) {
+  if (!input.isGitRepo || !input.branchName) return false;
+  const preGate = runMechanicalGate({ worktreePath: input.execCwd, baseRef: input.baseHeadSha ?? void 0 });
+  if (preGate.pathPolicy.status === "blocked") return false;
+  const st = runGit(input.execCwd, ["status", "--porcelain=v1"]);
+  if (!st.ok || st.stdout.trim().length === 0) return false;
+  const addRes = runGit(input.execCwd, ["add", "-A", "--", ".", ":!node_modules"]);
+  if (!addRes.ok) {
+    input.logger?.warn?.("dsh-task-board: worktree git add failed:", addRes.stderr);
+    return false;
+  }
+  const commitRes = runGit(input.execCwd, [
+    "-c",
+    "user.name=DSH Task Board",
+    "-c",
+    "user.email=tb@local.invalid",
+    "commit",
+    "-m",
+    `feat(task): ${input.task.title.slice(0, 60)} (v${input.task.specVersion})`
+  ]);
+  if (!commitRes.ok) {
+    input.logger?.warn?.("dsh-task-board: worktree git commit failed:", commitRes.stderr);
+    return false;
+  }
+  return true;
+}
+async function executeImplementPhase(deps, task0, project) {
+  const abort = new AbortController();
+  deps.setInFlight(task0.id, { role: "implement", specVersion: task0.specVersion, sessionId: "", abort });
+  let runId = null;
+  let implSessionId = "";
+  let implSummary = "";
+  let nodeId = "";
+  try {
+    const picked = await pickOrchestratorNodeId({
+      store: deps.store,
+      discovery: deps.discovery,
+      task: task0,
+      role: "implement"
+    });
+    if (!picked) {
+      deps.store.markStoppedOffline(task0.id, task0.assignedNodeId || "dsh:default", "\u672C\u673A\u6682\u65E0\u5728\u7EBF DSH \u6A21\u578B\u8282\u70B9");
+      return null;
+    }
+    nodeId = picked;
+    if (abort.signal.aborted || deps.isStopped()) return null;
+    let current = task0;
+    if (current.stage === "queued") {
+      current = deps.harnessPool.dispatchOrClaimTask({
+        taskId: current.id,
+        nodeId,
+        expectedSpecVersion: current.specVersion
+      });
+    }
+    const wt = prepareTaskExecutionWorktree({ store: deps.store, task: current, project, dshHome: deps.dshHome });
+    implSessionId = await createRealOrchestratorSession({
+      sc: deps.sc,
+      workspaceRegistry: deps.workspaceRegistry,
+      discovery: deps.discovery,
+      cwd: wt.execCwd,
+      title: `[\u5F00\u53D1] ${current.title.slice(0, 28)}`,
+      nodeId,
+      signal: abort.signal,
+      logger: deps.logger
+    });
+    if (abort.signal.aborted || deps.isStopped()) {
+      safeCancelOrchestratorSession(deps.sc, implSessionId);
+      return null;
+    }
+    deps.setInFlight(task0.id, { role: "implement", specVersion: current.specVersion, sessionId: implSessionId, abort });
+    const run = deps.store.registerRun({
+      taskId: current.id,
+      specVersion: current.specVersion,
+      role: "implement",
+      nodeId,
+      sessionId: implSessionId
+    });
+    runId = run.id;
+    deps.store.appendMessage({
+      taskId: current.id,
+      senderKind: "ai",
+      senderId: nodeId,
+      senderSessionId: implSessionId,
+      content: project.isGitRepo ? `\u5DF2\u521B\u5EFA\u4ED3\u5916\u9694\u79BB\u526F\u672C\uFF08\u5206\u652F \`${wt.branchName}\`\uFF09\u5E76\u62C9\u8D77\u672C\u673A DSH \u4F1A\u8BDD\u5F00\u59CB\u5B9E\u73B0\u3002\u4F60\u53EF\u4EE5\u70B9\u51FB\u300C\u67E5\u770B AI \u6267\u884C\u8FC7\u7A0B\u300D\u5B9E\u65F6\u56F4\u89C2\u3002` : "\u5DF2\u62C9\u8D77\u672C\u673A DSH \u4F1A\u8BDD\u5728\u76EE\u5F55\u5185\u4E32\u884C\u5B9E\u73B0\uFF08\u975E Git \u6587\u4EF6\u5939\u65E0\u5206\u652F\u9694\u79BB\uFF09\u3002"
+    });
+    const prompt = buildImplementPrompt({
+      task: current,
+      execCwd: wt.execCwd,
+      isGitWorktree: project.isGitRepo,
+      recentMessages: deps.store.listMessages(current.id)
+    });
+    const promoted = await promoteTaskAttachmentsToPromptParts({
+      store: deps.store,
+      taskId: current.id,
+      sessionId: implSessionId,
+      dshHome: deps.dshHome,
+      fileUploads: deps.fileUploads,
+      signal: abort.signal,
+      logger: deps.logger
+    });
+    const turnRes = await runOrchestratorTurn({
+      sc: deps.sc,
+      turnTimeoutMs: deps.turnTimeoutMs,
+      sessionId: implSessionId,
+      promptText: prompt,
+      afterSeq: -1,
+      signal: abort.signal,
+      promoted,
+      logger: deps.logger
+    });
+    implSummary = turnRes.text || "\u5F00\u53D1\u4F1A\u8BDD\u5DF2\u5B8C\u6210\u6267\u884C\u3002";
+    if (!deps.isTaskStillValid(task0.id, current.specVersion, abort.signal)) {
+      deps.store.completeRun({
+        runId: run.id,
+        submittedSpecVersion: current.specVersion,
+        outcome: "failed",
+        summary: "Cancelled or fenced by newer specVersion"
+      });
+      return null;
+    }
+    commitWorktreeChangesIfClean({
+      execCwd: wt.execCwd,
+      branchName: wt.branchName,
+      baseHeadSha: wt.baseHeadSha,
+      isGitRepo: project.isGitRepo,
+      task: current,
+      logger: deps.logger
+    });
+    deps.store.completeRun({
+      runId: run.id,
+      submittedSpecVersion: current.specVersion,
+      outcome: "accepted",
+      summary: implSummary.slice(0, 400)
+    });
+    deps.store.transitionStage({
+      taskId: current.id,
+      toStage: "verifying",
+      expectedSpecVersion: current.specVersion,
+      reason: "implement_completed"
+    });
+    deps.store.appendMessage({
+      taskId: current.id,
+      senderKind: "ai",
+      senderId: nodeId,
+      senderSessionId: implSessionId,
+      content: `\u5F00\u53D1\u5DF2\u5B8C\u6210\uFF0C\u51C6\u5907\u8FDB\u5165\u53CC\u5173\u81EA\u52A8\u68C0\u67E5\uFF1A
+${implSummary.slice(0, 600)}`
+    });
+    return { implSummary, implSessionId, nodeId };
+  } catch (err) {
+    if (runId) {
+      try {
+        deps.store.completeRun({
+          runId,
+          submittedSpecVersion: task0.specVersion,
+          outcome: "failed",
+          summary: err instanceof Error ? err.message : String(err)
+        });
+      } catch {
+      }
+    }
+    if (!abort.signal.aborted && !deps.isStopped()) {
+      deps.store.appendMessage({
+        taskId: task0.id,
+        senderKind: "system",
+        senderId: "orchestrator",
+        content: `\u5F00\u53D1\u4F1A\u8BDD\u5F02\u5E38\u4E2D\u65AD\uFF1A${err instanceof Error ? err.message : String(err)}`
+      });
+    }
+    return null;
+  } finally {
+    deps.clearInFlight(task0.id, abort);
+  }
+}
+
 // src/dsh-session-orchestrator.ts
 var DshSessionOrchestrator = class {
   store;
@@ -2901,6 +5180,8 @@ var DshSessionOrchestrator = class {
   previewManager;
   sc;
   workspaceRegistry;
+  fileUploads;
+  getFileUploads;
   modelDiscovery;
   getModelDiscovery;
   dshHome;
@@ -2917,6 +5198,8 @@ var DshSessionOrchestrator = class {
     this.previewManager = options.previewManager;
     this.sc = options.sessionController;
     this.workspaceRegistry = options.workspaceRegistry;
+    this.fileUploads = options.fileUploads;
+    this.getFileUploads = options.getFileUploads;
     this.modelDiscovery = options.modelDiscovery;
     this.getModelDiscovery = options.getModelDiscovery;
     this.dshHome = options.dshHome;
@@ -2925,9 +5208,7 @@ var DshSessionOrchestrator = class {
   }
   start() {
     if (this.unsubBus || this.stopped) return;
-    this.unsubBus = this.bus.subscribe((ev) => {
-      this.handleEvent(ev);
-    });
+    this.unsubBus = this.bus.subscribe((ev) => this.handleEvent(ev));
   }
   stop() {
     this.stopped = true;
@@ -2937,8 +5218,7 @@ var DshSessionOrchestrator = class {
     }
     for (const [taskId, turn] of this.inFlight) {
       turn.abort.abort();
-      void this.sc.cancel?.({ sessionId: turn.sessionId }).catch(() => {
-      });
+      safeCancelOrchestratorSession(this.sc, turn.sessionId);
       this.inFlight.delete(taskId);
     }
   }
@@ -2978,9 +5258,7 @@ var DshSessionOrchestrator = class {
     if (this.stopped) return;
     queueMicrotask(() => {
       if (this.stopped) return;
-      void work().catch((err) => {
-        this.logger?.warn?.("dsh-task-board: orchestrator task error:", err);
-      });
+      void work().catch((err) => this.logger?.warn?.("dsh-task-board: orchestrator task error:", err));
     });
   }
   handleEvent(ev) {
@@ -2992,25 +5270,19 @@ var DshSessionOrchestrator = class {
     }
     if (ev.type === "task.created") {
       const task = this.store.getTask(taskId);
-      if (task && task.stage === "confirm" && !task.paused) {
-        this.schedule(() => this.runExploreTurn(taskId));
-      }
+      if (task && task.stage === "confirm" && !task.paused) this.schedule(() => this.runExploreTurn(taskId));
       return;
     }
     if (ev.type === "task.message_added") {
       const msg = ev.payload.message;
       if (msg?.senderKind !== "human") return;
       const task = this.store.getTask(taskId);
-      if (task && task.stage === "confirm" && !task.paused) {
-        this.schedule(() => this.runExploreTurn(taskId));
-      }
+      if (task && task.stage === "confirm" && !task.paused) this.schedule(() => this.runExploreTurn(taskId));
       return;
     }
     if (ev.type === "task.spec_locked") {
       const task = this.store.getTask(taskId);
-      if (task && task.stage === "queued" && !task.paused) {
-        this.schedule(() => this.runImplementAndVerify(taskId));
-      }
+      if (task && task.stage === "queued" && !task.paused) this.schedule(() => this.runImplementAndVerify(taskId));
       return;
     }
     if (ev.type === "task.stage_changed") {
@@ -3035,31 +5307,22 @@ var DshSessionOrchestrator = class {
     }
     if (ev.type === "task.testing_verdict") {
       const verdict = String(ev.payload.verdict ?? "");
-      if (verdict === "partial_pass" || verdict === "reject_impl") {
-        this.schedule(() => this.runImplementAndVerify(taskId));
-      } else if (verdict === "reject_spec") {
-        this.schedule(() => this.runExploreTurn(taskId));
-      }
+      if (verdict === "partial_pass" || verdict === "reject_impl") this.schedule(() => this.runImplementAndVerify(taskId));
+      else if (verdict === "reject_spec") this.schedule(() => this.runExploreTurn(taskId));
       return;
     }
     if (ev.type === "task.resumed") {
       const task = this.store.getTask(taskId);
       if (!task) return;
-      if (task.stage === "developing" || task.stage === "queued") {
-        this.schedule(() => this.runImplementAndVerify(taskId));
-      } else if (task.stage === "verifying") {
-        this.schedule(() => this.runVerifyAndReview(taskId, ""));
-      }
+      if (task.stage === "developing" || task.stage === "queued") this.schedule(() => this.runImplementAndVerify(taskId));
+      else if (task.stage === "verifying") this.schedule(() => this.runVerifyAndReview(taskId, ""));
     }
   }
   abortTask(taskId) {
     const active = this.inFlight.get(taskId);
     if (!active) return;
     active.abort.abort();
-    if (active.sessionId) {
-      void this.sc.cancel?.({ sessionId: active.sessionId }).catch(() => {
-      });
-    }
+    safeCancelOrchestratorSession(this.sc, active.sessionId);
     this.inFlight.delete(taskId);
   }
   isTaskStillValid(taskId, expectedSpecVersion, signal) {
@@ -3069,126 +5332,34 @@ var DshSessionOrchestrator = class {
     if (latest.specVersion !== expectedSpecVersion) return null;
     return latest;
   }
-  resolveProject(projectId) {
-    return this.store.listProjects().find((p) => p.id === projectId) ?? null;
-  }
   resolveDiscovery() {
     return this.getModelDiscovery?.() ?? this.modelDiscovery ?? null;
   }
-  async pickNodeId(task, role, forbidNodeId) {
-    const discovery = this.resolveDiscovery();
-    if (role === "review") {
-      if (task.reviewerNodeId && task.reviewerNodeId !== forbidNodeId) {
-        const node = this.store.listNodes().find((n) => n.id === task.reviewerNodeId);
-        if (node && node.connState === "active_online") return node.id;
-      }
-      if (discovery) {
-        return discovery.getDistinctReviewerNodeId(forbidNodeId ?? "");
-      }
-    }
-    if (task.assignedNodeId && task.assignedNodeId !== forbidNodeId) {
-      const assigned = this.store.listNodes().find((n) => n.id === task.assignedNodeId);
-      if (assigned && assigned.connState === "active_online") return assigned.id;
-    }
-    if (discovery) {
-      const def = discovery.getDefaultNodeId();
-      if (def) return def;
-      await discovery.syncModels().catch(() => {
-      });
-      return discovery.getDefaultNodeId();
-    }
-    const online = this.store.listNodes().find(
-      (n) => n.kind === "dsh_local" && n.connState === "active_online"
-    );
-    return online?.id ?? null;
-  }
-  async ensureModelAndTitle(sessionId, nodeId, title, signal) {
-    if (nodeId !== "dsh:default") {
-      const binding = this.resolveDiscovery()?.getModelBinding(nodeId);
-      if (binding && typeof this.sc.selectModel === "function") {
-        try {
-          await this.sc.selectModel(
-            { sessionId, provider: binding.provider, model: binding.model },
-            signal
-          );
-        } catch (err) {
-          this.logger?.warn?.(`dsh-task-board: selectModel failed for ${nodeId}:`, err);
-        }
-      }
-    }
-    if (typeof this.sc.rename === "function") {
-      try {
-        await this.sc.rename({ sessionId, title }, signal);
-      } catch {
-      }
-    }
-  }
-  async createRealSession(cwd, title, nodeId, signal, attachWorkspaceName) {
-    let workspaceId;
-    if (attachWorkspaceName && typeof this.workspaceRegistry?.create === "function") {
-      try {
-        const ws = await this.workspaceRegistry.create(cwd, attachWorkspaceName);
-        workspaceId = ws?.id;
-      } catch {
-        workspaceId = void 0;
-      }
-    }
-    const created = await this.sc.create(
-      workspaceId ? { workspaceId } : { cwd },
-      signal
-    );
-    const sessionId = created.sessionId;
-    await this.ensureModelAndTitle(sessionId, nodeId, title, signal);
-    return sessionId;
-  }
-  async runTurn(sessionId, promptText, afterSeq, signal) {
-    const requestId = `tb_${randomUUID2().slice(0, 12)}`;
-    const promptRes = await this.sc.prompt(
-      {
-        sessionId,
-        requestId,
-        content: [{ type: "text", text: promptText }],
-        mode: "queue"
-      },
-      signal
-    );
-    if (promptRes && promptRes.accepted === false) {
-      throw new Error("DSH session rejected prompt");
-    }
-    const waited = await this.sc.wait(
-      {
-        sessionId,
-        afterSeq,
-        timeoutMs: this.turnTimeoutMs,
-        maxMessages: 24
-      },
-      signal
-    );
-    if (waited.reason === "timeout" || waited.state?.running === true) {
-      throw new Error(`DSH turn incomplete: reason=${waited.reason}`);
-    }
-    const text = extractAssistantTextFromWaitOutput(waited.output?.records);
-    const cursor = typeof waited.state?.cursor === "number" ? waited.state.cursor : afterSeq;
-    return { text, cursor, reason: waited.reason };
+  resolveFileUploads() {
+    return this.getFileUploads?.() ?? this.fileUploads;
   }
   isExternalNode(nodeId) {
     if (!nodeId) return false;
-    const node = this.store.getNode(nodeId);
-    return node?.kind === "external_agent";
+    return this.store.getNode(nodeId)?.kind === "external_agent";
   }
   async runExploreTurn(taskId) {
     if (this.stopped || this.inFlight.has(taskId)) return;
     const task = this.store.getTask(taskId);
     if (!task || task.paused || task.stage !== "confirm") return;
     if (this.isExternalNode(task.assignedNodeId) || this.isExternalNode(task.claimedByNodeId)) return;
-    const project = this.resolveProject(task.projectId);
+    const project = this.store.getProject(task.projectId);
     if (!project) return;
     const abort = new AbortController();
     this.inFlight.set(taskId, { role: "explore", specVersion: task.specVersion, sessionId: "", abort });
     let sessionId = "";
     let runId = null;
     try {
-      const nodeId = await this.pickNodeId(task, "explore");
+      const nodeId = await pickOrchestratorNodeId({
+        store: this.store,
+        discovery: this.resolveDiscovery(),
+        task,
+        role: "explore"
+      });
       if (!nodeId) {
         this.store.markStoppedOffline(task.id, task.assignedNodeId || "dsh:default", "\u672C\u673A\u6682\u65E0\u5728\u7EBF DSH \u6A21\u578B\u8282\u70B9");
         return;
@@ -3200,17 +5371,20 @@ var DshSessionOrchestrator = class {
         sessionId = cached.sessionId;
         afterSeq = cached.lastCursor;
       } else {
-        sessionId = await this.createRealSession(
-          project.rootPath,
-          `[\u6478\u5E95] ${task.title.slice(0, 28)}`,
+        sessionId = await createRealOrchestratorSession({
+          sc: this.sc,
+          workspaceRegistry: this.workspaceRegistry,
+          discovery: this.resolveDiscovery(),
+          cwd: project.rootPath,
+          title: `[\u6478\u5E95] ${task.title.slice(0, 28)}`,
           nodeId,
-          abort.signal,
-          project.name
-        );
+          signal: abort.signal,
+          attachWorkspaceName: project.name,
+          logger: this.logger
+        });
       }
       if (abort.signal.aborted || this.stopped) {
-        void this.sc.cancel?.({ sessionId }).catch(() => {
-        });
+        safeCancelOrchestratorSession(this.sc, sessionId);
         return;
       }
       this.inFlight.set(taskId, { role: "explore", specVersion: task.specVersion, sessionId, abort });
@@ -3228,10 +5402,27 @@ var DshSessionOrchestrator = class {
         projectName: project.name,
         recentMessages: this.store.listMessages(task.id)
       });
-      const result = await this.runTurn(sessionId, prompt, afterSeq, abort.signal);
+      const promoted = await promoteTaskAttachmentsToPromptParts({
+        store: this.store,
+        taskId: task.id,
+        sessionId,
+        dshHome: this.dshHome,
+        fileUploads: this.resolveFileUploads(),
+        signal: abort.signal,
+        logger: this.logger
+      });
+      const result = await runOrchestratorTurn({
+        sc: this.sc,
+        turnTimeoutMs: this.turnTimeoutMs,
+        sessionId,
+        promptText: prompt,
+        afterSeq,
+        signal: abort.signal,
+        promoted,
+        logger: this.logger
+      });
       this.exploreSessionByTask.set(taskId, { sessionId, lastCursor: result.cursor });
-      const still = this.isTaskStillValid(taskId, task.specVersion, abort.signal);
-      if (!still) {
+      if (!this.isTaskStillValid(taskId, task.specVersion, abort.signal)) {
         this.store.completeRun({
           runId: run.id,
           submittedSpecVersion: task.specVersion,
@@ -3241,19 +5432,8 @@ var DshSessionOrchestrator = class {
         return;
       }
       const replyText = result.text || "\uFF08\u672C\u673A DSH \u4F1A\u8BDD\u5DF2\u5B8C\u6210\u6478\u5E95\u4F46\u672A\u8FD4\u56DE\u6587\u672C\uFF0C\u53EF\u70B9\u51FB\u300C\u67E5\u770B AI \u6267\u884C\u8FC7\u7A0B\u300D\u67E5\u770B\u5B8C\u6574\u8F68\u8FF9\u3002\uFF09";
-      this.store.completeRun({
-        runId: run.id,
-        submittedSpecVersion: task.specVersion,
-        outcome: "accepted",
-        summary: replyText.slice(0, 300)
-      });
-      this.store.appendMessage({
-        taskId: task.id,
-        senderKind: "ai",
-        senderId: nodeId,
-        senderSessionId: sessionId,
-        content: replyText
-      });
+      this.store.completeRun({ runId: run.id, submittedSpecVersion: task.specVersion, outcome: "accepted", summary: replyText.slice(0, 300) });
+      this.store.appendMessage({ taskId: task.id, senderKind: "ai", senderId: nodeId, senderSessionId: sessionId, content: replyText });
     } catch (err) {
       if (runId) {
         try {
@@ -3275,9 +5455,7 @@ var DshSessionOrchestrator = class {
         });
       }
     } finally {
-      if (this.inFlight.get(taskId)?.abort === abort) {
-        this.inFlight.delete(taskId);
-      }
+      if (this.inFlight.get(taskId)?.abort === abort) this.inFlight.delete(taskId);
     }
   }
   async runImplementAndVerify(taskId) {
@@ -3285,184 +5463,32 @@ var DshSessionOrchestrator = class {
     const task0 = this.store.getTask(taskId);
     if (!task0 || task0.paused || task0.stage !== "queued" && task0.stage !== "developing") return;
     if (this.isExternalNode(task0.assignedNodeId) || this.isExternalNode(task0.claimedByNodeId)) return;
-    const project = this.resolveProject(task0.projectId);
+    const project = this.store.getProject(task0.projectId);
     if (!project) return;
-    const abort = new AbortController();
-    this.inFlight.set(taskId, { role: "implement", specVersion: task0.specVersion, sessionId: "", abort });
-    let runId = null;
-    let implSessionId = "";
-    let implSummary = "";
-    let nodeId = "";
-    let execCwd = project.rootPath;
-    let branchName = null;
-    let baseHeadSha = null;
-    try {
-      const picked = await this.pickNodeId(task0, "implement");
-      if (!picked) {
-        this.store.markStoppedOffline(task0.id, task0.assignedNodeId || "dsh:default", "\u672C\u673A\u6682\u65E0\u5728\u7EBF DSH \u6A21\u578B\u8282\u70B9");
-        return;
-      }
-      nodeId = picked;
-      if (abort.signal.aborted || this.stopped) return;
-      let current = task0;
-      if (current.stage === "queued") {
-        current = this.harnessPool.dispatchOrClaimTask({
-          taskId: current.id,
-          nodeId,
-          expectedSpecVersion: current.specVersion
-        });
-      }
-      if (project.isGitRepo) {
-        const existingWt = getTaskWorktree(this.store, current.id);
-        if (existingWt && existsSync7(existingWt.worktreePath)) {
-          execCwd = existingWt.worktreePath;
-          branchName = existingWt.branchName;
-          baseHeadSha = existingWt.baseHeadSha;
-        } else {
-          const wt = createTaskWorktree({
-            projectRoot: project.rootPath,
-            projectId: project.id,
-            taskId: current.id,
-            dshHome: this.dshHome
-          });
-          upsertTaskWorktree(this.store, {
-            taskId: current.id,
-            projectId: project.id,
-            worktreePath: wt.worktreePath,
-            branchName: wt.branchName,
-            baseHeadSha: wt.baseHeadSha
-          });
-          attachWorkspaceNodeModulesJunctions(project.rootPath, wt.worktreePath);
-          execCwd = wt.worktreePath;
-          branchName = wt.branchName;
-          baseHeadSha = wt.baseHeadSha;
-        }
-      }
-      implSessionId = await this.createRealSession(
-        execCwd,
-        `[\u5F00\u53D1] ${current.title.slice(0, 28)}`,
-        nodeId,
-        abort.signal
-      );
-      if (abort.signal.aborted || this.stopped) {
-        void this.sc.cancel?.({ sessionId: implSessionId }).catch(() => {
-        });
-        return;
-      }
-      this.inFlight.set(taskId, {
-        role: "implement",
-        specVersion: current.specVersion,
-        sessionId: implSessionId,
-        abort
-      });
-      const run = this.store.registerRun({
-        taskId: current.id,
-        specVersion: current.specVersion,
-        role: "implement",
-        nodeId,
-        sessionId: implSessionId
-      });
-      runId = run.id;
-      this.store.appendMessage({
-        taskId: current.id,
-        senderKind: "ai",
-        senderId: nodeId,
-        senderSessionId: implSessionId,
-        content: project.isGitRepo ? `\u5DF2\u521B\u5EFA\u4ED3\u5916\u9694\u79BB\u526F\u672C\uFF08\u5206\u652F \`${branchName}\`\uFF09\u5E76\u62C9\u8D77\u672C\u673A DSH \u4F1A\u8BDD\u5F00\u59CB\u5B9E\u73B0\u3002\u4F60\u53EF\u4EE5\u70B9\u51FB\u300C\u67E5\u770B AI \u6267\u884C\u8FC7\u7A0B\u300D\u5B9E\u65F6\u56F4\u89C2\u3002` : "\u5DF2\u62C9\u8D77\u672C\u673A DSH \u4F1A\u8BDD\u5728\u76EE\u5F55\u5185\u4E32\u884C\u5B9E\u73B0\uFF08\u975E Git \u6587\u4EF6\u5939\u65E0\u5206\u652F\u9694\u79BB\uFF09\u3002"
-      });
-      const prompt = buildImplementPrompt({
-        task: current,
-        execCwd,
-        isGitWorktree: project.isGitRepo,
-        recentMessages: this.store.listMessages(current.id)
-      });
-      const turnRes = await this.runTurn(implSessionId, prompt, -1, abort.signal);
-      implSummary = turnRes.text || "\u5F00\u53D1\u4F1A\u8BDD\u5DF2\u5B8C\u6210\u6267\u884C\u3002";
-      const still = this.isTaskStillValid(taskId, current.specVersion, abort.signal);
-      if (!still) {
-        this.store.completeRun({
-          runId: run.id,
-          submittedSpecVersion: current.specVersion,
-          outcome: "failed",
-          summary: "Cancelled or fenced by newer specVersion"
-        });
-        return;
-      }
-      if (project.isGitRepo && branchName) {
-        const preGate = runMechanicalGate({
-          worktreePath: execCwd,
-          baseRef: baseHeadSha ?? void 0
-        });
-        if (preGate.pathPolicy.status !== "blocked") {
-          const st = runGit(execCwd, ["status", "--porcelain=v1"]);
-          if (st.ok && st.stdout.trim().length > 0) {
-            const addRes = runGit(execCwd, ["add", "-A", "--", ".", ":!node_modules"]);
-            if (!addRes.ok) {
-              this.logger?.warn?.("dsh-task-board: worktree git add failed:", addRes.stderr);
-            } else {
-              const commitRes = runGit(execCwd, [
-                "-c",
-                "user.name=DSH Task Board",
-                "-c",
-                "user.email=tb@local.invalid",
-                "commit",
-                "-m",
-                `feat(task): ${current.title.slice(0, 60)} (v${current.specVersion})`
-              ]);
-              if (!commitRes.ok) {
-                this.logger?.warn?.("dsh-task-board: worktree git commit failed:", commitRes.stderr);
-              }
-            }
-          }
-        }
-      }
-      this.store.completeRun({
-        runId: run.id,
-        submittedSpecVersion: current.specVersion,
-        outcome: "accepted",
-        summary: implSummary.slice(0, 400)
-      });
-      this.store.transitionStage({
-        taskId: current.id,
-        toStage: "verifying",
-        expectedSpecVersion: current.specVersion,
-        reason: "implement_completed"
-      });
-      this.store.appendMessage({
-        taskId: current.id,
-        senderKind: "ai",
-        senderId: nodeId,
-        senderSessionId: implSessionId,
-        content: `\u5F00\u53D1\u5DF2\u5B8C\u6210\uFF0C\u51C6\u5907\u8FDB\u5165\u53CC\u5173\u81EA\u52A8\u68C0\u67E5\uFF1A
-${implSummary.slice(0, 600)}`
-      });
-    } catch (err) {
-      if (runId) {
-        try {
-          this.store.completeRun({
-            runId,
-            submittedSpecVersion: task0.specVersion,
-            outcome: "failed",
-            summary: err instanceof Error ? err.message : String(err)
-          });
-        } catch {
-        }
-      }
-      if (!abort.signal.aborted && !this.stopped) {
-        this.store.appendMessage({
-          taskId: task0.id,
-          senderKind: "system",
-          senderId: "orchestrator",
-          content: `\u5F00\u53D1\u4F1A\u8BDD\u5F02\u5E38\u4E2D\u65AD\uFF1A${err instanceof Error ? err.message : String(err)}`
-        });
-      }
-      return;
-    } finally {
-      if (this.inFlight.get(taskId)?.abort === abort) {
-        this.inFlight.delete(taskId);
-      }
+    const handoff = await executeImplementPhase(
+      {
+        store: this.store,
+        harnessPool: this.harnessPool,
+        sc: this.sc,
+        workspaceRegistry: this.workspaceRegistry,
+        discovery: this.resolveDiscovery(),
+        fileUploads: this.resolveFileUploads(),
+        dshHome: this.dshHome,
+        turnTimeoutMs: this.turnTimeoutMs,
+        isStopped: () => this.stopped,
+        setInFlight: (id, turn) => this.inFlight.set(id, turn),
+        clearInFlight: (id, abort) => {
+          if (this.inFlight.get(id)?.abort === abort) this.inFlight.delete(id);
+        },
+        isTaskStillValid: (id, specV, sig) => this.isTaskStillValid(id, specV, sig),
+        logger: this.logger
+      },
+      task0,
+      project
+    );
+    if (handoff) {
+      await this.runVerifyAndReview(taskId, handoff.implSummary, handoff.implSessionId, handoff.nodeId);
     }
-    await this.runVerifyAndReview(taskId, implSummary, implSessionId, nodeId);
   }
   async runVerifyAndReview(taskId, implSummary, explicitImplSessionId, explicitImplNodeId) {
     await executeVerifyAndReview(
@@ -3476,14 +5502,34 @@ ${implSummary.slice(0, 600)}`
         clearInFlight: (id, abort) => {
           if (this.inFlight.get(id)?.abort === abort) this.inFlight.delete(id);
         },
-        resolveProject: (pid) => this.resolveProject(pid),
-        pickNodeId: (t, role, forbid) => this.pickNodeId(t, role, forbid),
-        createRealSession: (cwd, title, nodeId, sig) => this.createRealSession(cwd, title, nodeId, sig),
-        cancelSession: (sid) => {
-          void this.sc.cancel?.({ sessionId: sid }).catch(() => {
-          });
-        },
-        runTurn: (sid, prompt, afterSeq, sig) => this.runTurn(sid, prompt, afterSeq, sig),
+        resolveProject: (pid) => this.store.getProject(pid),
+        pickNodeId: (t, role, forbid) => pickOrchestratorNodeId({
+          store: this.store,
+          discovery: this.resolveDiscovery(),
+          task: t,
+          role,
+          forbidNodeId: forbid
+        }),
+        createRealSession: (cwd, title, nodeId, sig) => createRealOrchestratorSession({
+          sc: this.sc,
+          workspaceRegistry: this.workspaceRegistry,
+          discovery: this.resolveDiscovery(),
+          cwd,
+          title,
+          nodeId,
+          signal: sig,
+          logger: this.logger
+        }),
+        cancelSession: (sid) => safeCancelOrchestratorSession(this.sc, sid),
+        runTurn: (sid, prompt, afterSeq, sig) => runOrchestratorTurn({
+          sc: this.sc,
+          turnTimeoutMs: this.turnTimeoutMs,
+          sessionId: sid,
+          promptText: prompt,
+          afterSeq,
+          signal: sig,
+          logger: this.logger
+        }),
         isTaskStillValid: (id, specV, sig) => this.isTaskStillValid(id, specV, sig),
         logWarn: (msg, err) => this.logger?.warn?.(msg, err)
       },
@@ -3495,9 +5541,1150 @@ ${implSummary.slice(0, 600)}`
   }
 };
 
+// src/http-routes-attachments.ts
+import { createHash as createHash5, randomUUID as randomUUID4 } from "node:crypto";
+import {
+  createReadStream as createReadStream2,
+  createWriteStream,
+  existsSync as existsSync10,
+  readFileSync as readFileSync5,
+  renameSync as renameSync2,
+  statSync as statSync3,
+  unlinkSync as unlinkSync5,
+  writeFileSync as writeFileSync3
+} from "node:fs";
+import { join as join8 } from "node:path";
+
+// src/attachment-security.ts
+var MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+var MAX_IMAGE_DIMENSION = 8192;
+var MAX_IMAGE_PIXELS = 335e5;
+var MAX_GIF_DIMENSION = 4096;
+var MAX_PNG_METADATA_BYTES = 256 * 1024;
+var MIME_TO_EXT = {
+  "image/png": "png",
+  "image/jpeg": "jpg",
+  "image/webp": "webp",
+  "image/gif": "gif",
+  "text/plain": "txt"
+};
+var FORBIDDEN_MIMES = /* @__PURE__ */ new Set([
+  "image/svg+xml",
+  "text/html",
+  "application/xhtml+xml",
+  "application/javascript",
+  "text/javascript",
+  "application/ecmascript",
+  "text/ecmascript",
+  "application/x-javascript"
+]);
+var FORBIDDEN_EXTENSIONS = /* @__PURE__ */ new Set([
+  ".svg",
+  ".svgz",
+  ".html",
+  ".htm",
+  ".xhtml",
+  ".js",
+  ".mjs",
+  ".cjs"
+]);
+var PNG_MAGIC = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+var PNG_METADATA_CHUNKS = /* @__PURE__ */ new Set(["zTXt", "iCCP", "iTXt", "tEXt"]);
+var UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });
+function rejectMime(message, details) {
+  throw new BoardDomainError("ATTACHMENT_MIME_MISMATCH", message, 415, details);
+}
+function normalizeDeclaredMime(raw) {
+  if (!raw) return "";
+  const base = raw.split(";", 1)[0]?.trim().toLowerCase() ?? "";
+  if (base === "image/jpg") return "image/jpeg";
+  return base;
+}
+function sanitizeAttachmentFilename(rawName) {
+  const raw = (rawName ?? "").replace(/[\x00-\x1f\x7f]/g, "").trim();
+  const base = raw.split(/[\\/]/).pop()?.trim() ?? "";
+  const cleaned = base.replace(/[:<>|?*"]/g, "_").replace(/\.\.+/g, ".").replace(/^\.+/, "").trim().slice(0, 120);
+  return cleaned || "attachment";
+}
+function buildAttachmentContentDisposition(filename, disposition) {
+  const safe = sanitizeAttachmentFilename(filename);
+  const asciiFallback = safe.replace(/[^\x20-\x7e]/g, "_").replace(/["\\;]/g, "_") || "attachment";
+  const encoded = encodeURIComponent(safe).replace(
+    /[!'()*]/g,
+    (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`
+  );
+  return `${disposition}; filename="${asciiFallback}"; filename*=UTF-8''${encoded}`;
+}
+function assertDimensionsWithinCap(width, height, maxDim, format) {
+  if (!Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0) {
+    rejectMime(`Invalid ${format} image dimensions`, { format, width, height });
+  }
+  if (width > maxDim || height > maxDim) {
+    rejectMime(`${format} dimensions ${width}x${height} exceed ${maxDim}x${maxDim} limit`, {
+      reason: "PIXEL_BOMB",
+      format,
+      width,
+      height,
+      maxDim
+    });
+  }
+  if (width * height > MAX_IMAGE_PIXELS) {
+    rejectMime(
+      `${format} total pixel count (${width * height}) exceeds ${MAX_IMAGE_PIXELS} limit`,
+      { reason: "PIXEL_BOMB", format, width, height, maxPixels: MAX_IMAGE_PIXELS }
+    );
+  }
+}
+function inspectPng(buf) {
+  if (buf.length < 33) {
+    rejectMime("Truncated PNG image");
+  }
+  let offset = 8;
+  let width = 0;
+  let height = 0;
+  let sawIhdr = false;
+  let sawIend = false;
+  let cumulativeMetadataBytes = 0;
+  while (offset < buf.length) {
+    if (offset + 12 > buf.length) {
+      rejectMime("Truncated PNG chunk header");
+    }
+    const chunkLen = buf.readUInt32BE(offset);
+    const chunkType = buf.subarray(offset + 4, offset + 8).toString("latin1");
+    const dataStart = offset + 8;
+    const chunkEnd = dataStart + chunkLen + 4;
+    if (chunkLen > 2147483647 || chunkEnd > buf.length) {
+      rejectMime(`Malformed PNG chunk "${chunkType}" extends beyond file boundary`);
+    }
+    if (!sawIhdr) {
+      if (chunkType !== "IHDR" || chunkLen !== 13) {
+        rejectMime("PNG must begin with a valid 13-byte IHDR chunk");
+      }
+      width = buf.readUInt32BE(dataStart);
+      height = buf.readUInt32BE(dataStart + 4);
+      assertDimensionsWithinCap(width, height, MAX_IMAGE_DIMENSION, "PNG");
+      sawIhdr = true;
+    } else if (PNG_METADATA_CHUNKS.has(chunkType)) {
+      cumulativeMetadataBytes += chunkLen;
+      if (cumulativeMetadataBytes > MAX_PNG_METADATA_BYTES) {
+        rejectMime(
+          `PNG metadata chunks (${cumulativeMetadataBytes} B) exceed ${MAX_PNG_METADATA_BYTES} B limit`,
+          { reason: "PNG_METADATA_BOMB", metadataBytes: cumulativeMetadataBytes }
+        );
+      }
+    }
+    if (chunkType === "IEND") {
+      if (chunkLen !== 0) {
+        rejectMime("PNG IEND chunk must have zero length");
+      }
+      if (chunkEnd < buf.length) {
+        rejectMime("Trailing bytes detected after PNG IEND chunk (polyglot payload rejected)", {
+          reason: "TRAILING_BYTES_POLYGLOT",
+          format: "PNG",
+          trailingBytes: buf.length - chunkEnd
+        });
+      }
+      sawIend = true;
+      break;
+    }
+    offset = chunkEnd;
+  }
+  if (!sawIhdr || !sawIend) {
+    rejectMime("PNG image missing required IHDR or IEND chunk");
+  }
+  return { width, height };
+}
+var JPEG_SOF_MARKERS = /* @__PURE__ */ new Set([
+  192,
+  193,
+  194,
+  195,
+  197,
+  198,
+  199,
+  201,
+  202,
+  203,
+  205,
+  206,
+  207
+]);
+function inspectJpeg(buf) {
+  if (buf.length < 4 || buf[0] !== 255 || buf[1] !== 216) {
+    rejectMime("Malformed JPEG header");
+  }
+  let pos = 2;
+  let width = 0;
+  let height = 0;
+  let sawSof = false;
+  let sawEoi = false;
+  while (pos < buf.length) {
+    if (buf[pos] !== 255) {
+      rejectMime("Malformed JPEG marker alignment");
+    }
+    while (pos < buf.length && buf[pos] === 255) pos += 1;
+    if (pos >= buf.length) {
+      rejectMime("Truncated JPEG marker");
+    }
+    const marker = buf[pos];
+    pos += 1;
+    if (marker === 217) {
+      if (pos < buf.length) {
+        rejectMime("Trailing bytes detected after JPEG EOI marker (polyglot payload rejected)", {
+          reason: "TRAILING_BYTES_POLYGLOT",
+          format: "JPEG",
+          trailingBytes: buf.length - pos
+        });
+      }
+      sawEoi = true;
+      break;
+    }
+    if (marker === 1 || marker >= 208 && marker <= 215) {
+      continue;
+    }
+    if (pos + 2 > buf.length) {
+      rejectMime("Truncated JPEG segment length");
+    }
+    const segLen = buf.readUInt16BE(pos);
+    if (segLen < 2 || pos + segLen > buf.length) {
+      rejectMime("Invalid JPEG segment length");
+    }
+    if (JPEG_SOF_MARKERS.has(marker)) {
+      if (segLen < 7) rejectMime("Truncated JPEG SOF segment");
+      height = buf.readUInt16BE(pos + 3);
+      width = buf.readUInt16BE(pos + 5);
+      assertDimensionsWithinCap(width, height, MAX_IMAGE_DIMENSION, "JPEG");
+      sawSof = true;
+    }
+    pos += segLen;
+    if (marker === 218) {
+      let foundNextMarker = false;
+      while (pos < buf.length) {
+        if (buf[pos] !== 255) {
+          pos += 1;
+          continue;
+        }
+        const markerStart = pos;
+        while (pos < buf.length && buf[pos] === 255) pos += 1;
+        if (pos >= buf.length) {
+          rejectMime("Truncated JPEG entropy scan data");
+        }
+        const nextByte = buf[pos];
+        if (nextByte === 0 || nextByte >= 208 && nextByte <= 215) {
+          pos += 1;
+          continue;
+        }
+        pos = markerStart;
+        foundNextMarker = true;
+        break;
+      }
+      if (!foundNextMarker) {
+        rejectMime("JPEG image missing EOI marker");
+      }
+    }
+  }
+  if (!sawSof || !sawEoi) {
+    rejectMime("JPEG image missing required SOF frame dimensions or EOI marker");
+  }
+  return { width, height };
+}
+function inspectWebp(buf) {
+  if (buf.length < 21) rejectMime("Truncated WebP image");
+  const riffSize = buf.readUInt32LE(4);
+  const expectedLen = 8 + riffSize;
+  if (expectedLen < buf.length) {
+    rejectMime("Trailing bytes detected after WebP RIFF container (polyglot payload rejected)", {
+      reason: "TRAILING_BYTES_POLYGLOT",
+      format: "WebP",
+      trailingBytes: buf.length - expectedLen
+    });
+  }
+  if (expectedLen > buf.length) {
+    rejectMime("Truncated WebP RIFF container");
+  }
+  const chunk = buf.subarray(12, 16).toString("latin1");
+  let width = 0;
+  let height = 0;
+  if (chunk === "VP8X") {
+    if (buf.length < 30) rejectMime("Truncated WebP VP8X header");
+    width = 1 + (buf[24] | buf[25] << 8 | buf[26] << 16);
+    height = 1 + (buf[27] | buf[28] << 8 | buf[29] << 16);
+  } else if (chunk === "VP8 ") {
+    if (buf.length < 30 || buf[23] !== 157 || buf[24] !== 1 || buf[25] !== 42) {
+      rejectMime("Malformed WebP VP8 keyframe header");
+    }
+    width = buf.readUInt16LE(26) & 16383;
+    height = buf.readUInt16LE(28) & 16383;
+  } else if (chunk === "VP8L") {
+    if (buf.length < 25 || buf[20] !== 47) {
+      rejectMime("Malformed WebP VP8L header");
+    }
+    const bits = buf.readUInt32LE(21);
+    width = (bits & 16383) + 1;
+    height = (bits >> 14 & 16383) + 1;
+  } else {
+    rejectMime(`Unsupported WebP chunk "${chunk}"`);
+  }
+  assertDimensionsWithinCap(width, height, MAX_IMAGE_DIMENSION, "WebP");
+  return { width, height };
+}
+function skipGifSubBlocks(buf, startPos) {
+  let pos = startPos;
+  while (pos < buf.length) {
+    const subLen = buf[pos++];
+    if (subLen === 0) return pos;
+    if (pos + subLen > buf.length) {
+      rejectMime("Truncated GIF data sub-block");
+    }
+    pos += subLen;
+  }
+  rejectMime("Unterminated GIF data sub-block sequence");
+}
+function inspectGif(buf) {
+  if (buf.length < 14) rejectMime("Truncated GIF image");
+  const width = buf.readUInt16LE(6);
+  const height = buf.readUInt16LE(8);
+  assertDimensionsWithinCap(width, height, MAX_GIF_DIMENSION, "GIF");
+  const packed = buf[10];
+  let pos = 13;
+  if ((packed & 128) !== 0) {
+    const gctBytes = 3 * (1 << (packed & 7) + 1);
+    pos += gctBytes;
+    if (pos >= buf.length) {
+      rejectMime("Truncated GIF global color table");
+    }
+  }
+  let sawTrailer = false;
+  while (pos < buf.length) {
+    const introducer = buf[pos++];
+    if (introducer === 59) {
+      if (pos < buf.length) {
+        rejectMime("Trailing bytes detected after GIF trailer (polyglot payload rejected)", {
+          reason: "TRAILING_BYTES_POLYGLOT",
+          format: "GIF",
+          trailingBytes: buf.length - pos
+        });
+      }
+      sawTrailer = true;
+      break;
+    }
+    if (introducer === 44) {
+      if (pos + 9 > buf.length) {
+        rejectMime("Truncated GIF image descriptor");
+      }
+      const frameW = buf.readUInt16LE(pos + 4);
+      const frameH = buf.readUInt16LE(pos + 6);
+      if (frameW > MAX_GIF_DIMENSION || frameH > MAX_GIF_DIMENSION || frameW * frameH > MAX_IMAGE_PIXELS) {
+        rejectMime(`GIF frame dimensions ${frameW}x${frameH} exceed limit`, {
+          reason: "PIXEL_BOMB",
+          format: "GIF",
+          width: frameW,
+          height: frameH
+        });
+      }
+      const imgPacked = buf[pos + 8];
+      pos += 9;
+      if ((imgPacked & 128) !== 0) {
+        const lctBytes = 3 * (1 << (imgPacked & 7) + 1);
+        pos += lctBytes;
+      }
+      if (pos >= buf.length) {
+        rejectMime("Truncated GIF image LZW data");
+      }
+      pos += 1;
+      pos = skipGifSubBlocks(buf, pos);
+      continue;
+    }
+    if (introducer === 33) {
+      if (pos >= buf.length) {
+        rejectMime("Truncated GIF extension block");
+      }
+      pos += 1;
+      pos = skipGifSubBlocks(buf, pos);
+      continue;
+    }
+    rejectMime(`Malformed GIF block introducer 0x${introducer.toString(16)}`, {
+      format: "GIF"
+    });
+  }
+  if (!sawTrailer) {
+    rejectMime("GIF image missing trailer byte", {
+      reason: "TRAILING_BYTES_POLYGLOT",
+      format: "GIF"
+    });
+  }
+  return { width, height };
+}
+var ACTIVE_TEXT_PATTERNS = [
+  /^\s*(?:<\?xml[\s\S]{0,400}?)?<svg\b/i,
+  /<svg\b[^>]*xmlns\s*=\s*['"]http:\/\/www\.w3\.org\/2000\/svg['"]/i,
+  /^\s*<!doctype\s+html\b/i,
+  /^\s*<html\b/i,
+  /<script\b/i,
+  /<iframe\b/i,
+  /<object\b/i,
+  /<embed\b/i
+];
+function inspectPlainUtf8Text(buf) {
+  if (buf.includes(0)) {
+    rejectMime("Binary NUL byte (0x00) rejected in plain text attachment", {
+      reason: "NUL_BYTE_IN_TEXT"
+    });
+  }
+  let decoded;
+  try {
+    decoded = UTF8_DECODER.decode(buf);
+  } catch {
+    rejectMime("Unsupported binary file or invalid UTF-8 text", { reason: "INVALID_UTF8" });
+  }
+  const sample = decoded.replace(/^\ufeff/, "").slice(0, 8192);
+  for (const pat of ACTIVE_TEXT_PATTERNS) {
+    if (pat.test(sample)) {
+      rejectMime("Active SVG/HTML/script markup is forbidden in attachments", {
+        reason: "ACTIVE_MARKUP_FORBIDDEN"
+      });
+    }
+  }
+}
+function getLowerExtension(filename) {
+  const safe = sanitizeAttachmentFilename(filename);
+  const dot = safe.lastIndexOf(".");
+  return dot >= 0 ? safe.slice(dot).toLowerCase() : "";
+}
+function assertDeclaredCompatibility(sniffed, declaredMime, originalName) {
+  if (declaredMime && declaredMime !== "application/octet-stream") {
+    if (FORBIDDEN_MIMES.has(declaredMime)) {
+      rejectMime(`Forbidden attachment MIME type "${declaredMime}"`, { declaredMime });
+    }
+    if (declaredMime !== sniffed) {
+      rejectMime(`Declared MIME "${declaredMime}" does not match sniffed "${sniffed}"`, {
+        declaredMime,
+        sniffedMime: sniffed
+      });
+    }
+  }
+  const ext = getLowerExtension(originalName);
+  if (ext && FORBIDDEN_EXTENSIONS.has(ext)) {
+    rejectMime(`Forbidden attachment file extension "${ext}"`, { extension: ext });
+  }
+  if (sniffed === "text/plain" && (ext === ".png" || ext === ".jpg" || ext === ".jpeg" || ext === ".webp" || ext === ".gif")) {
+    rejectMime(`Image file extension "${ext}" does not match plain text content`, {
+      extension: ext,
+      sniffedMime: sniffed
+    });
+  }
+}
+function sniffAndValidateAttachment(buf, options = {}) {
+  if (buf.length > MAX_ATTACHMENT_BYTES) {
+    throw new BoardDomainError(
+      "ATTACHMENT_TOO_LARGE",
+      `Attachment size (${buf.length} B) exceeds ${MAX_ATTACHMENT_BYTES} B limit`,
+      413,
+      { sizeBytes: buf.length, maxBytes: MAX_ATTACHMENT_BYTES }
+    );
+  }
+  if (buf.length === 0) {
+    throw new BoardDomainError("INVALID_INPUT", "Attachment payload must not be empty", 400);
+  }
+  const declaredMime = normalizeDeclaredMime(options.declaredMime);
+  if (declaredMime && FORBIDDEN_MIMES.has(declaredMime)) {
+    rejectMime(`Forbidden attachment MIME type "${declaredMime}"`, { declaredMime });
+  }
+  const ext = getLowerExtension(options.originalName);
+  if (ext && FORBIDDEN_EXTENSIONS.has(ext)) {
+    rejectMime(`Forbidden attachment file extension "${ext}"`, { extension: ext });
+  }
+  if (buf.length >= 8 && buf.subarray(0, 8).equals(PNG_MAGIC)) {
+    const { width, height } = inspectPng(buf);
+    assertDeclaredCompatibility("image/png", declaredMime, options.originalName);
+    return {
+      mimeType: "image/png",
+      extension: MIME_TO_EXT["image/png"],
+      width,
+      height,
+      sizeBytes: buf.length
+    };
+  }
+  if (buf.length >= 3 && buf[0] === 255 && buf[1] === 216 && buf[2] === 255) {
+    const { width, height } = inspectJpeg(buf);
+    assertDeclaredCompatibility("image/jpeg", declaredMime, options.originalName);
+    return {
+      mimeType: "image/jpeg",
+      extension: MIME_TO_EXT["image/jpeg"],
+      width,
+      height,
+      sizeBytes: buf.length
+    };
+  }
+  if (buf.length >= 12 && buf.subarray(0, 4).toString("latin1") === "RIFF" && buf.subarray(8, 12).toString("latin1") === "WEBP") {
+    const { width, height } = inspectWebp(buf);
+    assertDeclaredCompatibility("image/webp", declaredMime, options.originalName);
+    return {
+      mimeType: "image/webp",
+      extension: MIME_TO_EXT["image/webp"],
+      width,
+      height,
+      sizeBytes: buf.length
+    };
+  }
+  if (buf.length >= 6 && (buf.subarray(0, 6).toString("latin1") === "GIF87a" || buf.subarray(0, 6).toString("latin1") === "GIF89a")) {
+    const { width, height } = inspectGif(buf);
+    assertDeclaredCompatibility("image/gif", declaredMime, options.originalName);
+    return {
+      mimeType: "image/gif",
+      extension: MIME_TO_EXT["image/gif"],
+      width,
+      height,
+      sizeBytes: buf.length
+    };
+  }
+  inspectPlainUtf8Text(buf);
+  assertDeclaredCompatibility("text/plain", declaredMime, options.originalName);
+  return {
+    mimeType: "text/plain",
+    extension: MIME_TO_EXT["text/plain"],
+    width: null,
+    height: null,
+    sizeBytes: buf.length
+  };
+}
+
+// src/http-routes-attachments.ts
+var MAX_THUMBNAIL_BYTES = 256 * 1024;
+var SMALL_IMAGE_THUMB_FALLBACK_BYTES = 200 * 1024;
+var MAX_MULTIPART_HEADER_BYTES = 64 * 1024;
+function safeUnlink(path) {
+  if (!path) return;
+  try {
+    if (existsSync10(path)) unlinkSync5(path);
+  } catch {
+  }
+}
+function decodeHeaderFilename(rawHeader) {
+  const raw = Array.isArray(rawHeader) ? rawHeader[0] : rawHeader;
+  if (!raw) return "attachment";
+  try {
+    return sanitizeAttachmentFilename(decodeURIComponent(raw));
+  } catch {
+    return sanitizeAttachmentFilename(raw);
+  }
+}
+function readSingleHeader2(req, name2) {
+  const v = req.headers[name2];
+  if (typeof v === "string") return v.trim();
+  if (Array.isArray(v) && typeof v[0] === "string") return v[0].trim();
+  return "";
+}
+function extractMultipartBoundary(contentType) {
+  const m = /boundary=(?:"([^"]+)"|([^;\s]+))/i.exec(contentType);
+  const boundary = (m?.[1] ?? m?.[2] ?? "").trim();
+  if (!boundary || boundary.length > 128) return null;
+  return boundary;
+}
+function parsePartHeaderMeta(headerBlock) {
+  let filename = null;
+  let mimeType = "";
+  for (const line of headerBlock.split(/\r?\n/)) {
+    const colon = line.indexOf(":");
+    if (colon < 0) continue;
+    const k = line.slice(0, colon).trim().toLowerCase();
+    const v = line.slice(colon + 1).trim();
+    if (k === "content-disposition") {
+      const extMatch = /filename\*=(?:UTF-8''|utf-8'')([^;\r\n]+)/i.exec(v);
+      if (extMatch?.[1]) {
+        try {
+          filename = sanitizeAttachmentFilename(decodeURIComponent(extMatch[1].trim()));
+        } catch {
+          filename = sanitizeAttachmentFilename(extMatch[1].trim());
+        }
+      } else {
+        const plainMatch = /filename="([^"]*)"|filename=([^;\s]+)/i.exec(v);
+        const rawName = plainMatch?.[1] ?? plainMatch?.[2];
+        if (rawName !== void 0) filename = sanitizeAttachmentFilename(rawName);
+      }
+    } else if (k === "content-type") {
+      mimeType = v.split(";", 1)[0]?.trim().toLowerCase() ?? "";
+    }
+  }
+  return { filename, mimeType };
+}
+async function destroyWriteStreamAndUnlink(ws, tempPath) {
+  ws.on("error", () => {
+  });
+  if (!ws.closed) {
+    await new Promise((resolveClose) => {
+      const done = () => resolveClose();
+      ws.once("close", done);
+      ws.destroy();
+      if (ws.closed) resolveClose();
+    });
+  }
+  safeUnlink(tempPath);
+}
+async function closeWriteStream(ws) {
+  if (ws.closed || ws.destroyed) return;
+  await new Promise((resolveEnd, rejectEnd) => {
+    ws.once("finish", resolveEnd);
+    ws.once("error", rejectEnd);
+    ws.end();
+  });
+}
+async function streamOctetBodyToTemp(req, tempPath, originalName, declaredMime) {
+  const rawContentLen = Number(readSingleHeader2(req, "content-length"));
+  if (Number.isFinite(rawContentLen) && rawContentLen > MAX_ATTACHMENT_BYTES) {
+    throw new BoardDomainError(
+      "ATTACHMENT_TOO_LARGE",
+      `Attachment exceeds ${MAX_ATTACHMENT_BYTES} B limit`,
+      413,
+      { contentLength: rawContentLen, maxBytes: MAX_ATTACHMENT_BYTES }
+    );
+  }
+  const ws = createWriteStream(tempPath, { flags: "wx", mode: 384 });
+  const hash = createHash5("sha256");
+  let totalBytes = 0;
+  try {
+    await new Promise((resolveRead, rejectRead) => {
+      let settled = false;
+      const cleanup = () => {
+        req.off("data", onData);
+        req.off("end", onEnd);
+        req.off("error", onErr);
+        ws.off("error", onErr);
+      };
+      const fail = (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        rejectRead(err);
+      };
+      const onErr = (err) => fail(err);
+      const onEnd = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolveRead();
+      };
+      const onData = (rawChunk) => {
+        if (settled) return;
+        const buf = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
+        totalBytes += buf.byteLength;
+        if (totalBytes > MAX_ATTACHMENT_BYTES) {
+          req.pause();
+          fail(
+            new BoardDomainError(
+              "ATTACHMENT_TOO_LARGE",
+              `Attachment upload aborted past ${MAX_ATTACHMENT_BYTES} B limit`,
+              413,
+              { sizeBytes: totalBytes, maxBytes: MAX_ATTACHMENT_BYTES }
+            )
+          );
+          return;
+        }
+        hash.update(buf);
+        if (!ws.write(buf)) {
+          req.pause();
+          ws.once("drain", () => {
+            if (!settled) req.resume();
+          });
+        }
+      };
+      req.on("data", onData);
+      req.once("end", onEnd);
+      req.once("error", onErr);
+      ws.once("error", onErr);
+    });
+    await closeWriteStream(ws);
+    return {
+      tempPath,
+      sizeBytes: totalBytes,
+      sha256: hash.digest("hex"),
+      originalName,
+      declaredMime
+    };
+  } catch (err) {
+    await destroyWriteStreamAndUnlink(ws, tempPath);
+    throw err;
+  }
+}
+async function streamMultipartFileToTemp(req, tempPath, boundary, fallbackName, fallbackMime) {
+  const openMarker = Buffer.from(`--${boundary}`);
+  const bodyBoundary = Buffer.from(`\r
+--${boundary}`);
+  const headerSep = Buffer.from("\r\n\r\n");
+  const ws = createWriteStream(tempPath, { flags: "wx", mode: 384 });
+  const hash = createHash5("sha256");
+  let state = "FIND_PART";
+  let carry = Buffer.alloc(0);
+  let totalFileBytes = 0;
+  let fileName = fallbackName;
+  let partMime = fallbackMime;
+  try {
+    await new Promise((resolveRead, rejectRead) => {
+      let settled = false;
+      const cleanup = () => {
+        req.off("data", onData);
+        req.off("end", onEnd);
+        req.off("error", onErr);
+        ws.off("error", onErr);
+      };
+      const fail = (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        rejectRead(err);
+      };
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolveRead();
+      };
+      const onErr = (err) => fail(err);
+      const onEnd = () => {
+        if (state !== "DONE") {
+          fail(new BoardDomainError("INVALID_INPUT", "Truncated or missing multipart file boundary", 400));
+          return;
+        }
+        done();
+      };
+      const appendFileBytes = (slice) => {
+        if (slice.length === 0) return true;
+        totalFileBytes += slice.length;
+        if (totalFileBytes > MAX_ATTACHMENT_BYTES) {
+          req.pause();
+          fail(
+            new BoardDomainError(
+              "ATTACHMENT_TOO_LARGE",
+              `Multipart attachment aborted past ${MAX_ATTACHMENT_BYTES} B limit`,
+              413,
+              { sizeBytes: totalFileBytes, maxBytes: MAX_ATTACHMENT_BYTES }
+            )
+          );
+          return false;
+        }
+        hash.update(slice);
+        if (!ws.write(slice)) {
+          req.pause();
+          ws.once("drain", () => {
+            if (!settled) req.resume();
+          });
+        }
+        return true;
+      };
+      const onData = (rawChunk) => {
+        if (settled || state === "DONE") return;
+        const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
+        carry = carry.length > 0 ? Buffer.concat([carry, chunk]) : chunk;
+        while (state === "FIND_PART" || state === "SKIP_FIELD") {
+          if (state === "SKIP_FIELD") {
+            const nextIdx = carry.indexOf(bodyBoundary);
+            if (nextIdx < 0) {
+              if (carry.length > MAX_MULTIPART_HEADER_BYTES) {
+                fail(new BoardDomainError("INVALID_INPUT", "Multipart text field exceeds 64 KiB", 400));
+              }
+              return;
+            }
+            carry = carry.subarray(nextIdx + 2);
+            state = "FIND_PART";
+            continue;
+          }
+          const bIdx = carry.indexOf(openMarker);
+          if (bIdx < 0) {
+            if (carry.length > MAX_MULTIPART_HEADER_BYTES) {
+              fail(new BoardDomainError("INVALID_INPUT", "Malformed multipart upload boundary", 400));
+            }
+            return;
+          }
+          const afterBoundary = bIdx + openMarker.length;
+          if (carry.length < afterBoundary + 2) return;
+          if (carry[afterBoundary] === 45 && carry[afterBoundary + 1] === 45) {
+            fail(new BoardDomainError("INVALID_INPUT", "Multipart form contains no file part", 400));
+            return;
+          }
+          const headerStart = carry[afterBoundary] === 13 && carry[afterBoundary + 1] === 10 ? afterBoundary + 2 : afterBoundary;
+          const sepIdx = carry.indexOf(headerSep, headerStart);
+          if (sepIdx < 0) {
+            if (carry.length - headerStart > MAX_MULTIPART_HEADER_BYTES) {
+              fail(new BoardDomainError("INVALID_INPUT", "Multipart part headers exceed 64 KiB", 400));
+            }
+            return;
+          }
+          const headerText = carry.subarray(headerStart, sepIdx).toString("utf8");
+          const meta = parsePartHeaderMeta(headerText);
+          carry = carry.subarray(sepIdx + headerSep.length);
+          if (meta.filename !== null) {
+            fileName = meta.filename;
+            partMime = meta.mimeType || partMime;
+            state = "STREAM_FILE";
+            break;
+          }
+          state = "SKIP_FIELD";
+        }
+        if (state === "STREAM_FILE") {
+          const endIdx = carry.indexOf(bodyBoundary);
+          if (endIdx >= 0) {
+            if (!appendFileBytes(carry.subarray(0, endIdx))) return;
+            state = "DONE";
+            carry = Buffer.alloc(0);
+            req.resume();
+            done();
+            return;
+          }
+          const safeFlushLen = Math.max(0, carry.length - bodyBoundary.length);
+          if (safeFlushLen > 0) {
+            if (!appendFileBytes(carry.subarray(0, safeFlushLen))) return;
+            carry = carry.subarray(safeFlushLen);
+          }
+        }
+      };
+      req.on("data", onData);
+      req.once("end", onEnd);
+      req.once("error", onErr);
+      ws.once("error", onErr);
+    });
+    await closeWriteStream(ws);
+    return {
+      tempPath,
+      sizeBytes: totalFileBytes,
+      sha256: hash.digest("hex"),
+      originalName: fileName,
+      declaredMime: partMime
+    };
+  } catch (err) {
+    await destroyWriteStreamAndUnlink(ws, tempPath);
+    throw err;
+  }
+}
+async function generateOptionalThumbnail(svc, buf, mimeType) {
+  if (!svc || !mimeType.startsWith("image/")) return null;
+  try {
+    const raw = typeof svc.createThumbnail === "function" ? await svc.createThumbnail({ buffer: buf, mimeType, maxDimension: 320 }) : typeof svc.normalizeImage === "function" ? await svc.normalizeImage({ buffer: buf, mimeType, maxDimension: 320 }) : null;
+    if (!raw) return null;
+    const thumbBuf = Buffer.isBuffer(raw) ? raw : raw.buffer;
+    if (!Buffer.isBuffer(thumbBuf) || thumbBuf.length === 0 || thumbBuf.length > MAX_THUMBNAIL_BYTES) {
+      return null;
+    }
+    const thumbMime = !Buffer.isBuffer(raw) && raw.mimeType || mimeType;
+    const ext = thumbMime === "image/webp" ? "webp" : thumbMime === "image/jpeg" ? "jpg" : thumbMime === "image/gif" ? "gif" : "png";
+    return { buffer: thumbBuf, ext };
+  } catch {
+    return null;
+  }
+}
+function parseByteRange(rangeHeader, totalSize) {
+  const m = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader.trim());
+  if (!m) return null;
+  const [, rawStart, rawEnd] = m;
+  if (!rawStart && !rawEnd) return "unsatisfiable";
+  let start;
+  let end;
+  if (!rawStart) {
+    const suffix = Number(rawEnd);
+    if (!Number.isInteger(suffix) || suffix <= 0) return "unsatisfiable";
+    start = Math.max(0, totalSize - suffix);
+    end = totalSize - 1;
+  } else {
+    start = Number(rawStart);
+    end = rawEnd ? Number(rawEnd) : totalSize - 1;
+    if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || start >= totalSize || end < start) {
+      return "unsatisfiable";
+    }
+    end = Math.min(end, totalSize - 1);
+  }
+  return { start, end };
+}
+function resolveThumbContentTypeFromRelPath(relPath, fallbackMime) {
+  const lower = relPath.toLowerCase();
+  if (lower.endsWith(".webp")) return "image/webp";
+  if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
+  if (lower.endsWith(".png")) return "image/png";
+  if (lower.endsWith(".gif")) return "image/gif";
+  return fallbackMime;
+}
+async function pipeFileToResponse(diskPath, res, range) {
+  await new Promise((resolveStream, rejectStream) => {
+    const rs = range ? createReadStream2(diskPath, { start: range.start, end: range.end }) : createReadStream2(diskPath);
+    let settled = false;
+    const onClose = () => {
+      if (!rs.destroyed) rs.destroy();
+      if (!settled) {
+        settled = true;
+        resolveStream();
+      }
+    };
+    const onFinish = () => {
+      if (!settled) {
+        settled = true;
+        resolveStream();
+      }
+    };
+    const onError = (err) => {
+      if (!settled) {
+        settled = true;
+        rejectStream(err);
+      }
+    };
+    rs.once("error", onError);
+    res.once("close", onClose);
+    res.once("finish", onFinish);
+    rs.pipe(res);
+  });
+}
+function assertCleanPathSegment(raw, label) {
+  if (raw.includes("..") || raw.includes("/") || raw.includes("\\") || raw.includes("\0")) {
+    throw new BoardDomainError("WORKTREE_BOUNDARY_VIOLATION", `Invalid ${label} path segment`, 403);
+  }
+  return sanitizePathSegment(raw, label);
+}
+async function handleAttachmentRoute(deps, method, subPath, url, req, res) {
+  if (subPath.includes("/attachments") && (/(?:^|\/)\.\.(?:\/|$)/.test(subPath) || /%2e%2e/i.test(req.url ?? ""))) {
+    deps.sendJson(res, 403, {
+      ok: false,
+      code: "WORKTREE_BOUNDARY_VIOLATION",
+      error: "Path traversal in attachment route is forbidden"
+    });
+    return true;
+  }
+  const listOrUploadMatch = /^\/tasks\/([^/]+)\/attachments$/.exec(subPath);
+  if (listOrUploadMatch?.[1]) {
+    const taskId = assertCleanPathSegment(deps.safeDecodeParam(listOrUploadMatch[1]), "taskId");
+    if (method === "GET") {
+      const task = deps.store.getTask(taskId);
+      if (!task) {
+        deps.sendJson(res, 404, { ok: false, code: "NOT_FOUND", error: `Task "${taskId}" not found` });
+        return true;
+      }
+      deps.sendJson(res, 200, { ok: true, attachments: listTaskAttachments(deps.store, taskId) });
+      return true;
+    }
+    if (method === "POST") {
+      const task = deps.store.getTask(taskId);
+      if (!task) {
+        deps.sendJson(res, 404, { ok: false, code: "NOT_FOUND", error: `Task "${taskId}" not found` });
+        return true;
+      }
+      if (task.stage === "cancelled") {
+        deps.sendJson(res, 409, {
+          ok: false,
+          code: "CONFLICT",
+          error: `Cannot upload attachment to cancelled task "${taskId}"`
+        });
+        return true;
+      }
+      const taskDir = ensureTaskAttachmentsDir(taskId, deps.dshHome);
+      const uuid = randomUUID4();
+      const tempPath = assertInsideRoot(join8(taskDir, `.tmp-${uuid}`), taskDir, "tempAttachment");
+      const contentType = readSingleHeader2(req, "content-type");
+      const headerName = decodeHeaderFilename(req.headers["x-file-name"]);
+      const headerMime = readSingleHeader2(req, "x-file-mime") || contentType.split(";", 1)[0]?.trim() || "";
+      let finalPath = null;
+      let thumbPath = null;
+      try {
+        const boundary = contentType.toLowerCase().startsWith("multipart/form-data") ? extractMultipartBoundary(contentType) : null;
+        if (contentType.toLowerCase().startsWith("multipart/form-data") && !boundary) {
+          throw new BoardDomainError("INVALID_INPUT", "Missing multipart/form-data boundary", 400);
+        }
+        const streamed = boundary ? await streamMultipartFileToTemp(req, tempPath, boundary, headerName, readSingleHeader2(req, "x-file-mime")) : await streamOctetBodyToTemp(req, tempPath, headerName, headerMime);
+        const rawBuf = readFileSync5(streamed.tempPath);
+        const meta = sniffAndValidateAttachment(rawBuf, {
+          declaredMime: streamed.declaredMime,
+          originalName: streamed.originalName
+        });
+        const storedFileName = `${uuid}.${meta.extension}`;
+        const storedRelPath = buildAttachmentRelPath(taskId, storedFileName);
+        finalPath = resolveAttachmentDiskPath(storedRelPath, deps.dshHome);
+        renameSync2(streamed.tempPath, finalPath);
+        let thumbRelPath = null;
+        if (meta.mimeType.startsWith("image/")) {
+          const generated = await generateOptionalThumbnail(
+            deps.getAttachmentsService?.(),
+            rawBuf,
+            meta.mimeType
+          );
+          if (generated) {
+            const thumbFileName = `${uuid}.thumb.${generated.ext}`;
+            thumbRelPath = buildAttachmentRelPath(taskId, thumbFileName);
+            thumbPath = resolveAttachmentDiskPath(thumbRelPath, deps.dshHome);
+            writeFileSync3(thumbPath, generated.buffer, { mode: 384 });
+          } else if (meta.sizeBytes <= SMALL_IMAGE_THUMB_FALLBACK_BYTES) {
+            thumbRelPath = storedRelPath;
+          }
+        }
+        const attachment = reserveAndInsertAttachment(deps.store, {
+          taskId,
+          originalName: sanitizeAttachmentFilename(streamed.originalName),
+          storedRelPath,
+          thumbRelPath,
+          mimeType: meta.mimeType,
+          sizeBytes: meta.sizeBytes,
+          width: meta.width,
+          height: meta.height,
+          sha256: streamed.sha256
+        });
+        deps.sendJson(res, 201, { ok: true, attachment });
+        return true;
+      } catch (err) {
+        safeUnlink(tempPath);
+        safeUnlink(finalPath);
+        safeUnlink(thumbPath);
+        if (err instanceof BoardDomainError && err.httpStatus === 413) {
+          const payload = Buffer.from(
+            JSON.stringify({
+              ok: false,
+              code: err.code,
+              error: err.message,
+              details: err.details
+            }),
+            "utf8"
+          );
+          if (!req.complete) {
+            const drainCap = setTimeout(() => {
+              if (!req.complete) req.socket?.destroy();
+            }, 2e3);
+            drainCap.unref?.();
+            req.once("end", () => clearTimeout(drainCap));
+            req.once("close", () => clearTimeout(drainCap));
+            req.resume();
+          }
+          res.writeHead(413, {
+            "Content-Type": "application/json; charset=utf-8",
+            "Cache-Control": "no-store",
+            "Content-Length": String(payload.byteLength)
+          });
+          res.end(payload);
+          return true;
+        }
+        throw err;
+      }
+    }
+  }
+  const itemMatch = /^\/tasks\/([^/]+)\/attachments\/([^/]+)$/.exec(subPath);
+  if (itemMatch?.[1] && itemMatch?.[2]) {
+    const taskId = assertCleanPathSegment(deps.safeDecodeParam(itemMatch[1]), "taskId");
+    const attId = assertCleanPathSegment(deps.safeDecodeParam(itemMatch[2]), "attId");
+    if (method === "DELETE") {
+      const deleted = deleteStagedAttachment(deps.store, taskId, attId, deps.dshHome);
+      deps.sendJson(res, 200, { ok: true, deleted });
+      return true;
+    }
+    if (method === "GET" || method === "HEAD") {
+      const att = getTaskAttachment(deps.store, taskId, attId);
+      if (!att) {
+        deps.sendJson(res, 404, {
+          ok: false,
+          code: "ATTACHMENT_NOT_FOUND",
+          error: `Attachment "${attId}" not found`
+        });
+        return true;
+      }
+      const rawVariant = url.searchParams.get("variant");
+      const variant = rawVariant === "thumb" ? "thumb" : "raw";
+      const chosenRel = variant === "thumb" && att.thumbRelPath ? att.thumbRelPath : att.storedRelPath;
+      const diskPath = resolveAttachmentDiskPath(chosenRel, deps.dshHome);
+      if (!existsSync10(diskPath)) {
+        deps.sendJson(res, 404, {
+          ok: false,
+          code: "ATTACHMENT_NOT_FOUND",
+          error: `Attachment binary for "${attId}" is missing`
+        });
+        return true;
+      }
+      const st = statSync3(diskPath);
+      const isTranscodedThumb = Boolean(
+        att.thumbRelPath && chosenRel === att.thumbRelPath && att.thumbRelPath !== att.storedRelPath
+      );
+      const baseMime = isTranscodedThumb ? resolveThumbContentTypeFromRelPath(chosenRel, att.mimeType) : att.mimeType;
+      const contentType = baseMime === "text/plain" ? "text/plain; charset=utf-8" : baseMime;
+      const commonHeaders = {
+        "Content-Type": contentType,
+        "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": "default-src 'none'; sandbox",
+        "Accept-Ranges": "bytes"
+      };
+      if (variant === "raw") {
+        commonHeaders["Cache-Control"] = "private, no-store";
+        commonHeaders["Content-Disposition"] = buildAttachmentContentDisposition(
+          att.originalName,
+          "attachment"
+        );
+      } else {
+        const etag = `"${att.sha256.slice(0, 24)}-thumb"`;
+        commonHeaders["Cache-Control"] = "private, no-cache";
+        commonHeaders.ETag = etag;
+        commonHeaders["Content-Disposition"] = buildAttachmentContentDisposition(
+          att.originalName,
+          "inline"
+        );
+        const inm = readSingleHeader2(req, "if-none-match");
+        if (inm === etag || inm === `W/${etag}`) {
+          res.writeHead(304, commonHeaders);
+          res.end();
+          return true;
+        }
+      }
+      const rangeHeader = readSingleHeader2(req, "range");
+      if (rangeHeader) {
+        const parsed = parseByteRange(rangeHeader, st.size);
+        if (parsed === "unsatisfiable") {
+          res.writeHead(416, { ...commonHeaders, "Content-Range": `bytes */${st.size}` });
+          res.end();
+          return true;
+        }
+        if (parsed) {
+          const chunkLen = parsed.end - parsed.start + 1;
+          res.writeHead(206, {
+            ...commonHeaders,
+            "Content-Range": `bytes ${parsed.start}-${parsed.end}/${st.size}`,
+            "Content-Length": String(chunkLen)
+          });
+          if (method === "HEAD") {
+            res.end();
+            return true;
+          }
+          await pipeFileToResponse(diskPath, res, parsed);
+          return true;
+        }
+      }
+      res.writeHead(200, { ...commonHeaders, "Content-Length": String(st.size) });
+      if (method === "HEAD") {
+        res.end();
+        return true;
+      }
+      await pipeFileToResponse(diskPath, res);
+      return true;
+    }
+  }
+  return false;
+}
+
 // src/http-routes-control.ts
+function normPathCmp(p) {
+  const c = resolveCanonicalPath(p);
+  return process.platform === "win32" ? c.toLowerCase() : c;
+}
+function resolveDbBoundWorktreePath(store, taskId, requestedPath) {
+  const savedWt = getTaskWorktree(store, taskId);
+  if (typeof requestedPath === "string" && requestedPath.trim()) {
+    if (!savedWt) {
+      throw new BoardDomainError(
+        "WORKTREE_BOUNDARY_VIOLATION",
+        `Task "${taskId}" has no registered worktree; arbitrary worktreePath is forbidden`,
+        403
+      );
+    }
+    if (normPathCmp(requestedPath) !== normPathCmp(savedWt.worktreePath)) {
+      throw new BoardDomainError(
+        "WORKTREE_BOUNDARY_VIOLATION",
+        `Requested worktreePath does not match registered worktree for task "${taskId}"`,
+        403
+      );
+    }
+    return savedWt.worktreePath;
+  }
+  return savedWt?.worktreePath;
+}
 async function handleControlPlaneRoute(deps, method, subPath, url, req, res) {
-  const { store, harnessPool, outboxWorker, sendJson: sendJson2, readJsonBody: readJsonBody2 } = deps;
+  const { store, harnessPool, outboxWorker, safeDecodeParam: safeDecodeParam2, sendJson: sendJson2, readJsonBody: readJsonBody2 } = deps;
   if (method === "GET" && subPath === "/orchestrator/status") {
     const orch = deps.getOrchestrator?.() ?? null;
     sendJson2(res, 200, {
@@ -3508,7 +6695,7 @@ async function handleControlPlaneRoute(deps, method, subPath, url, req, res) {
   }
   const orchRetryMatch = /^\/tasks\/([^/]+)\/orchestrate\/retry$/.exec(subPath);
   if (method === "POST" && orchRetryMatch?.[1]) {
-    const taskId = decodeURIComponent(orchRetryMatch[1]);
+    const taskId = safeDecodeParam2(orchRetryMatch[1]);
     const orch = deps.getOrchestrator?.() ?? null;
     if (!orch) {
       sendJson2(res, 503, { ok: false, error: "Native DSH orchestrator is not attached" });
@@ -3530,7 +6717,7 @@ async function handleControlPlaneRoute(deps, method, subPath, url, req, res) {
   }
   const nodeHeartbeatMatch = /^\/nodes\/([^/]+)\/heartbeat$/.exec(subPath);
   if (method === "POST" && nodeHeartbeatMatch?.[1]) {
-    const nodeId = decodeURIComponent(nodeHeartbeatMatch[1]);
+    const nodeId = safeDecodeParam2(nodeHeartbeatMatch[1]);
     const body = await readJsonBody2(req);
     const result = harnessPool.recordHeartbeat(nodeId, {
       connState: typeof body.connState === "string" ? body.connState : void 0,
@@ -3544,7 +6731,7 @@ async function handleControlPlaneRoute(deps, method, subPath, url, req, res) {
   }
   const nodeProbeMatch = /^\/nodes\/([^/]+)\/probe$/.exec(subPath);
   if (method === "POST" && nodeProbeMatch?.[1]) {
-    const nodeId = decodeURIComponent(nodeProbeMatch[1]);
+    const nodeId = safeDecodeParam2(nodeProbeMatch[1]);
     const result = await harnessPool.probeNode(nodeId);
     sendJson2(res, 200, { ok: true, ...result });
     return true;
@@ -3552,7 +6739,9 @@ async function handleControlPlaneRoute(deps, method, subPath, url, req, res) {
   if (method === "POST" && subPath === "/projects/probe") {
     const body = await readJsonBody2(req);
     const probe = probeProjectDirectory(String(body.rootPath ?? ""), {
-      createIfMissing: body.createIfMissing === true
+      createIfMissing: body.createIfMissing === true,
+      allowedWorkspaceRoots: deps.allowedWorkspaceRoots,
+      dshHome: deps.dshHome
     });
     sendJson2(res, 200, { ok: true, probe });
     return true;
@@ -3563,14 +6752,16 @@ async function handleControlPlaneRoute(deps, method, subPath, url, req, res) {
       id: typeof body.id === "string" ? body.id : void 0,
       name: String(body.name ?? ""),
       rootPath: String(body.rootPath ?? ""),
-      createIfMissing: body.createIfMissing === true
+      createIfMissing: body.createIfMissing === true,
+      allowedWorkspaceRoots: deps.allowedWorkspaceRoots,
+      dshHome: deps.dshHome
     });
     sendJson2(res, 201, { ok: true, ...bound });
     return true;
   }
   const taskSubstepsMatch = /^\/tasks\/([^/]+)\/substeps$/.exec(subPath);
   if (taskSubstepsMatch?.[1]) {
-    const taskId = decodeURIComponent(taskSubstepsMatch[1]);
+    const taskId = safeDecodeParam2(taskSubstepsMatch[1]);
     if (method === "GET") {
       sendJson2(res, 200, { ok: true, substeps: listSubsteps(store, taskId) });
       return true;
@@ -3585,6 +6776,7 @@ async function handleControlPlaneRoute(deps, method, subPath, url, req, res) {
         mode: body.mode === "parallel" ? "parallel" : "serial",
         kind: typeof body.kind === "string" ? body.kind : "write_code",
         allowedPaths: Array.isArray(body.allowedPaths) ? body.allowedPaths : void 0,
+        dependsOnSubstepIds: Array.isArray(body.dependsOnSubstepIds) ? body.dependsOnSubstepIds : void 0,
         worktreePath: typeof body.worktreePath === "string" ? body.worktreePath : void 0,
         branchName: typeof body.branchName === "string" ? body.branchName : void 0,
         baseHeadSha: typeof body.baseHeadSha === "string" ? body.baseHeadSha : void 0
@@ -3595,7 +6787,7 @@ async function handleControlPlaneRoute(deps, method, subPath, url, req, res) {
   }
   const integrateMatch = /^\/tasks\/([^/]+)\/substeps\/([^/]+)\/integrate$/.exec(subPath);
   if (method === "POST" && integrateMatch?.[2]) {
-    const substepId = decodeURIComponent(integrateMatch[2]);
+    const substepId = safeDecodeParam2(integrateMatch[2]);
     const body = await readJsonBody2(req);
     const result = markSubstepIntegrated(
       store,
@@ -3607,7 +6799,7 @@ async function handleControlPlaneRoute(deps, method, subPath, url, req, res) {
   }
   const dispatchMatch = /^\/tasks\/([^/]+)\/dispatch$/.exec(subPath);
   if (method === "POST" && dispatchMatch?.[1]) {
-    const taskId = decodeURIComponent(dispatchMatch[1]);
+    const taskId = safeDecodeParam2(dispatchMatch[1]);
     const body = await readJsonBody2(req);
     const task = harnessPool.dispatchOrClaimTask({
       taskId,
@@ -3620,7 +6812,7 @@ async function handleControlPlaneRoute(deps, method, subPath, url, req, res) {
   }
   const stopOfflineMatch = /^\/tasks\/([^/]+)\/stop-offline$/.exec(subPath);
   if (method === "POST" && stopOfflineMatch?.[1]) {
-    const taskId = decodeURIComponent(stopOfflineMatch[1]);
+    const taskId = safeDecodeParam2(stopOfflineMatch[1]);
     const body = await readJsonBody2(req);
     const task = store.markStoppedOffline(
       taskId,
@@ -3632,7 +6824,7 @@ async function handleControlPlaneRoute(deps, method, subPath, url, req, res) {
   }
   const reassignMatch = /^\/tasks\/([^/]+)\/reassign$/.exec(subPath);
   if (method === "POST" && reassignMatch?.[1]) {
-    const taskId = decodeURIComponent(reassignMatch[1]);
+    const taskId = safeDecodeParam2(reassignMatch[1]);
     const body = await readJsonBody2(req);
     const result = harnessPool.reassignTask({
       taskId,
@@ -3645,13 +6837,13 @@ async function handleControlPlaneRoute(deps, method, subPath, url, req, res) {
   }
   const worktreeMatch = /^\/tasks\/([^/]+)\/worktree$/.exec(subPath);
   if (method === "POST" && worktreeMatch?.[1]) {
-    const taskId = decodeURIComponent(worktreeMatch[1]);
+    const taskId = safeDecodeParam2(worktreeMatch[1]);
     const task = store.getTask(taskId);
     if (!task) {
       sendJson2(res, 404, { ok: false, code: "NOT_FOUND", error: `Task "${taskId}" not found` });
       return true;
     }
-    const project = store.listProjects().find((p) => p.id === task.projectId);
+    const project = store.getProject(task.projectId);
     if (!project) {
       sendJson2(res, 404, {
         ok: false,
@@ -3698,7 +6890,7 @@ async function handleControlPlaneRoute(deps, method, subPath, url, req, res) {
   }
   const runsMatch = /^\/tasks\/([^/]+)\/runs$/.exec(subPath);
   if (method === "POST" && runsMatch?.[1]) {
-    const taskId = decodeURIComponent(runsMatch[1]);
+    const taskId = safeDecodeParam2(runsMatch[1]);
     const task = store.getTask(taskId);
     if (!task) {
       sendJson2(res, 404, { ok: false, code: "NOT_FOUND", error: `Task "${taskId}" not found` });
@@ -3727,9 +6919,10 @@ async function handleControlPlaneRoute(deps, method, subPath, url, req, res) {
   }
   const runCompleteMatch = /^\/tasks\/([^/]+)\/runs\/([^/]+)\/complete$/.exec(subPath);
   if (method === "POST" && runCompleteMatch?.[1] && runCompleteMatch?.[2]) {
-    const taskId = decodeURIComponent(runCompleteMatch[1]);
-    const runId = decodeURIComponent(runCompleteMatch[2]);
-    if (!store.listRuns(taskId).some((r) => r.id === runId)) {
+    const taskId = safeDecodeParam2(runCompleteMatch[1]);
+    const runId = safeDecodeParam2(runCompleteMatch[2]);
+    const existingRun = store.getRun(runId);
+    if (!existingRun || existingRun.taskId !== taskId) {
       sendJson2(res, 404, {
         ok: false,
         code: "NOT_FOUND",
@@ -3761,17 +6954,20 @@ async function handleControlPlaneRoute(deps, method, subPath, url, req, res) {
   }
   const gateMatch = /^\/tasks\/([^/]+)\/gate\/evaluate$/.exec(subPath);
   if (method === "POST" && gateMatch?.[1]) {
-    const taskId = decodeURIComponent(gateMatch[1]);
+    const taskId = safeDecodeParam2(gateMatch[1]);
     const task = store.getTask(taskId);
     if (!task) {
       sendJson2(res, 404, { ok: false, code: "NOT_FOUND", error: `Task "${taskId}" not found` });
       return true;
     }
     const body = await readJsonBody2(req);
+    const dbWorktreePath = resolveDbBoundWorktreePath(store, taskId, body.worktreePath);
     const gate = runMechanicalGate({
-      worktreePath: typeof body.worktreePath === "string" ? body.worktreePath : void 0,
+      worktreePath: dbWorktreePath,
       baseRef: typeof body.baseRef === "string" ? body.baseRef : void 0,
+      targetBaseRef: typeof body.targetBaseRef === "string" ? body.targetBaseRef : void 0,
       changedPaths: Array.isArray(body.changedPaths) ? body.changedPaths : void 0,
+      allowedPaths: Array.isArray(body.allowedPaths) ? body.allowedPaths : void 0,
       artifactPaths: Array.isArray(body.artifactPaths) ? body.artifactPaths : void 0,
       baseline: body.baseline,
       currentTests: body.currentTests,
@@ -3851,550 +7047,360 @@ async function handleControlPlaneRoute(deps, method, subPath, url, req, res) {
   return false;
 }
 
-// src/preflight-merge.ts
-import { randomUUID as randomUUID3 } from "node:crypto";
-import { copyFileSync, existsSync as existsSync8, mkdirSync as mkdirSync5, writeFileSync as writeFileSync3 } from "node:fs";
-import { homedir as homedir3 } from "node:os";
-import { basename, join as join6, resolve as resolve5 } from "node:path";
-
-// src/state-machine.ts
-import { createHash as createHash4 } from "node:crypto";
-var ALLOWED_STAGE_TRANSITIONS = {
-  confirm: /* @__PURE__ */ new Set(["queued", "cancelled"]),
-  queued: /* @__PURE__ */ new Set(["confirm", "developing", "cancelled"]),
-  developing: /* @__PURE__ */ new Set(["confirm", "queued", "verifying", "cancelled"]),
-  verifying: /* @__PURE__ */ new Set(["confirm", "developing", "testing", "cancelled"]),
-  testing: /* @__PURE__ */ new Set(["confirm", "developing", "pr_open", "done", "cancelled"]),
-  pr_open: /* @__PURE__ */ new Set(["developing", "done", "cancelled"]),
-  done: /* @__PURE__ */ new Set([]),
-  cancelled: /* @__PURE__ */ new Set([])
-};
-var PAUSABLE_STAGES = /* @__PURE__ */ new Set(["developing", "verifying"]);
-function isTaskActive(stage) {
-  return !TERMINAL_TASK_STAGES.has(stage);
+// src/evidence-bundle.ts
+import { createHash as createHash6 } from "node:crypto";
+import {
+  copyFileSync,
+  existsSync as existsSync11,
+  lstatSync as lstatSync4,
+  mkdirSync as mkdirSync7,
+  readFileSync as readFileSync6,
+  writeFileSync as writeFileSync4
+} from "node:fs";
+import { homedir as homedir6 } from "node:os";
+import { basename, join as join9, resolve as resolve7 } from "node:path";
+var MAX_EVIDENCE_SCREENSHOT_BYTES = 10 * 1024 * 1024;
+function resolveEvidenceRoot(dshHome) {
+  const baseHome = dshHome?.trim() || process.env.DSH_HOME?.trim() || join9(homedir6(), ".dsh");
+  return resolve7(baseHome, "task-board", "evidence");
 }
-function canTransitionStage(from, to) {
-  if (from === to) return false;
-  return ALLOWED_STAGE_TRANSITIONS[from].has(to);
+function resolveTaskEvidenceDir(projectId, taskId, specVersion, dshHome) {
+  const root = resolveEvidenceRoot(dshHome);
+  const candidate = resolve7(
+    root,
+    sanitizePathSegment(projectId, "projectId"),
+    sanitizePathSegment(taskId, "taskId"),
+    `v${Math.max(0, Math.trunc(specVersion))}`
+  );
+  return assertInsideRoot(candidate, root, "evidenceBundleDir");
 }
-function assertLegalStageTransition(task, to) {
-  if (!canTransitionStage(task.stage, to)) {
-    throw new BoardDomainError(
-      "INVALID_STAGE_TRANSITION",
-      `Illegal stage transition: "${task.stage}" -> "${to}" for task "${task.id}"`,
-      409,
-      { taskId: task.id, from: task.stage, to }
-    );
-  }
-  if (to === "queued" && task.stage === "confirm" && task.specVersion < 1) {
-    throw new BoardDomainError(
-      "INVALID_STAGE_TRANSITION",
-      `Task "${task.id}" must lock spec (specVersion >= 1) before entering queued stage`,
-      409,
-      { taskId: task.id, specVersion: task.specVersion }
-    );
-  }
-  if (task.stoppedReason && to !== "cancelled" && to !== "confirm") {
-    throw new BoardDomainError(
-      "TASK_STOPPED_OFFLINE",
-      `Task "${task.id}" is stopped due to offline/errored node (${task.stoppedReason}); wait for recovery or manually reassign first`,
-      409,
-      { taskId: task.id, stoppedReason: task.stoppedReason, stoppedNodeId: task.stoppedNodeId }
-    );
-  }
+function sha256Buffer(buf) {
+  return createHash6("sha256").update(buf).digest("hex");
 }
-function assertCanPause(task) {
-  if (!PAUSABLE_STAGES.has(task.stage)) {
-    throw new BoardDomainError(
-      "PAUSE_FORBIDDEN",
-      `Cannot pause task "${task.id}" in stage "${task.stage}" (only active developing/verifying tasks can be paused)`,
-      409,
-      { taskId: task.id, stage: task.stage }
-    );
+function computeManifestRootSha256(params) {
+  const hasher = createHash6("sha256");
+  hasher.update(`TASK:${params.taskId}
+`);
+  hasher.update(`PROJECT:${params.projectId}
+`);
+  hasher.update(`SPEC:v${params.specVersion}
+`);
+  hasher.update(`BASE:${params.baseHeadSha ?? "none"}
+`);
+  hasher.update(`BRANCH:${params.branchHeadSha ?? "none"}
+`);
+  hasher.update(`CONTRACTS:${params.frozenContractsHash}
+`);
+  const sorted = [...params.files].sort((a, b) => a.path.localeCompare(b.path));
+  for (const f of sorted) {
+    hasher.update(`FILE:${f.path}:${f.sizeBytes}:${f.sha256}
+`);
   }
-  if (!task.claimedByNodeId) {
-    throw new BoardDomainError(
-      "PAUSE_FORBIDDEN",
-      `Cannot pause unclaimed task "${task.id}" (must be claimed and actively running)`,
-      409,
-      { taskId: task.id, stage: task.stage }
-    );
-  }
-  if (task.stoppedReason) {
-    throw new BoardDomainError(
-      "TASK_STOPPED_OFFLINE",
-      `Task "${task.id}" is already stopped due to node unavailability (${task.stoppedReason})`,
-      409,
-      { taskId: task.id, stoppedReason: task.stoppedReason }
-    );
-  }
-  if (task.paused) {
-    throw new BoardDomainError("PAUSE_FORBIDDEN", `Task "${task.id}" is already paused`, 409, {
-      taskId: task.id
-    });
-  }
+  return hasher.digest("hex");
 }
-function assertCanResume(task) {
-  if (!task.paused) {
-    throw new BoardDomainError("PAUSE_FORBIDDEN", `Task "${task.id}" is not paused`, 409, {
-      taskId: task.id
-    });
-  }
-  if (task.stoppedReason) {
+function assertScreenshotSafe(shotPath, allowedRoots) {
+  const canonical = resolveCanonicalPath(shotPath);
+  const inside = allowedRoots.some((root) => {
+    try {
+      assertInsideOrEqualRoot(canonical, root, "screenshot");
+      return true;
+    } catch {
+      return false;
+    }
+  });
+  if (!inside) {
     throw new BoardDomainError(
-      "TASK_STOPPED_OFFLINE",
-      `Task "${task.id}" cannot resume while stopped for offline node (${task.stoppedReason})`,
-      409,
-      { taskId: task.id, stoppedReason: task.stoppedReason }
+      "WORKTREE_BOUNDARY_VIOLATION",
+      "Evidence screenshot path escapes allowed root boundaries",
+      403
     );
   }
-}
-function assertSpecVersionFence(task, expectedSpecVersion) {
-  if (!Number.isInteger(expectedSpecVersion) || expectedSpecVersion < 0) {
+  const st = lstatSync4(canonical);
+  if (st.isSymbolicLink() || !st.isFile()) {
+    throw new BoardDomainError(
+      "WORKTREE_BOUNDARY_VIOLATION",
+      "Evidence screenshot must be a regular non-symlink file",
+      403
+    );
+  }
+  if (st.size > MAX_EVIDENCE_SCREENSHOT_BYTES) {
     throw new BoardDomainError(
       "INVALID_INPUT",
-      `expectedSpecVersion must be a non-negative integer, got ${String(expectedSpecVersion)}`,
-      400
+      `Evidence screenshot exceeds ${MAX_EVIDENCE_SCREENSHOT_BYTES} byte limit`,
+      413
     );
   }
-  if (expectedSpecVersion !== task.specVersion) {
-    throw new BoardDomainError(
-      "STALE_SPEC_VERSION",
-      `Stale specVersion for task "${task.id}": expected v${task.specVersion}, received v${expectedSpecVersion}`,
-      409,
-      {
-        taskId: task.id,
-        currentSpecVersion: task.specVersion,
-        submittedSpecVersion: expectedSpecVersion
-      }
-    );
-  }
+  return canonical;
 }
-function assertDistinctReviewSession(implementerSessionId, reviewerSessionId) {
-  const reviewer = reviewerSessionId.trim();
-  if (!reviewer) {
-    throw new BoardDomainError("INVALID_INPUT", "reviewerSessionId must be non-empty", 400);
-  }
-  const implementer = implementerSessionId?.trim();
-  if (implementer && implementer === reviewer) {
-    throw new BoardDomainError(
-      "SAME_SESSION_REVIEW_FORBIDDEN",
-      `Independent blind review cannot share implementer session "${reviewer}"`,
-      409,
-      { sessionId: reviewer }
-    );
-  }
-}
-function normalizeTextHash(text) {
-  const normalized = text.replace(/\r\n/g, "\n");
-  return createHash4("sha256").update(normalized, "utf8").digest("hex");
-}
-var PAUSE_NEGATION_RE = /(?:先别|不要|别|不用|不必|切勿|千万别|do\s+not|don't|dont)\s*(?:暂停|停下|停止|pause|stop)/i;
-var PAUSE_POSITIVE_RE = /(?:^|[\s，,。!！?？;；])(?:暂停|先暂停|停一下|停下来|先停下|pause|hold\s+on)(?:$|[\s，,。!！?？;；]|吧|一下|任务|当前)/i;
-function detectPauseIntent(text) {
-  const trimmed = text.trim();
-  if (!trimmed) return false;
-  if (PAUSE_NEGATION_RE.test(trimmed)) return false;
-  return PAUSE_POSITIVE_RE.test(trimmed);
-}
-
-// src/testing-verdict.ts
-function formatTestingFeedbackMessage(input) {
-  const lines = [];
-  const meta = [`verdict=${input.verdict}`];
-  if (input.device) meta.push(`device=${input.device}`);
-  if (input.viewport) meta.push(`viewport=${input.viewport}`);
-  if (input.round !== void 0) meta.push(`round=v${input.round}`);
-  if (input.artifactHash) meta.push(`hash=${input.artifactHash.slice(0, 6)}`);
-  lines.push(`[\u5B9E\u6D4B\u53CD\u9988] ${meta.join(" \xB7 ")}`);
-  const issues = input.items.filter((i) => i.status === "issue");
-  for (const item of issues) {
-    lines.push(`- [\u6709\u95EE\u9898] ${item.id} ${item.label}${item.note ? `: ${item.note}` : ""}`);
-  }
-  const passed = input.items.filter((i) => i.status === "passed");
-  if (input.verdict === "partial_pass" && passed.length > 0) {
-    lines.push(`- [\u5DF2\u901A\u8FC7\u51BB\u7ED3] ${passed.map((i) => i.id).join(", ")}`);
-  }
-  if (input.note?.trim()) {
-    lines.push(`\u8865\u5145\u8BF4\u660E\uFF1A${input.note.trim()}`);
-  }
-  return lines.join("\n");
-}
-function submitTestingVerdict(store, input) {
+function generateEvidenceBundle(store, input) {
   const task = store.getTask(input.taskId);
   if (!task) {
     throw new BoardDomainError("NOT_FOUND", `Task "${input.taskId}" not found`, 404);
   }
-  if (task.stage !== "testing") {
-    throw new BoardDomainError(
-      "INVALID_STAGE_TRANSITION",
-      `Task "${task.id}" must be in "testing" stage to submit verdict (current: "${task.stage}")`,
-      409
-    );
+  const project = store.getProject(task.projectId);
+  if (!project) {
+    throw new BoardDomainError("NOT_FOUND", `Project "${task.projectId}" not found`, 404);
   }
-  const issueItems = input.items.filter((i) => i.status === "issue");
-  const passedItems = input.items.filter((i) => i.status === "passed");
-  if ((input.verdict === "approve_local_merge" || input.verdict === "approve_pr") && issueItems.length > 0) {
-    throw new BoardDomainError(
-      "TESTING_ISSUES_OPEN",
-      `Cannot approve task "${task.id}" while ${issueItems.length} item(s) are marked as issue`,
-      409,
-      { issueItemIds: issueItems.map((i) => i.id) }
-    );
-  }
-  let nextPreserveIds = [...task.mustPreserveItemIds];
-  let nextItems = input.items.map((i) => ({ ...i }));
-  let messageId = null;
-  if (input.verdict === "partial_pass") {
-    const frozenSet = new Set(nextPreserveIds);
-    for (const p of passedItems) {
-      frozenSet.add(p.id);
-    }
-    nextPreserveIds = Array.from(frozenSet);
-    nextItems = nextItems.map((i) => frozenSet.has(i.id) ? { ...i, frozen: true } : i);
-  }
-  if (input.verdict === "partial_pass" || input.verdict === "reject_impl" || input.verdict === "reject_spec") {
-    const msg = store.appendMessage({
-      taskId: task.id,
-      senderKind: "human",
-      senderId: "owner",
-      content: formatTestingFeedbackMessage(input),
-      attachments: input.attachments ?? []
-    });
-    messageId = msg.id;
-  }
-  let finalStage = task.stage;
-  let finalSpecVersion = task.specVersion;
-  store.writeControlTx((db, emit, now) => {
-    const ts = now();
-    db.prepare(
-      "UPDATE tasks SET must_preserve_item_ids_json = ?, acceptance_items_json = ?, updated_at = ? WHERE id = ?;"
-    ).run(JSON.stringify(nextPreserveIds), JSON.stringify(nextItems), ts, task.id);
-    db.prepare("UPDATE projects SET updated_at = ? WHERE id = ?;").run(ts, task.projectId);
-    emit({
-      type: "task.testing_verdict",
-      projectId: task.projectId,
-      taskId: task.id,
-      specVersion: task.specVersion,
-      payload: {
-        verdict: input.verdict,
-        issueCount: issueItems.length,
-        passedCount: passedItems.length,
-        mustPreserveItemIds: nextPreserveIds,
-        messageId
+  const savedWt = getTaskWorktree(store, task.id);
+  const wtPath = input.worktreePath ?? savedWt?.worktreePath ?? void 0;
+  const bundleDir = resolveTaskEvidenceDir(project.id, task.id, task.specVersion, input.dshHome);
+  mkdirSync7(bundleDir, { recursive: true });
+  let baseHeadSha = savedWt?.baseHeadSha ?? null;
+  let branchHeadSha = null;
+  let diffText = "";
+  if (project.isGitRepo && wtPath && existsSync11(wtPath)) {
+    branchHeadSha = readGitHeadSha(wtPath);
+    const rawBase = input.baseRef?.trim() || savedWt?.baseHeadSha || project.defaultBranch || void 0;
+    if (rawBase) {
+      const safeBase = assertValidGitRef(rawBase, "baseRef");
+      const resolvedBase = runGit(wtPath, ["rev-parse", safeBase]);
+      if (resolvedBase.ok && resolvedBase.stdout.trim()) {
+        baseHeadSha = resolvedBase.stdout.trim();
       }
-    });
-  });
-  if (input.verdict === "partial_pass" || input.verdict === "reject_impl") {
-    const moved = store.transitionStage({
-      taskId: task.id,
-      toStage: "developing",
-      reason: `testing_${input.verdict}`
-    });
-    finalStage = moved.stage;
-    finalSpecVersion = moved.specVersion;
-  } else if (input.verdict === "reject_spec") {
-    const bumped = store.bumpSpecVersion({
-      taskId: task.id,
-      reason: input.note?.trim() || "testing_reject_spec",
-      returnToConfirm: true
-    });
-    finalStage = bumped.task.stage;
-    finalSpecVersion = bumped.task.specVersion;
+      const committedDiff = runGit(wtPath, ["diff", `${safeBase}...HEAD`, "--"]);
+      const uncommittedDiff = runGit(wtPath, ["diff", "HEAD", "--"]);
+      diffText = [
+        committedDiff.ok ? committedDiff.stdout : "",
+        uncommittedDiff.ok ? uncommittedDiff.stdout : ""
+      ].filter(Boolean).join("\n");
+    } else {
+      const d = runGit(wtPath, ["diff", "HEAD", "--"]);
+      diffText = d.ok ? d.stdout : "";
+    }
   }
-  return {
-    taskId: task.id,
-    verdict: input.verdict,
-    stage: finalStage,
-    specVersion: finalSpecVersion,
-    mustPreserveItemIds: nextPreserveIds,
-    messageId
+  const files = [];
+  const writeBundleFile = (relPosix, content) => {
+    const absTarget = assertInsideRoot(join9(bundleDir, relPosix), bundleDir, "evidenceFile");
+    mkdirSync7(resolve7(absTarget, ".."), { recursive: true });
+    const buf = Buffer.isBuffer(content) ? content : Buffer.from(content, "utf8");
+    writeFileSync4(absTarget, buf);
+    files.push({ path: relPosix, sizeBytes: buf.byteLength, sha256: sha256Buffer(buf) });
   };
+  writeBundleFile("changes.diff", redactSensitiveText(diffText));
+  const cmdResults = input.commandResults ?? [];
+  const summaryRows = [];
+  for (let i = 0; i < cmdResults.length; i += 1) {
+    const cmd = cmdResults[i];
+    const safeName = sanitizePathSegment(cmd.name || `cmd_${i + 1}`, "commandName");
+    const logRel = `commands/${String(i + 1).padStart(2, "0")}-${safeName}.log`;
+    const logBody = [
+      `# ${cmd.name}`,
+      `command: ${cmd.command} ${cmd.args.join(" ")}`.trim(),
+      `exitCode: ${String(cmd.exitCode)}`,
+      `timedOut: ${String(cmd.timedOut)}`,
+      `durationMs: ${cmd.durationMs}`,
+      "--- STDOUT ---",
+      redactSensitiveText(cmd.stdout),
+      "--- STDERR ---",
+      redactSensitiveText(cmd.stderr)
+    ].join("\n");
+    writeBundleFile(logRel, logBody);
+    summaryRows.push({
+      name: cmd.name,
+      command: cmd.command,
+      args: cmd.args,
+      exitCode: cmd.exitCode,
+      timedOut: cmd.timedOut,
+      durationMs: cmd.durationMs,
+      logPath: logRel
+    });
+  }
+  writeBundleFile("commands-summary.json", JSON.stringify(summaryRows, null, 2));
+  const baseHome = input.dshHome?.trim() || process.env.DSH_HOME?.trim() || join9(homedir6(), ".dsh");
+  const allowedShotRoots = [
+    resolve7(baseHome, "task-board"),
+    project.rootPath,
+    ...wtPath ? [wtPath] : [],
+    ...input.allowedScreenshotRoots ?? []
+  ];
+  for (const shot of input.screenshots ?? []) {
+    if (shot.producer !== "host_probe") continue;
+    if (!shot.path || !existsSync11(shot.path)) continue;
+    const safeSrc = assertScreenshotSafe(shot.path, allowedShotRoots);
+    const shotRel = `screenshots/${sanitizePathSegment(shot.id, "shotId")}-${sanitizePathSegment(basename(safeSrc), "shotFile")}`;
+    const dest = assertInsideRoot(join9(bundleDir, shotRel), bundleDir, "screenshotDest");
+    mkdirSync7(resolve7(dest, ".."), { recursive: true });
+    copyFileSync(safeSrc, dest);
+    const bytes = readFileSync6(dest);
+    files.push({ path: shotRel, sizeBytes: bytes.byteLength, sha256: sha256Buffer(bytes) });
+  }
+  files.sort((a, b) => a.path.localeCompare(b.path));
+  const frozenContracts = computeFrozenContractsHash(project.rootPath);
+  const rootSha256 = computeManifestRootSha256({
+    taskId: task.id,
+    projectId: project.id,
+    specVersion: task.specVersion,
+    baseHeadSha,
+    branchHeadSha,
+    frozenContractsHash: frozenContracts.rootSha256,
+    files
+  });
+  const manifest = {
+    schemaVersion: 1,
+    taskId: task.id,
+    projectId: project.id,
+    specVersion: task.specVersion,
+    baseHeadSha,
+    branchHeadSha,
+    frozenContractsHash: frozenContracts.rootSha256,
+    frozenContractsFiles: frozenContracts.files,
+    files,
+    rootSha256,
+    generatedAt: Date.now()
+  };
+  writeFileSync4(join9(bundleDir, "manifest.json"), JSON.stringify(manifest, null, 2), "utf8");
+  return { bundleDir, manifest };
+}
+function readEvidenceBundle(projectId, taskId, specVersion, dshHome) {
+  const bundleDir = resolveTaskEvidenceDir(projectId, taskId, specVersion, dshHome);
+  const manifestPath = join9(bundleDir, "manifest.json");
+  if (!existsSync11(manifestPath)) return null;
+  try {
+    const manifest = JSON.parse(readFileSync6(manifestPath, "utf8"));
+    if (manifest?.schemaVersion !== 1 || typeof manifest.rootSha256 !== "string") return null;
+    return { bundleDir, manifest };
+  } catch {
+    return null;
+  }
+}
+function verifyEvidenceBundle(bundleDir) {
+  const manifestPath = join9(bundleDir, "manifest.json");
+  if (!existsSync11(manifestPath)) {
+    return { valid: false, mismatches: ["manifest.json missing"], manifest: null };
+  }
+  let manifest;
+  try {
+    manifest = JSON.parse(readFileSync6(manifestPath, "utf8"));
+  } catch {
+    return { valid: false, mismatches: ["manifest.json is invalid JSON"], manifest: null };
+  }
+  const mismatches = [];
+  for (const entry of manifest.files ?? []) {
+    let target;
+    try {
+      target = assertInsideRoot(join9(bundleDir, entry.path), bundleDir, "bundleFile");
+    } catch {
+      mismatches.push(`path_escape:${entry.path}`);
+      continue;
+    }
+    if (!existsSync11(target)) {
+      mismatches.push(`missing:${entry.path}`);
+      continue;
+    }
+    const buf = readFileSync6(target);
+    const actualSha = sha256Buffer(buf);
+    if (actualSha !== entry.sha256 || buf.byteLength !== entry.sizeBytes) {
+      mismatches.push(`checksum_mismatch:${entry.path}`);
+    }
+  }
+  const expectedRoot = computeManifestRootSha256({
+    taskId: manifest.taskId,
+    projectId: manifest.projectId,
+    specVersion: manifest.specVersion,
+    baseHeadSha: manifest.baseHeadSha,
+    branchHeadSha: manifest.branchHeadSha,
+    frozenContractsHash: manifest.frozenContractsHash,
+    files: manifest.files ?? []
+  });
+  if (expectedRoot !== manifest.rootSha256) {
+    mismatches.push("root_sha256_mismatch");
+  }
+  return { valid: mismatches.length === 0, mismatches, manifest };
+}
+function decodeSignoffRow(row) {
+  return {
+    id: Number(row.id),
+    taskId: String(row.task_id),
+    specVersion: Number(row.spec_version),
+    bundleRootSha256: String(row.bundle_root_sha256),
+    verdict: String(row.verdict),
+    actor: String(row.actor),
+    device: row.device === null || row.device === void 0 ? null : String(row.device),
+    viewport: row.viewport === null || row.viewport === void 0 ? null : String(row.viewport),
+    notes: row.notes === null || row.notes === void 0 ? null : String(row.notes),
+    signedAt: Number(row.signed_at)
+  };
+}
+function recordDeliverySignoff(store, input) {
+  if (input.verdict !== "approved" && input.verdict !== "rejected") {
+    throw new BoardDomainError(
+      "INVALID_INPUT",
+      `Invalid signoff verdict "${String(input.verdict)}". Allowed values: approved, rejected`,
+      400
+    );
+  }
+  const bundleRoot = input.bundleRootSha256.trim();
+  if (!bundleRoot) {
+    throw new BoardDomainError("INVALID_INPUT", "bundleRootSha256 must be non-empty", 400);
+  }
+  const actor = input.actor.trim();
+  if (!actor) {
+    throw new BoardDomainError("INVALID_INPUT", "actor must be non-empty", 400);
+  }
+  return store.writeControlTx((db, emit, now) => {
+    const taskRow = db.prepare("SELECT id, project_id, spec_version FROM tasks WHERE id = ?;").get(input.taskId);
+    if (!taskRow) {
+      throw new BoardDomainError("NOT_FOUND", `Task "${input.taskId}" not found`, 404);
+    }
+    const specVersion = typeof input.specVersion === "number" && Number.isInteger(input.specVersion) ? input.specVersion : Number(taskRow.spec_version);
+    const ts = now();
+    const res = db.prepare(
+      `INSERT INTO delivery_signoffs (
+          task_id, spec_version, bundle_root_sha256, verdict, actor,
+          device, viewport, notes, signed_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);`
+    ).run(
+      input.taskId,
+      specVersion,
+      bundleRoot,
+      input.verdict,
+      actor,
+      input.device ?? null,
+      input.viewport ?? null,
+      input.notes ?? null,
+      ts
+    );
+    const row = db.prepare("SELECT * FROM delivery_signoffs WHERE id = ?;").get(Number(res.lastInsertRowid));
+    const signoff = decodeSignoffRow(row);
+    emit({
+      type: "task.signoff_recorded",
+      projectId: String(taskRow.project_id),
+      taskId: input.taskId,
+      specVersion,
+      payload: { signoff }
+    });
+    return signoff;
+  });
+}
+function listDeliverySignoffs(store, taskId, specVersion) {
+  return store.readControl((db) => {
+    const rows = typeof specVersion === "number" ? db.prepare(
+      `SELECT * FROM delivery_signoffs
+               WHERE task_id = ? AND spec_version = ?
+               ORDER BY signed_at DESC, id DESC;`
+    ).all(taskId, specVersion) : db.prepare(
+      `SELECT * FROM delivery_signoffs
+               WHERE task_id = ?
+               ORDER BY spec_version DESC, signed_at DESC, id DESC;`
+    ).all(taskId);
+    return rows.map(decodeSignoffRow);
+  });
 }
 
 // src/preflight-merge.ts
+import { randomUUID as randomUUID7 } from "node:crypto";
+import { existsSync as existsSync16, readFileSync as readFileSync7 } from "node:fs";
+import { resolve as resolve10 } from "node:path";
+
+// src/finalize-cleanup.ts
+import { randomUUID as randomUUID5 } from "node:crypto";
+import { copyFileSync as copyFileSync2, existsSync as existsSync12, lstatSync as lstatSync5, mkdirSync as mkdirSync8, writeFileSync as writeFileSync5 } from "node:fs";
+import { homedir as homedir7 } from "node:os";
+import { basename as basename2, join as join10, resolve as resolve8 } from "node:path";
+var MAX_ARCHIVE_SCREENSHOT_BYTES = 10 * 1024 * 1024;
 function resolveArchivesRoot(dshHome) {
-  const baseHome = dshHome?.trim() || process.env.DSH_HOME?.trim() || join6(homedir3(), ".dsh");
-  return resolve5(baseHome, "task-board", "archives");
-}
-function normalizeRepoLockKey(repoRoot) {
-  const abs = resolve5(repoRoot);
-  return process.platform === "win32" ? abs.toLowerCase() : abs;
-}
-function acquireRepoMergeLock(store, repoRoot, taskId) {
-  const repoLockKey = normalizeRepoLockKey(repoRoot);
-  const holderId = `lock_${randomUUID3().slice(0, 8)}`;
-  store.writeControlTx((db, _emit, now) => {
-    const existing = db.prepare("SELECT repo_key, task_id, holder_id FROM repo_merge_locks WHERE repo_key = ?;").get(repoLockKey);
-    if (existing) {
-      throw new BoardDomainError(
-        "MERGE_LOCK_HELD",
-        `Repository merge lock is currently held by task "${String(existing.task_id)}"`,
-        409,
-        {
-          repoLockKey,
-          heldByTaskId: String(existing.task_id),
-          heldByHolderId: String(existing.holder_id)
-        }
-      );
-    }
-    db.prepare(
-      "INSERT INTO repo_merge_locks (repo_key, task_id, holder_id, acquired_at) VALUES (?, ?, ?, ?);"
-    ).run(repoLockKey, taskId, holderId, now());
-  });
-  return { repoLockKey, holderId };
-}
-function releaseRepoMergeLock(store, repoRoot, holderId) {
-  const repoLockKey = normalizeRepoLockKey(repoRoot);
-  try {
-    store.writeControlTx((db) => {
-      db.prepare("DELETE FROM repo_merge_locks WHERE repo_key = ? AND holder_id = ?;").run(
-        repoLockKey,
-        holderId
-      );
-    });
-  } catch {
-  }
-}
-function assertPrPushAllowed(options = {}) {
-  if (options.force === true) {
-    throw new BoardDomainError(
-      "FORCE_PUSH_FORBIDDEN",
-      "Force push (--force) is forbidden on pr_open branches; append follow-up commits instead",
-      403
-    );
-  }
-}
-function parseMergeTreeConflictedFiles(stdout) {
-  const files = /* @__PURE__ */ new Set();
-  const lines = stdout.split(/\r?\n/);
-  for (let i = 1; i < lines.length; i += 1) {
-    const line = lines[i] ?? "";
-    if (!line.trim()) break;
-    const tabIdx = line.indexOf("	");
-    if (tabIdx > 0) {
-      const pathPart = line.slice(tabIdx + 1).trim();
-      if (pathPart) files.add(pathPart);
-    }
-  }
-  return Array.from(files).sort();
-}
-function runPreflightChecks(store, input) {
-  const { task, project } = store.readControl((db) => {
-    const tRow = db.prepare("SELECT * FROM tasks WHERE id = ?;").get(input.taskId);
-    if (!tRow) throw new BoardDomainError("NOT_FOUND", `Task "${input.taskId}" not found`, 404);
-    const t = decodeTaskRow(tRow);
-    const pRow = db.prepare("SELECT * FROM projects WHERE id = ?;").get(t.projectId);
-    if (!pRow) throw new BoardDomainError("NOT_FOUND", `Project "${t.projectId}" not found`, 404);
-    return { task: t, project: decodeProjectRow(pRow) };
-  });
-  const blockers = [];
-  const warnings = [];
-  const repoLockKey = normalizeRepoLockKey(project.rootPath);
-  const dirtyCount = project.isGitRepo ? countDirtyEntries(project.rootPath) : 0;
-  const dirtyOk = dirtyCount === 0;
-  if (!dirtyOk) {
-    warnings.push(`\u4E3B\u5DE5\u4F5C\u533A\u6709 ${dirtyCount} \u4E2A\u672A\u63D0\u4EA4\u6539\u52A8\uFF0C\u5DF2\u7981\u7528\u4E00\u952E\u672C\u5730\u81EA\u52A8\u5408\u5E76`);
-  }
-  const remoteName = input.remoteName?.trim() || "origin";
-  let baseBranch = input.baseBranch?.trim() || project.defaultBranch || null;
-  if (project.isGitRepo && !baseBranch) {
-    const sym = runGit(project.rootPath, ["symbolic-ref", "--short", "HEAD"]);
-    if (sym.ok && sym.stdout.trim()) baseBranch = sym.stdout.trim();
-  }
-  let hasRemote = false;
-  let remoteRef = null;
-  let ahead = 0;
-  let behind = 0;
-  if (project.isGitRepo && baseBranch) {
-    const candidateRef = `refs/remotes/${remoteName}/${baseBranch}`;
-    const refExists = runGit(project.rootPath, ["show-ref", "--verify", "--quiet", candidateRef]);
-    if (refExists.ok) {
-      hasRemote = true;
-      remoteRef = `${remoteName}/${baseBranch}`;
-      const counts = runGit(project.rootPath, [
-        "rev-list",
-        "--left-right",
-        "--count",
-        `${remoteRef}...${baseBranch}`
-      ]);
-      if (counts.ok) {
-        const parts = counts.stdout.trim().split(/\s+/);
-        behind = Number(parts[0] ?? 0) || 0;
-        ahead = Number(parts[1] ?? 0) || 0;
-      }
-    }
-  }
-  const requiresBaselineChoice = hasRemote && ahead > 0;
-  const baselineOptions = requiresBaselineChoice ? ["origin_base", "local_head"] : [];
-  const chosenBaseline = input.chosenBaseline ?? null;
-  if (requiresBaselineChoice && !chosenBaseline) {
-    warnings.push(
-      `\u672C\u5730 ${baseBranch} \u9886\u5148 ${remoteRef} ${ahead} \u4E2A\u63D0\u4EA4\uFF1B\u5F00 PR \u524D\u987B\u663E\u5F0F\u9009\u62E9\u57FA\u7EBF`
-    );
-  }
-  let mergeTreeChecked = false;
-  let mergeTreeOk = true;
-  let hasConflicts = false;
-  let treeSha = null;
-  let conflictedFiles = [];
-  const targetBaseRef = chosenBaseline === "origin_base" && remoteRef ? remoteRef : baseBranch;
-  if (!project.isGitRepo) {
-    blockers.push({ code: "NON_GIT_REPO", message: "Non-Git project cannot run merge-tree pre-flight" });
-    mergeTreeOk = false;
-  } else if (input.branchName && targetBaseRef) {
-    mergeTreeChecked = true;
-    const mtRes = runGit(project.rootPath, [
-      "merge-tree",
-      "--write-tree",
-      targetBaseRef,
-      input.branchName
-    ]);
-    if (mtRes.ok) {
-      treeSha = mtRes.stdout.split(/\r?\n/)[0]?.trim() || null;
-      mergeTreeOk = true;
-    } else if (mtRes.status === 1) {
-      hasConflicts = true;
-      mergeTreeOk = false;
-      conflictedFiles = parseMergeTreeConflictedFiles(mtRes.stdout);
-      blockers.push({
-        code: "MERGE_CONFLICT",
-        message: `Conflict detected against "${targetBaseRef}": ${conflictedFiles.join(", ") || "see merge-tree output"}`,
-        details: { targetBaseRef, branchName: input.branchName, conflictedFiles }
-      });
-    } else {
-      mergeTreeOk = false;
-      blockers.push({
-        code: "MISSING_BRANCH",
-        message: `git merge-tree failed: ${mtRes.stderr.trim() || mtRes.stdout.trim()}`
-      });
-    }
-  }
-  let artifactChecked = false;
-  let artifactOk = true;
-  let currentArtifactHash = null;
-  let hashMatched = null;
-  let pathPolicyStatus = null;
-  let hardBlockedPaths = [];
-  if (input.worktreePath && existsSync8(input.worktreePath)) {
-    artifactChecked = true;
-    currentArtifactHash = computeWorktreeArtifactHash(input.worktreePath, input.artifactPaths);
-    if (input.expectedArtifactHash) {
-      hashMatched = currentArtifactHash === input.expectedArtifactHash;
-      if (!hashMatched) {
-        artifactOk = false;
-        blockers.push({
-          code: "ARTIFACT_HASH_MISMATCH",
-          message: "Worktree changed since testing; re-verify before merge",
-          details: {
-            expectedArtifactHash: input.expectedArtifactHash,
-            currentArtifactHash
-          }
-        });
-      }
-    }
-    const changed = collectWorktreeChangedPaths(input.worktreePath, targetBaseRef ?? void 0);
-    const policy = evaluatePathPolicy(changed);
-    pathPolicyStatus = policy.status;
-    hardBlockedPaths = policy.hardBlocked.map((f) => f.path);
-    if (hardBlockedPaths.length > 0) {
-      artifactOk = false;
-      blockers.push({
-        code: "HYGIENE_VIOLATION",
-        message: `Hard-blocked path(s) present: ${hardBlockedPaths.join(", ")}`,
-        details: { hardBlockedPaths }
-      });
-    }
-  }
-  const lockRow = store.readControl(
-    (db) => db.prepare("SELECT task_id, holder_id FROM repo_merge_locks WHERE repo_key = ?;").get(repoLockKey)
-  );
-  const heldByTaskId = lockRow ? String(lockRow.task_id) : null;
-  const heldByHolderId = lockRow ? String(lockRow.holder_id) : null;
-  const mutexOk = !lockRow || heldByTaskId === task.id;
-  if (!mutexOk) {
-    blockers.push({
-      code: "MERGE_LOCK_HELD",
-      message: `Repository merge lock held by task "${heldByTaskId}"`,
-      details: { repoLockKey, heldByTaskId, heldByHolderId }
-    });
-  }
-  const localBlockers = [...blockers];
-  if (!dirtyOk) {
-    localBlockers.push({
-      code: "MAIN_WORKTREE_DIRTY",
-      message: `Main worktree has ${dirtyCount} uncommitted change(s); one-click local merge is disabled`,
-      details: { dirtyCount }
-    });
-  }
-  const prBlockers = [...blockers];
-  if (requiresBaselineChoice && !chosenBaseline) {
-    prBlockers.push({
-      code: "BASELINE_CHOICE_REQUIRED",
-      message: `Local "${baseBranch}" is ahead of "${remoteRef}" by ${ahead} commit(s); choose "origin_base" or "local_head"`,
-      details: { ahead, behind, remoteRef, baseBranch }
-    });
-  }
-  const report = {
-    taskId: task.id,
-    projectId: project.id,
-    mode: input.mode,
-    dirtyMainWorktree: { ok: dirtyOk, dirtyCount },
-    aheadBehind: {
-      hasRemote,
-      remoteRef,
-      baseBranch,
-      ahead,
-      behind,
-      requiresBaselineChoice,
-      baselineOptions,
-      chosenBaseline
-    },
-    mergeTree: {
-      checked: mergeTreeChecked,
-      ok: mergeTreeOk,
-      hasConflicts,
-      treeSha,
-      targetBaseRef,
-      branchName: input.branchName ?? null,
-      conflictedFiles
-    },
-    artifactHygiene: {
-      checked: artifactChecked,
-      ok: artifactOk,
-      expectedArtifactHash: input.expectedArtifactHash ?? null,
-      currentArtifactHash,
-      hashMatched,
-      pathPolicyStatus,
-      hardBlockedPaths
-    },
-    mergeMutex: {
-      ok: mutexOk,
-      repoLockKey,
-      heldByTaskId,
-      heldByHolderId
-    },
-    canLocalAutoMerge: localBlockers.length === 0,
-    canOpenPr: prBlockers.length === 0,
-    blockers: input.mode === "local_merge" ? localBlockers : prBlockers,
-    warnings,
-    rollbackTemplate: "git revert -m 1 <mergeCommitSha>"
-  };
-  store.writeControlTx((_db, emit) => {
-    emit({
-      type: "task.preflight_checked",
-      projectId: project.id,
-      taskId: task.id,
-      specVersion: task.specVersion,
-      payload: {
-        mode: input.mode,
-        canLocalAutoMerge: report.canLocalAutoMerge,
-        canOpenPr: report.canOpenPr,
-        blockerCodes: report.blockers.map((b) => b.code)
-      }
-    });
-  });
-  return report;
+  const baseHome = dshHome?.trim() || process.env.DSH_HOME?.trim() || join10(homedir7(), ".dsh");
+  return resolve8(baseHome, "task-board", "archives");
 }
 async function finalizeTaskAndCleanup(deps, input) {
   const { store, previewManager, outboxWorker } = deps;
@@ -4414,10 +7420,13 @@ async function finalizeTaskAndCleanup(deps, input) {
     if (task.stage !== "cancelled" && task.stage !== "done") {
       finalStage = store.cancelTask(task.id, "finalized_cancelled").stage;
     }
+    cleanupCancelledTaskAttachments(store, task.id, deps.dshHome);
     cleanupStepsExecuted.push("merge_or_pr");
   } else {
     assertPrPushAllowed({ force: input.forcePush });
-    const lock = acquireRepoMergeLock(store, project.rootPath, task.id);
+    const callerProvidedLock = input.heldMergeLockHolderId !== void 0;
+    const verifiedCallerLock = callerProvidedLock ? verifyHeldRepoMergeLock(store, project.rootPath, input.heldMergeLockHolderId) : null;
+    const ownedLock = callerProvidedLock ? null : acquireRepoMergeLock(store, project.rootPath, task.id);
     try {
       const preflight = runPreflightChecks(store, {
         taskId: task.id,
@@ -4428,7 +7437,8 @@ async function finalizeTaskAndCleanup(deps, input) {
         remoteName: input.remoteName,
         chosenBaseline: input.chosenBaseline,
         expectedArtifactHash: input.expectedArtifactHash,
-        artifactPaths: input.artifactPaths
+        artifactPaths: input.artifactPaths,
+        heldMergeLockHolderId: verifiedCallerLock?.holderId
       });
       if (input.mode === "local_merge") {
         assertLegalStageTransition(task, "done");
@@ -4441,14 +7451,30 @@ async function finalizeTaskAndCleanup(deps, input) {
           );
         }
         if (input.branchName) {
+          const safeBranch = assertValidGitRef(input.branchName, "branchName");
+          const expectedBaseBranch = input.baseBranch?.trim() ? assertValidGitRef(input.baseBranch, "baseBranch") : project.defaultBranch?.trim() ? assertValidGitRef(project.defaultBranch, "baseBranch") : null;
+          const headBranchRes = runGit(project.rootPath, ["rev-parse", "--abbrev-ref", "HEAD"]);
+          const currentBranch = headBranchRes.ok ? headBranchRes.stdout.trim() : "";
+          if (!headBranchRes.ok || !currentBranch || currentBranch === "HEAD" || expectedBaseBranch && currentBranch !== expectedBaseBranch) {
+            throw new BoardDomainError(
+              "PREFLIGHT_BLOCKED",
+              expectedBaseBranch ? `Repository root is checked out on "${currentBranch || "unknown"}" instead of expected base branch "${expectedBaseBranch}"` : `Repository root is in detached HEAD or unknown branch state ("${currentBranch || "unknown"}")`,
+              409,
+              {
+                expectedBaseBranch,
+                currentBranch: currentBranch || null
+              }
+            );
+          }
           const mergeRes = runGit(project.rootPath, [
             "merge",
             "--no-ff",
-            input.branchName,
             "-m",
-            `Merge task ${task.id} (${input.branchName})`
+            `Merge task ${task.id} (${safeBranch})`,
+            safeBranch
           ]);
           if (!mergeRes.ok) {
+            runGit(project.rootPath, ["merge", "--abort"]);
             throw new BoardDomainError(
               "PREFLIGHT_BLOCKED",
               `git merge --no-ff failed: ${mergeRes.stderr.trim() || mergeRes.stdout.trim()}`,
@@ -4482,7 +7508,9 @@ async function finalizeTaskAndCleanup(deps, input) {
       }
       cleanupStepsExecuted.push("merge_or_pr");
     } finally {
-      releaseRepoMergeLock(store, project.rootPath, lock.holderId);
+      if (ownedLock) {
+        releaseRepoMergeLock(store, project.rootPath, ownedLock.holderId);
+      }
     }
   }
   const stopRes = await previewManager.stopTaskPreviews(task.id, `finalize_${input.mode}`);
@@ -4491,18 +7519,66 @@ async function finalizeTaskAndCleanup(deps, input) {
   outboxWorker.nudge();
   cleanupStepsExecuted.push("enqueue_outbox_archive");
   const archivesRoot = resolveArchivesRoot(deps.dshHome);
-  const archiveBundleDir = join6(
+  const archiveBundleDir = assertInsideRoot(
+    join10(
+      archivesRoot,
+      sanitizePathSegment(project.id, "projectId"),
+      sanitizePathSegment(task.id, "taskId")
+    ),
     archivesRoot,
-    sanitizePathSegment(project.id, "projectId"),
-    sanitizePathSegment(task.id, "taskId")
+    "archiveBundleDir"
   );
-  mkdirSync5(archiveBundleDir, { recursive: true });
+  mkdirSync8(archiveBundleDir, { recursive: true });
+  const baseHome = deps.dshHome?.trim() || process.env.DSH_HOME?.trim() || join10(homedir7(), ".dsh");
+  const allowedShotRoots = [
+    resolve8(baseHome, "task-board"),
+    project.rootPath,
+    ...input.worktreePath ? [input.worktreePath] : []
+  ];
   const preservedScreenshots = [];
   for (const shot of input.screenshots ?? []) {
     if (shot.producer !== "host_probe") continue;
-    if (!shot.path || !existsSync8(shot.path)) continue;
-    const dest = join6(archiveBundleDir, `${sanitizePathSegment(shot.id, "shotId")}-${basename(shot.path)}`);
-    copyFileSync(shot.path, dest);
+    if (!shot.path || !existsSync12(shot.path)) continue;
+    const canonicalShot = resolveCanonicalPath(shot.path);
+    const allowed = allowedShotRoots.some((root) => {
+      try {
+        assertInsideOrEqualRoot(canonicalShot, root, "screenshot");
+        return true;
+      } catch {
+        return false;
+      }
+    });
+    if (!allowed) {
+      throw new BoardDomainError(
+        "WORKTREE_BOUNDARY_VIOLATION",
+        "Screenshot source path escapes allowed task/project roots",
+        403
+      );
+    }
+    const st = lstatSync5(canonicalShot);
+    if (st.isSymbolicLink() || !st.isFile()) {
+      throw new BoardDomainError(
+        "WORKTREE_BOUNDARY_VIOLATION",
+        "Screenshot source must be a regular non-symlink file",
+        403
+      );
+    }
+    if (st.size > MAX_ARCHIVE_SCREENSHOT_BYTES) {
+      throw new BoardDomainError(
+        "INVALID_INPUT",
+        `Screenshot exceeds ${MAX_ARCHIVE_SCREENSHOT_BYTES} byte size cap`,
+        413
+      );
+    }
+    const dest = assertInsideRoot(
+      join10(
+        archiveBundleDir,
+        `${sanitizePathSegment(shot.id, "shotId")}-${sanitizePathSegment(basename2(canonicalShot), "shotFile")}`
+      ),
+      archiveBundleDir,
+      "screenshotDest"
+    );
+    copyFileSync2(canonicalShot, dest);
     preservedScreenshots.push(dest);
   }
   const latestTask = store.getTask(task.id) ?? task;
@@ -4520,7 +7596,11 @@ async function finalizeTaskAndCleanup(deps, input) {
     outboxId: outbox.id,
     archivedAt: Date.now()
   });
-  writeFileSync3(join6(archiveBundleDir, "archive-manifest.json"), JSON.stringify(manifest, null, 2), "utf8");
+  writeFileSync5(
+    join10(archiveBundleDir, "archive-manifest.json"),
+    JSON.stringify(manifest, null, 2),
+    "utf8"
+  );
   cleanupStepsExecuted.push("preserve_archive_bundle");
   let worktreeCleanupStatus = "skipped";
   let pendingCleanupId = null;
@@ -4538,7 +7618,7 @@ async function finalizeTaskAndCleanup(deps, input) {
     cleanupStepsExecuted.push("detach_ntfs_junctions", "remove_worktree");
     worktreeCleanupStatus = rmRes.status;
     if (rmRes.status === "cleanup_pending") {
-      pendingCleanupId = `cln_${randomUUID3().slice(0, 8)}`;
+      pendingCleanupId = `cln_${randomUUID5().slice(0, 8)}`;
       const errMsg = rmRes.error ?? "Windows file lock prevented worktree removal";
       store.writeControlTx((db, emit, now) => {
         const ts = now();
@@ -4626,17 +7706,193 @@ function reclaimPendingCleanups(store, options = {}) {
   return { reclaimedIds, stillPendingIds };
 }
 
-// src/preview-deliverables.ts
+// src/testing-verdict.ts
+import { existsSync as existsSync13 } from "node:fs";
+function formatTestingFeedbackMessage(input) {
+  const lines = [];
+  const meta = [`verdict=${input.verdict}`];
+  if (input.device) meta.push(`device=${input.device}`);
+  if (input.viewport) meta.push(`viewport=${input.viewport}`);
+  if (input.round !== void 0) meta.push(`round=v${input.round}`);
+  if (input.artifactHash) meta.push(`hash=${input.artifactHash.slice(0, 6)}`);
+  lines.push(`[\u5B9E\u6D4B\u53CD\u9988] ${meta.join(" \xB7 ")}`);
+  const issues = input.items.filter((i) => i.status === "issue");
+  for (const item of issues) {
+    lines.push(`- [\u6709\u95EE\u9898] ${item.id} ${item.label}${item.note ? `: ${item.note}` : ""}`);
+  }
+  const passed = input.items.filter((i) => i.status === "passed");
+  if (input.verdict === "partial_pass" && passed.length > 0) {
+    lines.push(`- [\u5DF2\u901A\u8FC7\u51BB\u7ED3] ${passed.map((i) => i.id).join(", ")}`);
+  }
+  if (input.note?.trim()) {
+    lines.push(`\u8865\u5145\u8BF4\u660E\uFF1A${input.note.trim()}`);
+  }
+  return lines.join("\n");
+}
+function submitTestingVerdict(store, input) {
+  const task = store.getTask(input.taskId);
+  if (!task) {
+    throw new BoardDomainError("NOT_FOUND", `Task "${input.taskId}" not found`, 404);
+  }
+  if (task.stage !== "testing") {
+    throw new BoardDomainError(
+      "INVALID_STAGE_TRANSITION",
+      `Task "${task.id}" must be in "testing" stage to submit verdict (current: "${task.stage}")`,
+      409
+    );
+  }
+  const issueItems = input.items.filter((i) => i.status === "issue");
+  const passedItems = input.items.filter((i) => i.status === "passed");
+  const isApproval = input.verdict === "approve_local_merge" || input.verdict === "approve_pr";
+  if (isApproval && issueItems.length > 0) {
+    throw new BoardDomainError(
+      "TESTING_ISSUES_OPEN",
+      `Cannot approve task "${task.id}" while ${issueItems.length} item(s) are marked as issue`,
+      409,
+      { issueItemIds: issueItems.map((i) => i.id) }
+    );
+  }
+  const submittedBundleSha = input.bundleRootSha256?.trim() ?? "";
+  const expectedBundleDir = resolveTaskEvidenceDir(
+    task.projectId,
+    task.id,
+    task.specVersion,
+    input.dshHome
+  );
+  const diskBundle = readEvidenceBundle(task.projectId, task.id, task.specVersion, input.dshHome);
+  let verifiedSignoffBundleSha = null;
+  if (submittedBundleSha || isApproval && (diskBundle || existsSync13(expectedBundleDir))) {
+    if (!diskBundle) {
+      throw new BoardDomainError(
+        "EVIDENCE_INTEGRITY_FAILED",
+        `Evidence bundle missing or unreadable for task "${task.id}" spec v${task.specVersion}`,
+        409
+      );
+    }
+    const check = verifyEvidenceBundle(diskBundle.bundleDir);
+    if (!check.valid) {
+      throw new BoardDomainError(
+        "EVIDENCE_INTEGRITY_FAILED",
+        `Evidence bundle failed integrity check: ${check.mismatches.join(", ")}`,
+        409,
+        { mismatches: check.mismatches }
+      );
+    }
+    if (submittedBundleSha && submittedBundleSha !== diskBundle.manifest.rootSha256) {
+      throw new BoardDomainError(
+        "EVIDENCE_INTEGRITY_FAILED",
+        "bundleRootSha256 does not match the current evidence bundle manifest",
+        409,
+        {
+          expectedRootSha256: diskBundle.manifest.rootSha256,
+          submittedRootSha256: submittedBundleSha
+        }
+      );
+    }
+    verifiedSignoffBundleSha = diskBundle.manifest.rootSha256;
+  } else if (diskBundle) {
+    const check = verifyEvidenceBundle(diskBundle.bundleDir);
+    if (check.valid) {
+      verifiedSignoffBundleSha = diskBundle.manifest.rootSha256;
+    }
+  }
+  let nextPreserveIds = [...task.mustPreserveItemIds];
+  let nextItems = input.items.map((i) => ({ ...i }));
+  let messageId = null;
+  if (input.verdict === "partial_pass") {
+    const frozenSet = new Set(nextPreserveIds);
+    for (const p of passedItems) {
+      frozenSet.add(p.id);
+    }
+    nextPreserveIds = Array.from(frozenSet);
+    nextItems = nextItems.map((i) => frozenSet.has(i.id) ? { ...i, frozen: true } : i);
+  }
+  if (input.verdict === "partial_pass" || input.verdict === "reject_impl" || input.verdict === "reject_spec") {
+    const msg = store.appendMessage({
+      taskId: task.id,
+      senderKind: "human",
+      senderId: "owner",
+      content: formatTestingFeedbackMessage(input),
+      attachments: input.attachments ?? []
+    });
+    linkAttachmentsToMessage(store, task.id, msg.id, msg.attachments);
+    messageId = msg.id;
+  }
+  let finalStage = task.stage;
+  let finalSpecVersion = task.specVersion;
+  store.writeControlTx((db, emit, now) => {
+    const ts = now();
+    db.prepare(
+      "UPDATE tasks SET must_preserve_item_ids_json = ?, acceptance_items_json = ?, updated_at = ? WHERE id = ?;"
+    ).run(JSON.stringify(nextPreserveIds), JSON.stringify(nextItems), ts, task.id);
+    db.prepare("UPDATE projects SET updated_at = ? WHERE id = ?;").run(ts, task.projectId);
+    emit({
+      type: "task.testing_verdict",
+      projectId: task.projectId,
+      taskId: task.id,
+      specVersion: task.specVersion,
+      payload: {
+        verdict: input.verdict,
+        issueCount: issueItems.length,
+        passedCount: passedItems.length,
+        mustPreserveItemIds: nextPreserveIds,
+        messageId
+      }
+    });
+  });
+  let signoffId = null;
+  if (verifiedSignoffBundleSha) {
+    const signoff = recordDeliverySignoff(store, {
+      taskId: task.id,
+      specVersion: task.specVersion,
+      bundleRootSha256: verifiedSignoffBundleSha,
+      verdict: isApproval ? "approved" : "rejected",
+      actor: input.actor?.trim() || "owner",
+      device: input.device ?? null,
+      viewport: input.viewport ?? null,
+      notes: input.note?.trim() || null
+    });
+    signoffId = signoff.id;
+  }
+  if (input.verdict === "partial_pass" || input.verdict === "reject_impl") {
+    const moved = store.transitionStage({
+      taskId: task.id,
+      toStage: "developing",
+      reason: `testing_${input.verdict}`
+    });
+    finalStage = moved.stage;
+    finalSpecVersion = moved.specVersion;
+  } else if (input.verdict === "reject_spec") {
+    const bumped = store.bumpSpecVersion({
+      taskId: task.id,
+      reason: input.note?.trim() || "testing_reject_spec",
+      returnToConfirm: true
+    });
+    finalStage = bumped.task.stage;
+    finalSpecVersion = bumped.task.specVersion;
+  }
+  return {
+    taskId: task.id,
+    verdict: input.verdict,
+    stage: finalStage,
+    specVersion: finalSpecVersion,
+    mustPreserveItemIds: nextPreserveIds,
+    messageId,
+    signoffId
+  };
+}
+
+// src/shadow-merge.ts
 import { spawn } from "node:child_process";
-import { existsSync as existsSync10, mkdirSync as mkdirSync6, realpathSync, statSync as statSync2 } from "node:fs";
-import { homedir as homedir4 } from "node:os";
-import { extname, isAbsolute as isAbsolute3, join as join8, relative as relative4, resolve as resolve6 } from "node:path";
+import { randomUUID as randomUUID6 } from "node:crypto";
+import { existsSync as existsSync15, mkdirSync as mkdirSync9, rmSync as rmSync2 } from "node:fs";
+import { resolve as resolve9 } from "node:path";
 
 // src/process-manager.ts
-import { execFile } from "node:child_process";
-import { existsSync as existsSync9 } from "node:fs";
+import { execFile as execFile2 } from "node:child_process";
+import { existsSync as existsSync14 } from "node:fs";
 import { createConnection } from "node:net";
-import { join as join7 } from "node:path";
+import { join as join11 } from "node:path";
 var MINIMAL_OS_ENV_KEYS = [
   "SYSTEMROOT",
   "COMSPEC",
@@ -4677,11 +7933,11 @@ function looksLikeElectron(exePath) {
 function resolveManagedNodeExecutable(options = {}) {
   const sourceEnv = options.sourceEnv ?? process.env;
   const override = options.overridePath?.trim();
-  if (override && existsSync9(override)) {
+  if (override && existsSync14(override)) {
     return { executable: override, source: "override", isElectron: looksLikeElectron(override) };
   }
   const fromEnv = sourceEnv.DSH_MANAGED_NODE?.trim();
-  if (fromEnv && existsSync9(fromEnv)) {
+  if (fromEnv && existsSync14(fromEnv)) {
     return { executable: fromEnv, source: "env", isElectron: looksLikeElectron(fromEnv) };
   }
   const candidates = [...options.extraCandidatePaths ?? []];
@@ -4690,7 +7946,7 @@ function resolveManagedNodeExecutable(options = {}) {
     const localAppData = sourceEnv.LOCALAPPDATA?.trim();
     if (localAppData) {
       candidates.push(
-        join7(
+        join11(
           localAppData,
           "DeepSeekHarness",
           "resources",
@@ -4705,7 +7961,7 @@ function resolveManagedNodeExecutable(options = {}) {
     }
   }
   for (const candidate of candidates) {
-    if (candidate && existsSync9(candidate)) {
+    if (candidate && existsSync14(candidate)) {
       return { executable: candidate, source: "managed_dsh", isElectron: looksLikeElectron(candidate) };
     }
   }
@@ -4784,8 +8040,8 @@ function buildMinimalEnvWhitelist(options = {}) {
   return out;
 }
 function runExecFile(file, args, timeoutMs = 5e3) {
-  return new Promise((resolve8) => {
-    execFile(
+  return new Promise((resolve13) => {
+    execFile2(
       file,
       [...args],
       {
@@ -4796,11 +8052,11 @@ function runExecFile(file, args, timeoutMs = 5e3) {
       },
       (err, stdout, stderr) => {
         if (!err) {
-          resolve8({ ok: true, code: 0, stdout: String(stdout ?? ""), stderr: String(stderr ?? "") });
+          resolve13({ ok: true, code: 0, stdout: String(stdout ?? ""), stderr: String(stderr ?? "") });
           return;
         }
         const e = err;
-        resolve8({
+        resolve13({
           ok: false,
           code: typeof e.code === "number" ? e.code : null,
           stdout: String(stdout ?? ""),
@@ -4874,13 +8130,13 @@ function isLoopbackPortOpen(port, host = "127.0.0.1", timeoutMs = 400) {
   if (!Number.isInteger(port) || port <= 0 || port > 65535) {
     return Promise.resolve(false);
   }
-  return new Promise((resolve8) => {
+  return new Promise((resolve13) => {
     let settled = false;
     const done = (open) => {
       if (settled) return;
       settled = true;
       socket.destroy();
-      resolve8(open);
+      resolve13(open);
     };
     const socket = createConnection({ host, port });
     socket.setTimeout(timeoutMs);
@@ -4950,7 +8206,958 @@ var defaultProcessControlAdapter = {
   waitForPortReleased
 };
 
+// src/shadow-merge.ts
+var MAX_COMMAND_OUTPUT_BYTES = 128 * 1024;
+async function runVerificationCommand(cwd, spec, defaultTimeoutMs, env) {
+  const args = spec.args ?? [];
+  const timeoutMs = Math.max(500, Math.min(3e5, spec.timeoutMs ?? defaultTimeoutMs));
+  const startedAt = Date.now();
+  const stdoutChunks = [];
+  const stderrChunks = [];
+  let captured = 0;
+  let timedOut = false;
+  const append = (target, chunk) => {
+    if (captured >= MAX_COMMAND_OUTPUT_BYTES) return;
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, "utf8");
+    const rem = MAX_COMMAND_OUTPUT_BYTES - captured;
+    if (buf.byteLength > rem) {
+      target.push(buf.subarray(0, rem));
+      captured = MAX_COMMAND_OUTPUT_BYTES;
+    } else {
+      target.push(buf);
+      captured += buf.byteLength;
+    }
+  };
+  return await new Promise((resolveRes) => {
+    const child = spawn(spec.command, args, {
+      cwd,
+      env,
+      shell: false,
+      windowsHide: true,
+      stdio: ["ignore", "pipe", "pipe"]
+    });
+    let settled = false;
+    const finish = (exitCode) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolveRes({
+        name: spec.name,
+        command: spec.command,
+        args: [...args],
+        exitCode,
+        timedOut,
+        durationMs: Date.now() - startedAt,
+        stdout: redactSensitiveText(Buffer.concat(stdoutChunks).toString("utf8")),
+        stderr: redactSensitiveText(Buffer.concat(stderrChunks).toString("utf8"))
+      });
+    };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      if (child.pid) {
+        void killProcessTree(child.pid).finally(() => finish(null));
+      } else {
+        finish(null);
+      }
+    }, timeoutMs);
+    timer.unref?.();
+    child.stdout?.on("data", (c) => append(stdoutChunks, c));
+    child.stderr?.on("data", (c) => append(stderrChunks, c));
+    child.once("error", (err) => {
+      append(stderrChunks, err.message);
+      finish(1);
+    });
+    child.once("close", (code) => finish(code));
+  });
+}
+async function rehearseShadowMerge(input) {
+  const startedAt = Date.now();
+  const repoRoot = resolve9(input.projectRoot);
+  const baseBranch = assertValidGitRef(input.baseBranch, "baseBranch");
+  const branchName = assertValidGitRef(input.branchName, "branchName");
+  const baseShaRes = runGit(repoRoot, ["rev-parse", baseBranch]);
+  if (!baseShaRes.ok || !baseShaRes.stdout.trim()) {
+    throw new BoardDomainError(
+      "PREFLIGHT_BLOCKED",
+      `Failed to resolve baseBranch "${baseBranch}": ${baseShaRes.stderr.trim()}`,
+      409
+    );
+  }
+  const baseHeadSha = baseShaRes.stdout.trim();
+  const branchShaRes = runGit(repoRoot, ["rev-parse", branchName]);
+  if (!branchShaRes.ok || !branchShaRes.stdout.trim()) {
+    throw new BoardDomainError(
+      "PREFLIGHT_BLOCKED",
+      `Failed to resolve branchName "${branchName}": ${branchShaRes.stderr.trim()}`,
+      409
+    );
+  }
+  const branchHeadSha = branchShaRes.stdout.trim();
+  const worktreesRoot = resolveWorktreesRoot(input.dshHome);
+  const shadowDir = assertInsideRoot(
+    resolve9(worktreesRoot, "_shadow", `rehearsal_${randomUUID6().slice(0, 12)}`),
+    worktreesRoot,
+    "shadowWorktreePath"
+  );
+  assertOutsideRepo(shadowDir, repoRoot);
+  mkdirSync9(resolve9(shadowDir, ".."), { recursive: true });
+  const addRes = runGit(repoRoot, ["worktree", "add", "--detach", shadowDir, baseHeadSha]);
+  if (!addRes.ok) {
+    throw new BoardDomainError(
+      "CONFLICT",
+      `Failed to create shadow rehearsal worktree: ${addRes.stderr.trim()}`,
+      409
+    );
+  }
+  let mergedCleanly = false;
+  let conflictOutput = null;
+  const commandResults = [];
+  let result = null;
+  try {
+    const mergeRes = runGit(shadowDir, ["merge", "--no-ff", "--no-commit", branchName]);
+    if (!mergeRes.ok) {
+      conflictOutput = `${mergeRes.stdout}
+${mergeRes.stderr}`.trim();
+      runGit(shadowDir, ["merge", "--abort"]);
+      result = {
+        ok: false,
+        mergedCleanly: false,
+        baseHeadSha,
+        branchHeadSha,
+        conflictOutput,
+        commandResults,
+        durationMs: Date.now() - startedAt,
+        shadowCleanedUp: false
+      };
+    } else {
+      mergedCleanly = true;
+      const cmdEnv = input.env ?? buildMinimalEnvWhitelist({ targetKind: "generic" });
+      const defaultTimeoutMs = input.timeoutMs ?? 6e4;
+      for (const cmd of input.commands ?? []) {
+        const res = await runVerificationCommand(shadowDir, cmd, defaultTimeoutMs, cmdEnv);
+        commandResults.push(res);
+        if (res.timedOut || res.exitCode !== 0) {
+          break;
+        }
+      }
+      const allCommandsPassed = commandResults.every((r) => !r.timedOut && r.exitCode === 0);
+      result = {
+        ok: mergedCleanly && allCommandsPassed,
+        mergedCleanly,
+        baseHeadSha: readGitHeadSha(shadowDir) ?? baseHeadSha,
+        branchHeadSha,
+        conflictOutput: null,
+        commandResults,
+        durationMs: Date.now() - startedAt,
+        shadowCleanedUp: false
+      };
+    }
+  } finally {
+    let cleaned = false;
+    try {
+      runGit(shadowDir, ["merge", "--abort"]);
+    } catch {
+    }
+    try {
+      detachNtfsJunctions(shadowDir, worktreesRoot);
+      const rmRes = runGit(repoRoot, ["worktree", "remove", "--force", shadowDir]);
+      if (!rmRes.ok && existsSync15(shadowDir)) {
+        rmSync2(shadowDir, { recursive: true, force: true });
+      }
+      runGit(repoRoot, ["worktree", "prune"]);
+      cleaned = !existsSync15(shadowDir);
+    } catch {
+      cleaned = !existsSync15(shadowDir);
+    }
+    if (result) {
+      result.shadowCleanedUp = cleaned;
+    }
+  }
+  if (!result) {
+    throw new BoardDomainError("CONFLICT", "Shadow merge rehearsal failed unexpectedly", 500);
+  }
+  return result;
+}
+
+// src/preflight-merge.ts
+var DEFAULT_MERGE_LOCK_LEASE_MS = 5 * 60 * 1e3;
+function normalizeRepoLockKey(repoRoot) {
+  const abs = resolve10(repoRoot);
+  return process.platform === "win32" ? abs.toLowerCase() : abs;
+}
+function acquireRepoMergeLock(store, repoRoot, taskId, options = {}) {
+  const repoLockKey = normalizeRepoLockKey(repoRoot);
+  const holderId = `lock_${randomUUID7().slice(0, 8)}`;
+  const leaseTtlMs = Math.max(100, options.leaseTtlMs ?? DEFAULT_MERGE_LOCK_LEASE_MS);
+  const holderPid = options.holderPid ?? process.pid;
+  let leaseExpiresAt = 0;
+  store.writeControlTx((db, _emit, now) => {
+    const ts = now();
+    const existing = db.prepare(
+      "SELECT repo_key, task_id, holder_id, holder_pid, lease_expires_at FROM repo_merge_locks WHERE repo_key = ?;"
+    ).get(repoLockKey);
+    if (existing) {
+      const existingExpiry = Number(existing.lease_expires_at ?? 0);
+      if (existingExpiry > 0 && existingExpiry <= ts) {
+        db.prepare("DELETE FROM repo_merge_locks WHERE repo_key = ?;").run(repoLockKey);
+      } else {
+        throw new BoardDomainError(
+          "MERGE_LOCK_HELD",
+          `Repository merge lock is currently held by task "${String(existing.task_id)}"`,
+          409,
+          {
+            repoLockKey,
+            heldByTaskId: String(existing.task_id),
+            heldByHolderId: String(existing.holder_id),
+            holderPid: existing.holder_pid == null ? null : Number(existing.holder_pid),
+            leaseExpiresAt: existingExpiry
+          }
+        );
+      }
+    }
+    leaseExpiresAt = ts + leaseTtlMs;
+    db.prepare(
+      `INSERT INTO repo_merge_locks (repo_key, task_id, holder_id, acquired_at, holder_pid, lease_expires_at)
+       VALUES (?, ?, ?, ?, ?, ?);`
+    ).run(repoLockKey, taskId, holderId, ts, holderPid, leaseExpiresAt);
+  });
+  return { repoLockKey, holderId, leaseExpiresAt };
+}
+function verifyHeldRepoMergeLock(store, repoRoot, holderId) {
+  const cleanHolder = holderId.trim();
+  const repoLockKey = normalizeRepoLockKey(repoRoot);
+  const { row, nowMs } = store.readControl((db, now) => ({
+    row: db.prepare(
+      "SELECT repo_key, task_id, holder_id, lease_expires_at FROM repo_merge_locks WHERE repo_key = ?;"
+    ).get(repoLockKey),
+    nowMs: now()
+  }));
+  const leaseExpiresAt = row ? Number(row.lease_expires_at ?? 0) : 0;
+  const expired = Boolean(row && leaseExpiresAt > 0 && leaseExpiresAt <= nowMs);
+  if (!cleanHolder || !row || expired || String(row.holder_id) !== cleanHolder) {
+    throw new BoardDomainError(
+      "MERGE_LOCK_HELD",
+      "Provided heldMergeLockHolderId does not hold an active merge lock for this repository",
+      409,
+      {
+        repoLockKey,
+        providedHolderId: cleanHolder || null,
+        heldByTaskId: row && !expired ? String(row.task_id) : null,
+        heldByHolderId: row && !expired ? String(row.holder_id) : null
+      }
+    );
+  }
+  return {
+    repoLockKey,
+    holderId: String(row.holder_id),
+    taskId: String(row.task_id),
+    leaseExpiresAt
+  };
+}
+function releaseRepoMergeLock(store, repoRoot, holderId) {
+  const repoLockKey = normalizeRepoLockKey(repoRoot);
+  try {
+    store.writeControlTx((db) => {
+      db.prepare("DELETE FROM repo_merge_locks WHERE repo_key = ? AND holder_id = ?;").run(
+        repoLockKey,
+        holderId
+      );
+    });
+  } catch {
+  }
+}
+function assertPrPushAllowed(options = {}) {
+  if (options.force === true) {
+    throw new BoardDomainError(
+      "FORCE_PUSH_FORBIDDEN",
+      "Force push (--force) is forbidden on pr_open branches; append follow-up commits instead",
+      403
+    );
+  }
+}
+function parseMergeTreeConflictedFiles(stdout) {
+  const files = /* @__PURE__ */ new Set();
+  const lines = stdout.split(/\r?\n/);
+  for (let i = 1; i < lines.length; i += 1) {
+    const line = lines[i] ?? "";
+    if (!line.trim()) break;
+    const tabIdx = line.indexOf("	");
+    if (tabIdx > 0) {
+      const pathPart = line.slice(tabIdx + 1).trim();
+      if (pathPart) files.add(pathPart);
+    }
+  }
+  return Array.from(files).sort();
+}
+function runPreflightChecks(store, input) {
+  const { task, project } = store.readControl((db) => {
+    const tRow = db.prepare("SELECT * FROM tasks WHERE id = ?;").get(input.taskId);
+    if (!tRow) throw new BoardDomainError("NOT_FOUND", `Task "${input.taskId}" not found`, 404);
+    const t = decodeTaskRow(tRow);
+    const pRow = db.prepare("SELECT * FROM projects WHERE id = ?;").get(t.projectId);
+    if (!pRow) throw new BoardDomainError("NOT_FOUND", `Project "${t.projectId}" not found`, 404);
+    return { task: t, project: decodeProjectRow(pRow) };
+  });
+  const blockers = [];
+  const warnings = [];
+  const repoLockKey = normalizeRepoLockKey(project.rootPath);
+  const dirtyCount = project.isGitRepo ? countDirtyEntries(project.rootPath) : 0;
+  const dirtyOk = dirtyCount === 0;
+  if (!dirtyOk) {
+    warnings.push(`\u4E3B\u5DE5\u4F5C\u533A\u6709 ${dirtyCount} \u4E2A\u672A\u63D0\u4EA4\u6539\u52A8\uFF0C\u5DF2\u7981\u7528\u4E00\u952E\u672C\u5730\u81EA\u52A8\u5408\u5E76`);
+  }
+  const remoteName = input.remoteName?.trim() ? assertValidGitRef(input.remoteName, "remoteName") : "origin";
+  let baseBranch = input.baseBranch?.trim() ? assertValidGitRef(input.baseBranch, "baseBranch") : project.defaultBranch || null;
+  if (project.isGitRepo && !baseBranch) {
+    const sym = runGit(project.rootPath, ["symbolic-ref", "--short", "HEAD"]);
+    if (sym.ok && sym.stdout.trim()) baseBranch = sym.stdout.trim();
+  }
+  const safeBranchName = input.branchName?.trim() ? assertValidGitRef(input.branchName, "branchName") : void 0;
+  let hasRemote = false;
+  let remoteRef = null;
+  let ahead = 0;
+  let behind = 0;
+  if (project.isGitRepo && baseBranch) {
+    const candidateRef = `refs/remotes/${remoteName}/${baseBranch}`;
+    const refExists = runGit(project.rootPath, ["show-ref", "--verify", "--quiet", candidateRef]);
+    if (refExists.ok) {
+      hasRemote = true;
+      remoteRef = `${remoteName}/${baseBranch}`;
+      const counts = runGit(project.rootPath, [
+        "rev-list",
+        "--left-right",
+        "--count",
+        `${remoteRef}...${baseBranch}`
+      ]);
+      if (counts.ok) {
+        const parts = counts.stdout.trim().split(/\s+/);
+        behind = Number(parts[0] ?? 0) || 0;
+        ahead = Number(parts[1] ?? 0) || 0;
+      }
+    }
+  }
+  const requiresBaselineChoice = hasRemote && ahead > 0;
+  const baselineOptions = requiresBaselineChoice ? ["origin_base", "local_head"] : [];
+  const chosenBaseline = input.chosenBaseline ?? null;
+  if (requiresBaselineChoice && !chosenBaseline) {
+    warnings.push(
+      `\u672C\u5730 ${baseBranch} \u9886\u5148 ${remoteRef} ${ahead} \u4E2A\u63D0\u4EA4\uFF1B\u5F00 PR \u524D\u987B\u663E\u5F0F\u9009\u62E9\u57FA\u7EBF`
+    );
+  }
+  let mergeTreeChecked = false;
+  let mergeTreeOk = true;
+  let hasConflicts = false;
+  let treeSha = null;
+  let conflictedFiles = [];
+  const targetBaseRef = chosenBaseline === "origin_base" && remoteRef ? remoteRef : baseBranch;
+  if (!project.isGitRepo) {
+    blockers.push({ code: "NON_GIT_REPO", message: "Non-Git project cannot run merge-tree pre-flight" });
+    mergeTreeOk = false;
+  } else if (safeBranchName && targetBaseRef) {
+    mergeTreeChecked = true;
+    const mtRes = runGit(project.rootPath, [
+      "merge-tree",
+      "--write-tree",
+      targetBaseRef,
+      safeBranchName
+    ]);
+    if (mtRes.ok) {
+      treeSha = mtRes.stdout.split(/\r?\n/)[0]?.trim() || null;
+      mergeTreeOk = true;
+    } else if (mtRes.status === 1) {
+      hasConflicts = true;
+      mergeTreeOk = false;
+      conflictedFiles = parseMergeTreeConflictedFiles(mtRes.stdout);
+      blockers.push({
+        code: "MERGE_CONFLICT",
+        message: `Conflict detected against "${targetBaseRef}": ${conflictedFiles.join(", ") || "see merge-tree output"}`,
+        details: { targetBaseRef, branchName: safeBranchName, conflictedFiles }
+      });
+    } else {
+      mergeTreeOk = false;
+      blockers.push({
+        code: "MISSING_BRANCH",
+        message: `git merge-tree failed: ${mtRes.stderr.trim() || mtRes.stdout.trim()}`
+      });
+    }
+  }
+  let artifactChecked = false;
+  let artifactOk = true;
+  let currentArtifactHash = null;
+  let hashMatched = null;
+  let pathPolicyStatus = null;
+  let hardBlockedPaths = [];
+  if (input.worktreePath && existsSync16(input.worktreePath)) {
+    artifactChecked = true;
+    currentArtifactHash = computeWorktreeArtifactHash(input.worktreePath, input.artifactPaths, {
+      targetBaseRef: input.bindTargetBaseRef && targetBaseRef ? targetBaseRef : void 0
+    });
+    if (input.expectedArtifactHash) {
+      hashMatched = currentArtifactHash === input.expectedArtifactHash;
+      if (!hashMatched) {
+        artifactOk = false;
+        blockers.push({
+          code: "ARTIFACT_HASH_MISMATCH",
+          message: "Worktree changed since testing; re-verify before merge",
+          details: {
+            expectedArtifactHash: input.expectedArtifactHash,
+            currentArtifactHash
+          }
+        });
+      }
+    }
+    const changed = collectWorktreeChangedPaths(input.worktreePath, targetBaseRef ?? void 0);
+    const pkgComparisons = {};
+    for (const rel of changed) {
+      if (rel === "package.json" || rel.endsWith("/package.json")) {
+        const refForBase = targetBaseRef ?? "HEAD";
+        const beforeRes = runGit(input.worktreePath, ["show", `${refForBase}:${rel}`]);
+        const full = resolve10(input.worktreePath, rel);
+        const after = existsSync16(full) ? readFileSync7(full, "utf8") : null;
+        pkgComparisons[rel] = {
+          before: beforeRes.ok ? beforeRes.stdout : null,
+          after
+        };
+      }
+    }
+    const policy = evaluatePathPolicy(changed, { packageJsonComparisons: pkgComparisons });
+    pathPolicyStatus = policy.status;
+    hardBlockedPaths = policy.hardBlocked.map((f) => f.path);
+    if (hardBlockedPaths.length > 0) {
+      artifactOk = false;
+      blockers.push({
+        code: "HYGIENE_VIOLATION",
+        message: `Hard-blocked path(s) present: ${hardBlockedPaths.join(", ")}`,
+        details: { hardBlockedPaths }
+      });
+    }
+    const effectiveAllowedPaths = input.allowedPaths?.length ? input.allowedPaths : (() => {
+      const subs = listSubsteps(store, task.id).filter(
+        (s) => s.kind === "write_code" && s.allowedPaths.length > 0
+      );
+      return subs.length > 0 ? Array.from(new Set(subs.flatMap((s) => s.allowedPaths))) : [];
+    })();
+    if (effectiveAllowedPaths.length > 0) {
+      try {
+        assertWorktreeAllowedPaths(input.worktreePath, effectiveAllowedPaths, targetBaseRef ?? void 0);
+      } catch (err) {
+        if (err instanceof BoardDomainError) {
+          artifactOk = false;
+          blockers.push({
+            code: "HYGIENE_VIOLATION",
+            message: err.message,
+            details: err.details
+          });
+        } else {
+          throw err;
+        }
+      }
+    }
+  }
+  const { lockRow, nowMs } = store.readControl((db, now) => ({
+    lockRow: db.prepare("SELECT task_id, holder_id, lease_expires_at FROM repo_merge_locks WHERE repo_key = ?;").get(repoLockKey),
+    nowMs: now()
+  }));
+  const leaseExpiry = lockRow ? Number(lockRow.lease_expires_at ?? 0) : 0;
+  const lockExpired = Boolean(lockRow && leaseExpiry > 0 && leaseExpiry <= nowMs);
+  const activeLockRow = lockExpired ? void 0 : lockRow;
+  const heldByTaskId = activeLockRow ? String(activeLockRow.task_id) : null;
+  const heldByHolderId = activeLockRow ? String(activeLockRow.holder_id) : null;
+  const providedHolderId = input.heldMergeLockHolderId !== void 0 ? input.heldMergeLockHolderId.trim() : void 0;
+  const mutexOk = providedHolderId !== void 0 ? Boolean(providedHolderId && activeLockRow && heldByHolderId === providedHolderId) : !activeLockRow || heldByTaskId === task.id;
+  if (!mutexOk) {
+    blockers.push({
+      code: "MERGE_LOCK_HELD",
+      message: providedHolderId !== void 0 ? "Provided heldMergeLockHolderId does not hold an active merge lock for this repository" : `Repository merge lock held by task "${heldByTaskId}"`,
+      details: {
+        repoLockKey,
+        heldByTaskId,
+        heldByHolderId,
+        ...providedHolderId !== void 0 ? { providedHolderId: providedHolderId || null } : {}
+      }
+    });
+  }
+  const localBlockers = [...blockers];
+  if (!dirtyOk) {
+    localBlockers.push({
+      code: "MAIN_WORKTREE_DIRTY",
+      message: `Main worktree has ${dirtyCount} uncommitted change(s); one-click local merge is disabled`,
+      details: { dirtyCount }
+    });
+  }
+  const prBlockers = [...blockers];
+  if (requiresBaselineChoice && !chosenBaseline) {
+    prBlockers.push({
+      code: "BASELINE_CHOICE_REQUIRED",
+      message: `Local "${baseBranch}" is ahead of "${remoteRef}" by ${ahead} commit(s); choose "origin_base" or "local_head"`,
+      details: { ahead, behind, remoteRef, baseBranch }
+    });
+  }
+  const report = {
+    taskId: task.id,
+    projectId: project.id,
+    mode: input.mode,
+    dirtyMainWorktree: { ok: dirtyOk, dirtyCount },
+    aheadBehind: {
+      hasRemote,
+      remoteRef,
+      baseBranch,
+      ahead,
+      behind,
+      requiresBaselineChoice,
+      baselineOptions,
+      chosenBaseline
+    },
+    mergeTree: {
+      checked: mergeTreeChecked,
+      ok: mergeTreeOk,
+      hasConflicts,
+      treeSha,
+      targetBaseRef,
+      branchName: safeBranchName ?? null,
+      conflictedFiles
+    },
+    artifactHygiene: {
+      checked: artifactChecked,
+      ok: artifactOk,
+      expectedArtifactHash: input.expectedArtifactHash ?? null,
+      currentArtifactHash,
+      hashMatched,
+      pathPolicyStatus,
+      hardBlockedPaths
+    },
+    mergeMutex: {
+      ok: mutexOk,
+      repoLockKey,
+      heldByTaskId,
+      heldByHolderId
+    },
+    canLocalAutoMerge: localBlockers.length === 0,
+    canOpenPr: prBlockers.length === 0,
+    blockers: input.mode === "local_merge" ? localBlockers : prBlockers,
+    warnings,
+    rollbackTemplate: "git revert -m 1 <mergeCommitSha>"
+  };
+  store.writeControlTx((_db, emit) => {
+    emit({
+      type: "task.preflight_checked",
+      projectId: project.id,
+      taskId: task.id,
+      specVersion: task.specVersion,
+      payload: {
+        mode: input.mode,
+        canLocalAutoMerge: report.canLocalAutoMerge,
+        canOpenPr: report.canOpenPr,
+        blockerCodes: report.blockers.map((b) => b.code)
+      }
+    });
+  });
+  return report;
+}
+
+// src/merge-queue.ts
+function decodeMergeQueueRow(row) {
+  return {
+    id: Number(row.id),
+    repoKey: String(row.repo_key),
+    taskId: String(row.task_id),
+    branchName: String(row.branch_name),
+    baseBranch: String(row.base_branch),
+    priority: Number(row.priority ?? 0),
+    state: String(row.state),
+    attempts: Number(row.attempts ?? 0),
+    lastError: row.last_error === null || row.last_error === void 0 ? null : String(row.last_error),
+    createdAt: Number(row.created_at),
+    updatedAt: Number(row.updated_at)
+  };
+}
+function enqueueMerge(store, input) {
+  const repoKey = normalizeRepoLockKey(input.repoRoot);
+  const branchName = assertValidGitRef(input.branchName, "branchName");
+  const baseBranch = assertValidGitRef(input.baseBranch, "baseBranch");
+  const priority = typeof input.priority === "number" && Number.isFinite(input.priority) ? Math.trunc(input.priority) : 0;
+  return store.writeControlTx((db, emit, now) => {
+    const taskRow = db.prepare("SELECT id, project_id, spec_version FROM tasks WHERE id = ?;").get(input.taskId);
+    if (!taskRow) {
+      throw new BoardDomainError("NOT_FOUND", `Task "${input.taskId}" not found`, 404);
+    }
+    const existing = db.prepare("SELECT * FROM merge_queue WHERE task_id = ?;").get(input.taskId);
+    const ts = now();
+    if (existing) {
+      const prevState = String(existing.state);
+      if (prevState === "queued" || prevState === "running") {
+        throw new BoardDomainError(
+          "CONFLICT",
+          `Task "${input.taskId}" is already in merge queue (${prevState})`,
+          409
+        );
+      }
+      db.prepare(
+        `UPDATE merge_queue
+         SET repo_key = ?, branch_name = ?, base_branch = ?, priority = ?,
+             state = 'queued', last_error = NULL, updated_at = ?
+         WHERE task_id = ?;`
+      ).run(repoKey, branchName, baseBranch, priority, ts, input.taskId);
+    } else {
+      db.prepare(
+        `INSERT INTO merge_queue (
+          repo_key, task_id, branch_name, base_branch, priority,
+          state, attempts, last_error, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, 'queued', 0, NULL, ?, ?);`
+      ).run(repoKey, input.taskId, branchName, baseBranch, priority, ts, ts);
+    }
+    const row = db.prepare("SELECT * FROM merge_queue WHERE task_id = ?;").get(input.taskId);
+    const item = decodeMergeQueueRow(row);
+    emit({
+      type: "merge_queue.updated",
+      projectId: String(taskRow.project_id),
+      taskId: input.taskId,
+      specVersion: Number(taskRow.spec_version),
+      payload: { action: "enqueued", item }
+    });
+    return item;
+  });
+}
+function listMergeQueue(store, filter = {}) {
+  const repoKey = filter.repoKey ?? (filter.repoRoot ? normalizeRepoLockKey(filter.repoRoot) : void 0);
+  return store.readControl((db) => {
+    const clauses = [];
+    const params = [];
+    if (repoKey) {
+      clauses.push("repo_key = ?");
+      params.push(repoKey);
+    }
+    if (filter.state) {
+      clauses.push("state = ?");
+      params.push(filter.state);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const rows = db.prepare(`SELECT * FROM merge_queue ${where} ORDER BY priority DESC, id ASC;`).all(...params);
+    return rows.map(decodeMergeQueueRow);
+  });
+}
+function claimNextMerge(store, repoRoot) {
+  const repoKey = normalizeRepoLockKey(repoRoot);
+  return store.writeControlTx((db, emit, now) => {
+    const nextRow = db.prepare(
+      `SELECT * FROM merge_queue
+         WHERE repo_key = ? AND state = 'queued'
+         ORDER BY priority DESC, id ASC
+         LIMIT 1;`
+    ).get(repoKey);
+    if (!nextRow) return null;
+    const id = Number(nextRow.id);
+    const ts = now();
+    const res = db.prepare(
+      `UPDATE merge_queue
+         SET state = 'running', attempts = attempts + 1, updated_at = ?
+         WHERE id = ? AND state = 'queued';`
+    ).run(ts, id);
+    if (Number(res.changes ?? 0) !== 1) return null;
+    const claimedRow = db.prepare("SELECT * FROM merge_queue WHERE id = ?;").get(id);
+    const item = decodeMergeQueueRow(claimedRow);
+    emit({
+      type: "merge_queue.updated",
+      taskId: item.taskId,
+      payload: { action: "claimed", item }
+    });
+    return item;
+  });
+}
+function completeMergeQueueItem(store, id) {
+  return store.writeControlTx((db, emit, now) => {
+    const existing = db.prepare("SELECT * FROM merge_queue WHERE id = ?;").get(id);
+    if (!existing) {
+      throw new BoardDomainError("NOT_FOUND", `Merge queue item #${id} not found`, 404);
+    }
+    db.prepare(
+      `UPDATE merge_queue SET state = 'merged', last_error = NULL, updated_at = ? WHERE id = ?;`
+    ).run(now(), id);
+    const row = db.prepare("SELECT * FROM merge_queue WHERE id = ?;").get(id);
+    const item = decodeMergeQueueRow(row);
+    emit({
+      type: "merge_queue.updated",
+      taskId: item.taskId,
+      payload: { action: "merged", item }
+    });
+    return item;
+  });
+}
+function failMergeQueueItem(store, id, error, options = {}) {
+  const nextState = options.requeue ? "queued" : "failed";
+  return store.writeControlTx((db, emit, now) => {
+    const existing = db.prepare("SELECT * FROM merge_queue WHERE id = ?;").get(id);
+    if (!existing) {
+      throw new BoardDomainError("NOT_FOUND", `Merge queue item #${id} not found`, 404);
+    }
+    db.prepare(
+      `UPDATE merge_queue SET state = ?, last_error = ?, updated_at = ? WHERE id = ?;`
+    ).run(nextState, error.slice(0, 1e3), now(), id);
+    const row = db.prepare("SELECT * FROM merge_queue WHERE id = ?;").get(id);
+    const item = decodeMergeQueueRow(row);
+    emit({
+      type: "merge_queue.updated",
+      taskId: item.taskId,
+      payload: { action: nextState, item }
+    });
+    return item;
+  });
+}
+function cancelMergeQueueItem(store, id) {
+  return store.writeControlTx((db, emit, now) => {
+    const existing = db.prepare("SELECT * FROM merge_queue WHERE id = ?;").get(id);
+    if (!existing) {
+      throw new BoardDomainError("NOT_FOUND", `Merge queue item #${id} not found`, 404);
+    }
+    const curState = String(existing.state);
+    if (curState === "merged") {
+      throw new BoardDomainError("CONFLICT", `Merge queue item #${id} is already merged`, 409);
+    }
+    db.prepare(`UPDATE merge_queue SET state = 'cancelled', updated_at = ? WHERE id = ?;`).run(
+      now(),
+      id
+    );
+    const row = db.prepare("SELECT * FROM merge_queue WHERE id = ?;").get(id);
+    const item = decodeMergeQueueRow(row);
+    emit({
+      type: "merge_queue.updated",
+      taskId: item.taskId,
+      payload: { action: "cancelled", item }
+    });
+    return item;
+  });
+}
+async function drainMergeQueue(store, options) {
+  const maxItems = Math.max(1, Math.min(options.maxItems ?? 50, 500));
+  const mergedTaskIds = [];
+  const failedItems = [];
+  let processed = 0;
+  const lock = acquireRepoMergeLock(store, options.repoRoot, "__merge_queue_drain__");
+  try {
+    while (processed < maxItems) {
+      const next = claimNextMerge(store, options.repoRoot);
+      if (!next) break;
+      processed += 1;
+      try {
+        const res = await options.executor(next, { heldMergeLockHolderId: lock.holderId });
+        if (res.ok) {
+          completeMergeQueueItem(store, next.id);
+          mergedTaskIds.push(next.taskId);
+        } else {
+          failMergeQueueItem(store, next.id, res.error);
+          failedItems.push({ id: next.id, taskId: next.taskId, error: res.error });
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        failMergeQueueItem(store, next.id, msg);
+        failedItems.push({ id: next.id, taskId: next.taskId, error: msg });
+      }
+    }
+  } finally {
+    releaseRepoMergeLock(store, options.repoRoot, lock.holderId);
+  }
+  return { processed, mergedTaskIds, failedItems };
+}
+
+// src/http-routes-pipeline.ts
+var VALID_MERGE_QUEUE_STATES = /* @__PURE__ */ new Set([
+  "queued",
+  "running",
+  "merged",
+  "failed",
+  "cancelled"
+]);
+async function handlePipelineRoute(deps, method, subPath, url, req, res) {
+  const { store, previewManager, outboxWorker, safeDecodeParam: safeDecodeParam2, sendJson: sendJson2, readJsonBody: readJsonBody2 } = deps;
+  const evidenceMatch = /^\/tasks\/([^/]+)\/evidence$/.exec(subPath);
+  if (evidenceMatch?.[1]) {
+    const taskId = safeDecodeParam2(evidenceMatch[1]);
+    const task = store.getTask(taskId);
+    if (!task) {
+      sendJson2(res, 404, { ok: false, code: "NOT_FOUND", error: `Task "${taskId}" not found` });
+      return true;
+    }
+    if (method === "GET") {
+      const existing = readEvidenceBundle(task.projectId, task.id, task.specVersion, deps.dshHome);
+      const verification = existing ? verifyEvidenceBundle(existing.bundleDir) : null;
+      const signoffs = listDeliverySignoffs(store, task.id, task.specVersion);
+      sendJson2(res, 200, {
+        ok: true,
+        manifest: existing?.manifest ?? null,
+        verification: verification ? { valid: verification.valid, mismatches: verification.mismatches } : null,
+        signoffs
+      });
+      return true;
+    }
+    if (method === "POST") {
+      const body = await readJsonBody2(req);
+      const savedWt = getTaskWorktree(store, task.id);
+      const generated = generateEvidenceBundle(store, {
+        taskId: task.id,
+        dshHome: deps.dshHome,
+        worktreePath: savedWt?.worktreePath,
+        baseRef: typeof body.baseRef === "string" ? body.baseRef : void 0,
+        commandResults: Array.isArray(body.commandResults) ? body.commandResults : void 0,
+        screenshots: Array.isArray(body.screenshots) ? body.screenshots : void 0
+      });
+      sendJson2(res, 201, { ok: true, manifest: generated.manifest });
+      return true;
+    }
+  }
+  const signoffMatch = /^\/tasks\/([^/]+)\/signoff$/.exec(subPath);
+  if (method === "POST" && signoffMatch?.[1]) {
+    const taskId = safeDecodeParam2(signoffMatch[1]);
+    const task = store.getTask(taskId);
+    if (!task) {
+      sendJson2(res, 404, { ok: false, code: "NOT_FOUND", error: `Task "${taskId}" not found` });
+      return true;
+    }
+    const body = await readJsonBody2(req);
+    const rawVerdict = body.verdict;
+    if (rawVerdict !== "approved" && rawVerdict !== "rejected") {
+      throw new BoardDomainError(
+        "INVALID_INPUT",
+        `Invalid signoff verdict "${String(rawVerdict)}". Allowed values: approved, rejected`,
+        400
+      );
+    }
+    const bundleRootSha256 = typeof body.bundleRootSha256 === "string" ? body.bundleRootSha256.trim() : "";
+    if (!bundleRootSha256) {
+      throw new BoardDomainError("INVALID_INPUT", "bundleRootSha256 is required", 400);
+    }
+    const existing = readEvidenceBundle(task.projectId, task.id, task.specVersion, deps.dshHome);
+    if (!existing) {
+      throw new BoardDomainError(
+        "EVIDENCE_INTEGRITY_FAILED",
+        `Evidence bundle missing for task "${task.id}" spec v${task.specVersion}`,
+        409
+      );
+    }
+    const check = verifyEvidenceBundle(existing.bundleDir);
+    if (!check.valid) {
+      throw new BoardDomainError(
+        "EVIDENCE_INTEGRITY_FAILED",
+        `Evidence bundle failed integrity check: ${check.mismatches.join(", ")}`,
+        409,
+        { mismatches: check.mismatches }
+      );
+    }
+    if (existing.manifest.rootSha256 !== bundleRootSha256) {
+      throw new BoardDomainError(
+        "EVIDENCE_INTEGRITY_FAILED",
+        "bundleRootSha256 does not match the current evidence bundle manifest",
+        409,
+        {
+          expectedRootSha256: existing.manifest.rootSha256,
+          submittedRootSha256: bundleRootSha256
+        }
+      );
+    }
+    const signoff = recordDeliverySignoff(store, {
+      taskId: task.id,
+      specVersion: task.specVersion,
+      bundleRootSha256,
+      verdict: rawVerdict,
+      actor: typeof body.actor === "string" && body.actor.trim() ? body.actor.trim() : "owner",
+      device: typeof body.device === "string" ? body.device : null,
+      viewport: typeof body.viewport === "string" ? body.viewport : null,
+      notes: typeof body.notes === "string" ? body.notes : null
+    });
+    sendJson2(res, 201, { ok: true, signoff });
+    return true;
+  }
+  if (method === "GET" && subPath === "/merge-queue") {
+    const repoKey = url.searchParams.get("repoKey") ?? void 0;
+    const stateParam = url.searchParams.get("state") ?? void 0;
+    const state = stateParam && VALID_MERGE_QUEUE_STATES.has(stateParam) ? stateParam : void 0;
+    sendJson2(res, 200, { ok: true, items: listMergeQueue(store, { repoKey, state }) });
+    return true;
+  }
+  if (method === "POST" && subPath === "/merge-queue") {
+    const body = await readJsonBody2(req);
+    const taskId = typeof body.taskId === "string" ? body.taskId.trim() : "";
+    const task = store.getTask(taskId);
+    if (!task) {
+      sendJson2(res, 404, { ok: false, code: "NOT_FOUND", error: `Task "${taskId}" not found` });
+      return true;
+    }
+    const project = store.getProject(task.projectId);
+    if (!project) {
+      sendJson2(res, 404, { ok: false, code: "NOT_FOUND", error: `Project "${task.projectId}" not found` });
+      return true;
+    }
+    const savedWt = getTaskWorktree(store, task.id);
+    const branchName = typeof body.branchName === "string" && body.branchName.trim() ? body.branchName.trim() : savedWt?.branchName ?? "";
+    const baseBranch = typeof body.baseBranch === "string" && body.baseBranch.trim() ? body.baseBranch.trim() : project.defaultBranch ?? "main";
+    const item = enqueueMerge(store, {
+      repoRoot: project.rootPath,
+      taskId: task.id,
+      branchName,
+      baseBranch,
+      priority: typeof body.priority === "number" ? body.priority : 0
+    });
+    sendJson2(res, 201, { ok: true, item });
+    return true;
+  }
+  const cancelQueueMatch = /^\/merge-queue\/(\d+)\/cancel$/.exec(subPath);
+  if (method === "POST" && cancelQueueMatch?.[1]) {
+    const id = Number(cancelQueueMatch[1]);
+    const item = cancelMergeQueueItem(store, id);
+    sendJson2(res, 200, { ok: true, item });
+    return true;
+  }
+  if (method === "POST" && subPath === "/merge-queue/drain") {
+    const body = await readJsonBody2(req);
+    const projectId = typeof body.projectId === "string" ? body.projectId.trim() : "";
+    const project = projectId ? store.getProject(projectId) : null;
+    if (!project) {
+      throw new BoardDomainError("NOT_FOUND", `Project "${projectId}" not found`, 404);
+    }
+    const result = await drainMergeQueue(store, {
+      repoRoot: project.rootPath,
+      executor: async (item, { heldMergeLockHolderId }) => {
+        const rehearsal = await rehearseShadowMerge({
+          projectRoot: project.rootPath,
+          baseBranch: item.baseBranch,
+          branchName: item.branchName,
+          dshHome: deps.dshHome
+        });
+        if (!rehearsal.ok) {
+          return {
+            ok: false,
+            error: rehearsal.conflictOutput || "Shadow merge rehearsal failed"
+          };
+        }
+        const savedWt = getTaskWorktree(store, item.taskId);
+        const finalized = await finalizeTaskAndCleanup(
+          { store, previewManager, outboxWorker, dshHome: deps.dshHome },
+          {
+            taskId: item.taskId,
+            mode: "local_merge",
+            worktreePath: savedWt?.worktreePath,
+            branchName: item.branchName,
+            baseBranch: item.baseBranch,
+            expectedArtifactHash: savedWt?.lastArtifactHash ?? void 0,
+            heldMergeLockHolderId
+          }
+        );
+        if (finalized.worktreeCleanupStatus === "removed" || finalized.worktreeCleanupStatus === "already_absent") {
+          deleteTaskWorktreeRecord(store, item.taskId);
+        }
+        return { ok: true };
+      }
+    });
+    sendJson2(res, 200, { ok: true, ...result });
+    return true;
+  }
+  return false;
+}
+
 // src/preview-deliverables.ts
+import { spawn as spawn2 } from "node:child_process";
+import { existsSync as existsSync17, lstatSync as lstatSync6, mkdirSync as mkdirSync10, realpathSync as realpathSync2, statSync as statSync4 } from "node:fs";
+import { homedir as homedir8 } from "node:os";
+import { extname, isAbsolute as isAbsolute4, join as join12, relative as relative4, resolve as resolve11 } from "node:path";
 var MIME_TYPES = {
   ".html": "text/html; charset=utf-8",
   ".htm": "text/html; charset=utf-8",
@@ -4977,14 +9184,14 @@ function getMimeType(filePath) {
   return MIME_TYPES[ext] ?? "application/octet-stream";
 }
 function resolvePreviewHomesRoot(dshHome) {
-  const baseHome = dshHome?.trim() || process.env.DSH_HOME?.trim() || join8(homedir4(), ".dsh");
-  return resolve6(baseHome, "task-board", "preview-homes");
+  const baseHome = dshHome?.trim() || process.env.DSH_HOME?.trim() || join12(homedir8(), ".dsh");
+  return resolve11(baseHome, "task-board", "preview-homes");
 }
 function prepareShadowDshHome(previewId, options = {}) {
   const root = resolvePreviewHomesRoot(options.dshHome);
   const safeSeg = sanitizePathSegment(previewId, "previewId");
-  const shadowDshHome = assertInsideRoot(resolve6(root, safeSeg), root, "shadowDshHome");
-  mkdirSync6(shadowDshHome, { recursive: true });
+  const shadowDshHome = assertInsideRoot(resolve11(root, safeSeg), root, "shadowDshHome");
+  mkdirSync10(shadowDshHome, { recursive: true });
   const env = buildMinimalEnvWhitelist({
     targetKind: "dsh_shadow",
     shadowDshHome,
@@ -5193,7 +9400,7 @@ async function executeCliRunner(options) {
     }
   };
   return await new Promise((resolveResult) => {
-    const child = spawn(options.executable, fullArgs, {
+    const child = spawn2(options.executable, fullArgs, {
       cwd: options.cwd,
       env,
       shell: false,
@@ -5237,36 +9444,249 @@ async function executeCliRunner(options) {
     child.once("close", (code, signal) => finish(code, signal));
   });
 }
-function resolveSafeStaticFile(rootDir, sanitizedSubpath) {
-  if (!existsSync10(rootDir)) {
-    throw new BoardDomainError("PREVIEW_UNAVAILABLE", `Preview root does not exist: "${rootDir}"`, 404);
+var FORBIDDEN_CLI_EXECUTABLES = /* @__PURE__ */ new Set([
+  "cmd",
+  "cmd.exe",
+  "powershell",
+  "powershell.exe",
+  "pwsh",
+  "pwsh.exe",
+  "sh",
+  "bash",
+  "zsh",
+  "dash",
+  "fish",
+  "wsl",
+  "wsl.exe",
+  "cscript.exe",
+  "wscript.exe",
+  "mshta.exe"
+]);
+var FORBIDDEN_CLI_FLAG_NAMES = /* @__PURE__ */ new Set([
+  "-e",
+  "--eval",
+  "-p",
+  "--print",
+  "-r",
+  "--require",
+  "--import",
+  "--loader",
+  "--experimental-loader",
+  "--inspect",
+  "--inspect-brk",
+  "--inspect-port",
+  "--env-file",
+  "--env-file-if-exists",
+  "-c",
+  "/c",
+  "/k",
+  "-command",
+  "-encodedcommand",
+  "-enc"
+]);
+var ALLOWED_NODE_PRE_SCRIPT_FLAGS = /* @__PURE__ */ new Set([
+  "--no-warnings",
+  "--enable-source-maps",
+  "--no-deprecation"
+]);
+function isPathInsideAnyRoot(candidatePath, roots) {
+  for (const root of roots) {
+    if (!root) continue;
+    try {
+      assertInsideOrEqualRoot(candidatePath, root, "path");
+      return true;
+    } catch {
+    }
   }
-  const realRoot = realpathSync(rootDir);
+  return false;
+}
+function isManagedNodeExecutable(candidateExe) {
+  const normCmp2 = (p) => process.platform === "win32" ? p.toLowerCase() : p;
+  const resolved = normCmp2(resolveCanonicalPath(candidateExe));
+  const managed = normCmp2(resolveCanonicalPath(resolveManagedNodeExecutable().executable));
+  const current = normCmp2(resolveCanonicalPath(process.execPath));
+  return resolved === managed || resolved === current;
+}
+function validateCliPreviewCommand(input) {
+  const exe = input.executable.trim();
+  if (!exe || /[\x00\r\n]/.test(exe)) {
+    throw new BoardDomainError(
+      "PREVIEW_COMMAND_FORBIDDEN",
+      "cli_or_api runner executable is missing or contains forbidden characters",
+      403
+    );
+  }
+  const exeBase = exe.replace(/\\/g, "/").split("/").pop()?.toLowerCase() ?? "";
+  if (FORBIDDEN_CLI_EXECUTABLES.has(exeBase)) {
+    throw new BoardDomainError(
+      "PREVIEW_COMMAND_FORBIDDEN",
+      `Shell executable "${exeBase}" is forbidden for preview runners`,
+      403
+    );
+  }
+  const roots = input.allowedRoots.filter((r) => Boolean(r && r.trim()));
+  if (roots.length === 0) {
+    throw new BoardDomainError(
+      "PREVIEW_COMMAND_FORBIDDEN",
+      "No registered project or worktree root available to sandbox cli_or_api runner",
+      403
+    );
+  }
+  const rawCwd = typeof input.cwd === "string" ? input.cwd.trim() : "";
+  if (!rawCwd || /[\x00\r\n]/.test(rawCwd) || !isPathInsideAnyRoot(rawCwd, roots)) {
+    throw new BoardDomainError(
+      "PREVIEW_COMMAND_FORBIDDEN",
+      "cli_or_api runner cwd must reside within the registered project or worktree root",
+      403
+    );
+  }
+  const safeCwd = resolveCanonicalPath(rawCwd);
+  const isNode = isManagedNodeExecutable(exe);
+  const exeInsideRoot = isAbsolute4(exe) && existsSync17(exe) && isPathInsideAnyRoot(exe, roots);
+  if (!isNode && !exeInsideRoot) {
+    throw new BoardDomainError(
+      "PREVIEW_COMMAND_FORBIDDEN",
+      "cli_or_api executable must be managed Node or a verified workspace binary",
+      403
+    );
+  }
+  const cleanArgs = [];
+  let sawScriptArg = false;
+  for (const rawArg of input.baseArgs ?? []) {
+    const arg = String(rawArg);
+    if (/[\x00\r\n]/.test(arg)) {
+      throw new BoardDomainError(
+        "PREVIEW_COMMAND_FORBIDDEN",
+        "cli_or_api baseArgs contains forbidden control characters",
+        403
+      );
+    }
+    if (isNode && !sawScriptArg) {
+      if (arg === "--" || arg === "-") {
+        throw new BoardDomainError(
+          "PREVIEW_COMMAND_FORBIDDEN",
+          `Argument "${arg}" is forbidden before Node preview script argument`,
+          403
+        );
+      }
+      if (arg.startsWith("-")) {
+        if (!ALLOWED_NODE_PRE_SCRIPT_FLAGS.has(arg)) {
+          throw new BoardDomainError(
+            "PREVIEW_COMMAND_FORBIDDEN",
+            `Node flag "${arg}" is forbidden before preview script argument`,
+            403
+          );
+        }
+        cleanArgs.push(arg);
+        continue;
+      }
+      if (!arg.trim()) {
+        throw new BoardDomainError(
+          "PREVIEW_COMMAND_FORBIDDEN",
+          "Node preview script argument must be a non-empty file path",
+          403
+        );
+      }
+      const candidateScript = isAbsolute4(arg) ? arg : resolve11(safeCwd, arg);
+      if (!isPathInsideAnyRoot(candidateScript, roots)) {
+        throw new BoardDomainError(
+          "PREVIEW_COMMAND_FORBIDDEN",
+          "Node preview script argument must reside within registered project or worktree root",
+          403
+        );
+      }
+      let lstat;
+      try {
+        lstat = lstatSync6(candidateScript);
+      } catch {
+        throw new BoardDomainError(
+          "PREVIEW_COMMAND_FORBIDDEN",
+          "Node preview script must exist on disk inside registered project or worktree root",
+          403
+        );
+      }
+      if (lstat.isSymbolicLink() || !lstat.isFile()) {
+        throw new BoardDomainError(
+          "PREVIEW_COMMAND_FORBIDDEN",
+          "Node preview script must be a regular non-symlink file",
+          403
+        );
+      }
+      let realScript;
+      try {
+        realScript = realpathSync2(candidateScript);
+      } catch {
+        throw new BoardDomainError(
+          "PREVIEW_COMMAND_FORBIDDEN",
+          "Node preview script realpath could not be verified",
+          403
+        );
+      }
+      if (!isPathInsideAnyRoot(realScript, roots)) {
+        throw new BoardDomainError(
+          "PREVIEW_COMMAND_FORBIDDEN",
+          "Node preview script realpath escapes registered project or worktree root",
+          403
+        );
+      }
+      sawScriptArg = true;
+      cleanArgs.push(realScript);
+      continue;
+    }
+    const lower = arg.toLowerCase();
+    const flagPart = lower.includes("=") ? lower.slice(0, lower.indexOf("=")) : lower;
+    if (!isNode && FORBIDDEN_CLI_FLAG_NAMES.has(flagPart)) {
+      throw new BoardDomainError(
+        "PREVIEW_COMMAND_FORBIDDEN",
+        `Flag "${flagPart}" is forbidden in cli_or_api preview baseArgs`,
+        403
+      );
+    }
+    cleanArgs.push(arg);
+  }
+  if (isNode && !sawScriptArg) {
+    throw new BoardDomainError(
+      "PREVIEW_COMMAND_FORBIDDEN",
+      "Managed Node cli_or_api preview runner must specify a workspace script path in baseArgs",
+      403
+    );
+  }
+  return {
+    executable: resolveCanonicalPath(exe),
+    baseArgs: cleanArgs,
+    cwd: safeCwd
+  };
+}
+function resolveSafeStaticFile(rootDir, sanitizedSubpath) {
+  if (!existsSync17(rootDir)) {
+    throw new BoardDomainError("PREVIEW_UNAVAILABLE", "Preview static root is unavailable", 404);
+  }
+  const realRoot = realpathSync2(rootDir);
   const relCandidate = sanitizedSubpath.replace(/^\/+/, "") || "index.html";
-  let target = resolve6(realRoot, relCandidate);
+  let target = resolve11(realRoot, relCandidate);
   const checkWithinRealRoot = (absCandidate) => {
     const rel = relative4(realRoot, absCandidate);
-    if (rel.startsWith("..") || isAbsolute3(rel)) {
+    if (rel.startsWith("..") || isAbsolute4(rel)) {
       throw new BoardDomainError(
         "INVALID_PREVIEW_PATH",
-        `Preview path escapes root boundary: "${sanitizedSubpath}"`,
+        "Preview path escapes allowed root boundary",
         403
       );
     }
     return absCandidate;
   };
   checkWithinRealRoot(target);
-  if (!existsSync10(target)) return null;
-  let realTarget = realpathSync(target);
+  if (!existsSync17(target)) return null;
+  let realTarget = realpathSync2(target);
   checkWithinRealRoot(realTarget);
-  const st = statSync2(realTarget);
+  const st = statSync4(realTarget);
   if (st.isDirectory()) {
-    target = join8(realTarget, "index.html");
-    if (!existsSync10(target)) return null;
-    realTarget = realpathSync(target);
+    target = join12(realTarget, "index.html");
+    if (!existsSync17(target)) return null;
+    realTarget = realpathSync2(target);
     checkWithinRealRoot(realTarget);
   }
-  const finalStat = statSync2(realTarget);
+  const finalStat = statSync4(realTarget);
   if (!finalStat.isFile()) return null;
   return {
     filePath: realTarget,
@@ -5283,8 +9703,36 @@ function buildSafeContentDisposition(fileName, download) {
 }
 
 // src/http-routes-slice3.ts
+function normPathCmp2(p) {
+  const c = resolveCanonicalPath(p);
+  return process.platform === "win32" ? c.toLowerCase() : c;
+}
+function resolveDbBoundSlice3Worktree(store, taskId, requestedPath) {
+  const savedWt = getTaskWorktree(store, taskId);
+  if (typeof requestedPath === "string" && requestedPath.trim()) {
+    if (!savedWt) {
+      throw new BoardDomainError(
+        "WORKTREE_BOUNDARY_VIOLATION",
+        `Task "${taskId}" has no registered worktree; arbitrary worktreePath is forbidden`,
+        403
+      );
+    }
+    if (normPathCmp2(requestedPath) !== normPathCmp2(savedWt.worktreePath)) {
+      throw new BoardDomainError(
+        "WORKTREE_BOUNDARY_VIOLATION",
+        `Requested worktreePath does not match registered worktree for task "${taskId}"`,
+        403
+      );
+    }
+  }
+  return {
+    worktreePath: savedWt?.worktreePath,
+    branchName: savedWt?.branchName,
+    lastArtifactHash: savedWt?.lastArtifactHash ?? null
+  };
+}
 async function handleSlice3Route(deps, method, subPath, url, req, res) {
-  const { store, previewManager, outboxWorker, sendJson: sendJson2, readJsonBody: readJsonBody2 } = deps;
+  const { store, previewManager, outboxWorker, safeDecodeParam: safeDecodeParam2, sendJson: sendJson2, readJsonBody: readJsonBody2 } = deps;
   if (method === "GET" && subPath === "/previews") {
     const taskId = url.searchParams.get("taskId") ?? void 0;
     sendJson2(res, 200, { ok: true, previews: previewManager.listPreviews(taskId) });
@@ -5327,7 +9775,7 @@ async function handleSlice3Route(deps, method, subPath, url, req, res) {
   }
   const previewAccessMatch = /^\/previews\/([^/]+)\/access$/.exec(subPath);
   if (method === "POST" && previewAccessMatch?.[1]) {
-    const id = decodeURIComponent(previewAccessMatch[1]);
+    const id = safeDecodeParam2(previewAccessMatch[1]);
     const body = await readJsonBody2(req);
     const localPort = typeof body.localPort === "number" ? body.localPort : req.socket?.localPort ? req.socket.localPort : void 0;
     const issued = previewManager.issuePreviewAccess(id, {
@@ -5339,7 +9787,7 @@ async function handleSlice3Route(deps, method, subPath, url, req, res) {
   }
   const previewSleepMatch = /^\/previews\/([^/]+)\/sleep$/.exec(subPath);
   if (method === "POST" && previewSleepMatch?.[1]) {
-    const id = decodeURIComponent(previewSleepMatch[1]);
+    const id = safeDecodeParam2(previewSleepMatch[1]);
     const body = await readJsonBody2(req);
     const result = await previewManager.sleepPreview(
       id,
@@ -5350,7 +9798,7 @@ async function handleSlice3Route(deps, method, subPath, url, req, res) {
   }
   const previewStopMatch = /^\/previews\/([^/]+)\/stop$/.exec(subPath);
   if (method === "POST" && previewStopMatch?.[1]) {
-    const id = decodeURIComponent(previewStopMatch[1]);
+    const id = safeDecodeParam2(previewStopMatch[1]);
     const body = await readJsonBody2(req);
     const result = await previewManager.stopPreview(
       id,
@@ -5361,7 +9809,7 @@ async function handleSlice3Route(deps, method, subPath, url, req, res) {
   }
   const previewRunMatch = /^\/previews\/([^/]+)\/run$/.exec(subPath);
   if (method === "POST" && previewRunMatch?.[1]) {
-    const id = decodeURIComponent(previewRunMatch[1]);
+    const id = safeDecodeParam2(previewRunMatch[1]);
     const preview = previewManager.getPreview(id);
     if (!preview) {
       throw new BoardDomainError("NOT_FOUND", `Preview "${id}" not found`, 404);
@@ -5383,17 +9831,24 @@ async function handleSlice3Route(deps, method, subPath, url, req, res) {
     }
     const execMeta = preview.metadata;
     const executable = typeof execMeta.executable === "string" ? execMeta.executable : "";
-    const cwd = typeof execMeta.cwd === "string" ? execMeta.cwd : preview.worktreePath ?? process.cwd();
+    const rawCwd = typeof execMeta.cwd === "string" ? execMeta.cwd : preview.worktreePath;
     if (!executable) {
-      throw new BoardDomainError("INVALID_INPUT", "cli_or_api runner requires executable", 400);
+      throw new BoardDomainError("PREVIEW_COMMAND_FORBIDDEN", "cli_or_api runner requires executable", 403);
     }
-    const baseArgs = Array.isArray(execMeta.baseArgs) ? execMeta.baseArgs.map((a) => String(a)) : void 0;
-    const result = await executeCliRunner({
+    const baseArgs = Array.isArray(execMeta.baseArgs) ? execMeta.baseArgs.map((a) => String(a)) : [];
+    const allowedRoots = previewManager.getAllowedRootsForTask(preview.taskId).projectAndWorktreeRoots;
+    const validatedCmd = validateCliPreviewCommand({
       executable,
       baseArgs,
+      cwd: rawCwd,
+      allowedRoots
+    });
+    const result = await executeCliRunner({
+      executable: validatedCmd.executable,
+      baseArgs: validatedCmd.baseArgs,
       schema: preview.runnerSchema,
       input: body.input && typeof body.input === "object" && !Array.isArray(body.input) ? body.input : {},
-      cwd,
+      cwd: validatedCmd.cwd,
       timeoutMs: typeof body.timeoutMs === "number" ? body.timeoutMs : void 0,
       maxOutputBytes: typeof body.maxOutputBytes === "number" ? body.maxOutputBytes : void 0
     });
@@ -5402,7 +9857,7 @@ async function handleSlice3Route(deps, method, subPath, url, req, res) {
   }
   const verdictMatch = /^\/tasks\/([^/]+)\/testing\/verdict$/.exec(subPath);
   if (method === "POST" && verdictMatch?.[1]) {
-    const taskId = decodeURIComponent(verdictMatch[1]);
+    const taskId = safeDecodeParam2(verdictMatch[1]);
     const body = await readJsonBody2(req);
     const result = submitTestingVerdict(store, {
       taskId,
@@ -5413,16 +9868,19 @@ async function handleSlice3Route(deps, method, subPath, url, req, res) {
       device: typeof body.device === "string" ? body.device : void 0,
       viewport: typeof body.viewport === "string" ? body.viewport : void 0,
       round: typeof body.round === "number" ? body.round : void 0,
-      artifactHash: typeof body.artifactHash === "string" ? body.artifactHash : null
+      artifactHash: typeof body.artifactHash === "string" ? body.artifactHash : null,
+      bundleRootSha256: typeof body.bundleRootSha256 === "string" ? body.bundleRootSha256 : null,
+      actor: typeof body.actor === "string" ? body.actor : void 0,
+      dshHome: deps.dshHome
     });
     sendJson2(res, 200, { ok: true, ...result });
     return true;
   }
   const preflightMatch = /^\/tasks\/([^/]+)\/preflight$/.exec(subPath);
   if (method === "POST" && preflightMatch?.[1]) {
-    const taskId = decodeURIComponent(preflightMatch[1]);
+    const taskId = safeDecodeParam2(preflightMatch[1]);
     const body = await readJsonBody2(req);
-    const savedWt = getTaskWorktree(store, taskId);
+    const bound = resolveDbBoundSlice3Worktree(store, taskId, body.worktreePath);
     if (body.mode !== void 0 && body.mode !== "local_merge" && body.mode !== "pr_open") {
       throw new BoardDomainError(
         "INVALID_INPUT",
@@ -5433,22 +9891,23 @@ async function handleSlice3Route(deps, method, subPath, url, req, res) {
     const report = runPreflightChecks(store, {
       taskId,
       mode: body.mode === "pr_open" ? "pr_open" : "local_merge",
-      worktreePath: typeof body.worktreePath === "string" ? body.worktreePath : savedWt?.worktreePath,
-      branchName: typeof body.branchName === "string" ? body.branchName : savedWt?.branchName,
+      worktreePath: bound.worktreePath,
+      branchName: typeof body.branchName === "string" ? body.branchName : bound.branchName,
       baseBranch: typeof body.baseBranch === "string" ? body.baseBranch : void 0,
       remoteName: typeof body.remoteName === "string" ? body.remoteName : void 0,
       chosenBaseline: body.chosenBaseline === "origin_base" || body.chosenBaseline === "local_head" ? body.chosenBaseline : void 0,
-      expectedArtifactHash: typeof body.expectedArtifactHash === "string" ? body.expectedArtifactHash : savedWt?.lastArtifactHash ?? void 0,
-      artifactPaths: Array.isArray(body.artifactPaths) ? body.artifactPaths : void 0
+      expectedArtifactHash: typeof body.expectedArtifactHash === "string" ? body.expectedArtifactHash : bound.lastArtifactHash ?? void 0,
+      artifactPaths: Array.isArray(body.artifactPaths) ? body.artifactPaths : void 0,
+      bindTargetBaseRef: body.bindTargetBaseRef === true
     });
     sendJson2(res, 200, { ok: true, report });
     return true;
   }
   const finalizeMatch = /^\/tasks\/([^/]+)\/finalize$/.exec(subPath);
   if (method === "POST" && finalizeMatch?.[1]) {
-    const taskId = decodeURIComponent(finalizeMatch[1]);
+    const taskId = safeDecodeParam2(finalizeMatch[1]);
     const body = await readJsonBody2(req);
-    const savedWt = getTaskWorktree(store, taskId);
+    const bound = resolveDbBoundSlice3Worktree(store, taskId, body.worktreePath);
     if (body.mode !== void 0 && body.mode !== "local_merge" && body.mode !== "pr_open" && body.mode !== "cancelled") {
       throw new BoardDomainError(
         "INVALID_INPUT",
@@ -5462,12 +9921,12 @@ async function handleSlice3Route(deps, method, subPath, url, req, res) {
       {
         taskId,
         mode,
-        worktreePath: typeof body.worktreePath === "string" ? body.worktreePath : savedWt?.worktreePath,
-        branchName: typeof body.branchName === "string" ? body.branchName : savedWt?.branchName,
+        worktreePath: bound.worktreePath,
+        branchName: typeof body.branchName === "string" ? body.branchName : bound.branchName,
         baseBranch: typeof body.baseBranch === "string" ? body.baseBranch : void 0,
         remoteName: typeof body.remoteName === "string" ? body.remoteName : void 0,
         chosenBaseline: body.chosenBaseline === "origin_base" || body.chosenBaseline === "local_head" ? body.chosenBaseline : void 0,
-        expectedArtifactHash: typeof body.expectedArtifactHash === "string" ? body.expectedArtifactHash : savedWt?.lastArtifactHash ?? void 0,
+        expectedArtifactHash: typeof body.expectedArtifactHash === "string" ? body.expectedArtifactHash : bound.lastArtifactHash ?? void 0,
         artifactPaths: Array.isArray(body.artifactPaths) ? body.artifactPaths : void 0,
         forcePush: body.forcePush === true,
         screenshots: Array.isArray(body.screenshots) ? body.screenshots : void 0,
@@ -5493,12 +9952,15 @@ async function handleSlice3Route(deps, method, subPath, url, req, res) {
 }
 
 // src/preview-manager.ts
-import { createHash as createHash5, randomBytes as randomBytes2, randomUUID as randomUUID4, timingSafeEqual as timingSafeEqual2 } from "node:crypto";
-import { existsSync as existsSync11, rmSync } from "node:fs";
+import { createHash as createHash7, randomBytes as randomBytes2, randomUUID as randomUUID8, timingSafeEqual as timingSafeEqual2 } from "node:crypto";
+import { existsSync as existsSync18, rmSync as rmSync3 } from "node:fs";
+import { homedir as homedir9 } from "node:os";
+import { join as join13, resolve as resolve12 } from "node:path";
 var DEFAULT_MAX_ACTIVE_PREVIEWS = 3;
 var DEFAULT_IDLE_TIMEOUT_MS = 30 * 60 * 1e3;
+var ACCESS_TOUCH_DEBOUNCE_MS = 3e4;
 function hashCapToken(capToken) {
-  return createHash5("sha256").update(capToken, "utf8").digest("hex");
+  return createHash7("sha256").update(capToken, "utf8").digest("hex");
 }
 function verifyCapTokenHash(capToken, expectedHashHex) {
   if (!capToken || !expectedHashHex) return false;
@@ -5512,6 +9974,25 @@ function verifyCapTokenHash(capToken, expectedHashHex) {
   if (actualBuf.byteLength !== expectedBuf.byteLength) return false;
   return timingSafeEqual2(actualBuf, expectedBuf);
 }
+function resolveDshTaskBoardDir(dshHome) {
+  const baseHome = dshHome?.trim() || process.env.DSH_HOME?.trim() || join13(homedir9(), ".dsh");
+  return resolve12(baseHome, "task-board");
+}
+function assertInAnyRoot(candidate, roots, label, strictlyInside = false) {
+  for (const root of roots) {
+    if (!root) continue;
+    try {
+      return strictlyInside ? assertInsideRoot(candidate, root, label) : assertInsideOrEqualRoot(candidate, root, label);
+    } catch {
+    }
+  }
+  throw new BoardDomainError(
+    "INVALID_PREVIEW_PATH",
+    `${label} is outside registered project/worktree boundaries`,
+    403,
+    { label }
+  );
+}
 var PreviewManager = class {
   store;
   maxActivePreviews;
@@ -5521,10 +10002,13 @@ var PreviewManager = class {
   apiPrefix;
   publicUrl;
   enableDesktopSubdomain;
+  allowedPreviewRoots;
   nowFn;
   processControl;
   liveManagedIds = /* @__PURE__ */ new Set();
   liveCapTokens = /* @__PURE__ */ new Map();
+  tokenCacheByHash = /* @__PURE__ */ new Map();
+  hashByPreviewId = /* @__PURE__ */ new Map();
   timer = null;
   stopped = false;
   constructor(store, options = {}) {
@@ -5536,8 +10020,41 @@ var PreviewManager = class {
     this.apiPrefix = options.apiPrefix ?? "/api/task-board";
     this.publicUrl = options.publicUrl;
     this.enableDesktopSubdomain = options.enableDesktopSubdomain !== false;
+    this.allowedPreviewRoots = options.allowedPreviewRoots ?? [];
     this.nowFn = options.now ?? (() => Date.now());
     this.processControl = options.processControl ?? defaultProcessControlAdapter;
+  }
+  invalidateCacheForPreview(previewId) {
+    const hash = this.hashByPreviewId.get(previewId);
+    if (hash) {
+      this.tokenCacheByHash.delete(hash);
+      this.hashByPreviewId.delete(previewId);
+    }
+  }
+  getEffectiveLastAccessed(preview) {
+    const hash = this.hashByPreviewId.get(preview.id);
+    const cached = hash ? this.tokenCacheByHash.get(hash) : void 0;
+    return Math.max(preview.lastAccessedAt, cached?.preview.lastAccessedAt ?? 0);
+  }
+  getAllowedRootsForTask(taskId) {
+    const tbDir = resolveDshTaskBoardDir(this.dshHome);
+    const worktreesRoot = resolveWorktreesRoot(this.dshHome);
+    const previewDocsRoot = resolve12(tbDir, "preview-docs");
+    const evidenceRoot = resolve12(tbDir, "evidence");
+    const homesRoot = resolvePreviewHomesRoot(this.dshHome);
+    const projectRoot = this.store.readControl((db) => {
+      const tRow = db.prepare("SELECT project_id FROM tasks WHERE id = ?;").get(taskId);
+      if (!tRow) return null;
+      const pRow = db.prepare("SELECT * FROM projects WHERE id = ?;").get(String(tRow.project_id));
+      return pRow ? decodeProjectRow(pRow).rootPath : null;
+    });
+    const projectAndWorktreeRoots = [
+      ...projectRoot ? [projectRoot] : [],
+      worktreesRoot,
+      ...this.allowedPreviewRoots
+    ];
+    const docRoots = [...projectAndWorktreeRoots, previewDocsRoot, evidenceRoot];
+    return { projectAndWorktreeRoots, docRoots, worktreesRoot, homesRoot };
   }
   start() {
     if (this.timer || this.stopped) return;
@@ -5559,11 +10076,47 @@ var PreviewManager = class {
       } catch {
       }
     }
+    this.tokenCacheByHash.clear();
+    this.hashByPreviewId.clear();
   }
   async registerPreview(input) {
+    if (input.port !== null && input.port !== void 0) {
+      if (!Number.isInteger(input.port) || input.port < 1024 || input.port > 65535) {
+        throw new BoardDomainError(
+          "INVALID_INPUT",
+          `Preview port must be an unprivileged integer in [1024, 65535], got ${String(input.port)}`,
+          400
+        );
+      }
+    }
+    if (input.pid !== null && input.pid !== void 0) {
+      if (!Number.isInteger(input.pid) || input.pid <= 0) {
+        throw new BoardDomainError("INVALID_INPUT", "Preview pid must be a positive integer", 400);
+      }
+    }
+    const roots = this.getAllowedRootsForTask(input.taskId);
+    const validatedWorktree = input.worktreePath ? assertInAnyRoot(input.worktreePath, roots.projectAndWorktreeRoots, "worktreePath") : null;
+    const validatedStaticDir = input.staticDir ? assertInAnyRoot(input.staticDir, roots.docRoots, "staticDir") : null;
+    const validatedDocRoot = input.docRoot ? assertInAnyRoot(input.docRoot, roots.docRoots, "docRoot") : null;
+    const validatedShadowHome = input.shadowDshHome ? assertInAnyRoot(input.shadowDshHome, [roots.homesRoot], "shadowDshHome", true) : null;
+    let cleanMetadata = { ...input.metadata ?? {} };
+    if (input.kind === "cli_or_api" && input.metadata && typeof input.metadata.executable === "string") {
+      const validatedCmd = validateCliPreviewCommand({
+        executable: input.metadata.executable,
+        baseArgs: Array.isArray(input.metadata.baseArgs) ? input.metadata.baseArgs.map((a) => String(a)) : [],
+        cwd: typeof input.metadata.cwd === "string" ? input.metadata.cwd : validatedWorktree,
+        allowedRoots: roots.projectAndWorktreeRoots
+      });
+      cleanMetadata = {
+        ...cleanMetadata,
+        executable: validatedCmd.executable,
+        baseArgs: validatedCmd.baseArgs,
+        cwd: validatedCmd.cwd
+      };
+    }
     const capToken = randomBytes2(32).toString("base64url");
     const capTokenHash = hashCapToken(capToken);
-    const id = input.id?.trim() || `prev_${randomUUID4().slice(0, 8)}`;
+    const id = input.id?.trim() || `prev_${randomUUID8().slice(0, 8)}`;
     const evictedPreviewIds = [];
     while (true) {
       const activeList = this.store.readControl((db) => {
@@ -5575,6 +10128,9 @@ var PreviewManager = class {
         return rows.map(decodePreviewDetailRow);
       });
       if (activeList.length < this.maxActivePreviews) break;
+      activeList.sort(
+        (a, b) => this.getEffectiveLastAccessed(a) - this.getEffectiveLastAccessed(b) || a.createdAt - b.createdAt
+      );
       const lru = activeList[0];
       if (!lru) break;
       await this.sleepPreview(lru.id, "concurrency_cap_eviction");
@@ -5609,13 +10165,13 @@ var PreviewManager = class {
         ts,
         ts,
         task.specVersion,
-        input.worktreePath ?? null,
-        input.staticDir ?? null,
-        input.docRoot ?? null,
-        input.shadowDshHome ?? null,
+        validatedWorktree,
+        validatedStaticDir,
+        validatedDocRoot,
+        validatedShadowHome,
         input.runnerSchema ? JSON.stringify(input.runnerSchema) : null,
         deviceTarget,
-        JSON.stringify(input.metadata ?? {})
+        JSON.stringify(cleanMetadata)
       );
       const row = db.prepare("SELECT * FROM preview_registrations WHERE id = ?;").get(id);
       const created = decodePreviewDetailRow(row);
@@ -5629,7 +10185,8 @@ var PreviewManager = class {
           kind: created.kind,
           round: created.round,
           artifactHash: created.artifactHash,
-          evictedPreviewIds
+          evictedPreviewIds,
+          preview: created
         }
       });
       return created;
@@ -5638,6 +10195,8 @@ var PreviewManager = class {
       this.liveManagedIds.add(preview.id);
     }
     this.liveCapTokens.set(preview.id, capToken);
+    this.tokenCacheByHash.set(capTokenHash, { preview, lastTouchDbMs: 0 });
+    this.hashByPreviewId.set(preview.id, capTokenHash);
     const rawAccess = resolvePreviewAccessUrl({
       previewId: preview.id,
       capToken,
@@ -5681,30 +10240,36 @@ var PreviewManager = class {
       );
     }
     let capToken = this.liveCapTokens.get(id);
+    let activePreview = existing;
     if (!capToken || !verifyCapTokenHash(capToken, existing.capTokenHash)) {
       capToken = randomBytes2(32).toString("base64url");
       const capTokenHash = hashCapToken(capToken);
+      this.invalidateCacheForPreview(id);
       this.liveCapTokens.set(id, capToken);
+      const ts = this.nowFn();
       this.store.writeControlTx((db, _emit, now) => {
         db.prepare(
           "UPDATE preview_registrations SET cap_token_hash = ?, last_accessed_at = ? WHERE id = ?;"
-        ).run(capTokenHash, this.nowFn() || now(), id);
+        ).run(capTokenHash, ts || now(), id);
       });
+      activePreview = { ...existing, capTokenHash, lastAccessedAt: ts };
+      this.tokenCacheByHash.set(capTokenHash, { preview: activePreview, lastTouchDbMs: ts });
+      this.hashByPreviewId.set(id, capTokenHash);
     }
     const rawAccess = resolvePreviewAccessUrl({
-      previewId: existing.id,
+      previewId: activePreview.id,
       capToken,
       apiPrefix: this.apiPrefix,
-      kind: existing.kind,
-      round: existing.round,
-      artifactHash: existing.artifactHash,
-      deviceTestTarget: existing.deviceTestTarget,
+      kind: activePreview.kind,
+      round: activePreview.round,
+      artifactHash: activePreview.artifactHash,
+      deviceTestTarget: activePreview.deviceTestTarget,
       publicUrl: this.publicUrl,
       localPort: options.localPort,
       requestHost: options.requestHost,
       enableDesktopSubdomain: options.enableDesktopSubdomain ?? this.enableDesktopSubdomain
     });
-    return { preview: existing, access: this.applyEntryFile(rawAccess, existing.metadata) };
+    return { preview: activePreview, access: this.applyEntryFile(rawAccess, activePreview.metadata) };
   }
   getPreview(id) {
     return this.store.readControl((db) => {
@@ -5729,36 +10294,68 @@ var PreviewManager = class {
       return verifyCapTokenHash(capToken, decoded.capTokenHash) ? decoded : null;
     });
   }
+  /**
+   * Resolves an active preview by capability token using an in-memory `capTokenHash` cache
+   * and debounces `last_accessed_at` SQLite updates to at most 1 write per 30 seconds per preview.
+   */
   resolveActiveByToken(capToken) {
-    const found = this.findByTokenAnyStatus(capToken);
-    if (!found || found.status !== "active") return null;
-    const ts = this.nowFn();
-    try {
-      this.store.writeControlTx((db) => {
-        db.prepare("UPDATE preview_registrations SET last_accessed_at = ? WHERE id = ?;").run(
-          ts,
-          found.id
-        );
-      });
-      return { ...found, lastAccessedAt: ts };
-    } catch {
-      return found;
+    const candidateHash = hashCapToken(capToken);
+    let entry = this.tokenCacheByHash.get(candidateHash);
+    if (entry) {
+      if (entry.preview.status !== "active" || !verifyCapTokenHash(capToken, entry.preview.capTokenHash)) {
+        this.tokenCacheByHash.delete(candidateHash);
+        return null;
+      }
+    } else {
+      const found = this.findByTokenAnyStatus(capToken);
+      if (!found || found.status !== "active") return null;
+      entry = { preview: found, lastTouchDbMs: 0 };
+      this.tokenCacheByHash.set(candidateHash, entry);
+      this.hashByPreviewId.set(found.id, candidateHash);
     }
+    const ts = this.nowFn();
+    entry.preview = { ...entry.preview, lastAccessedAt: ts };
+    if (entry.lastTouchDbMs === 0 || ts - entry.lastTouchDbMs >= ACCESS_TOUCH_DEBOUNCE_MS) {
+      try {
+        this.store.writeControlTx((db) => {
+          db.prepare("UPDATE preview_registrations SET last_accessed_at = ? WHERE id = ?;").run(
+            ts,
+            entry.preview.id
+          );
+        });
+        entry.lastTouchDbMs = ts;
+      } catch {
+      }
+    }
+    return entry.preview;
+  }
+  async killVerifiedPreviewProcess(existing) {
+    if (!existing.pid) {
+      if (existing.port && existing.status === "active") {
+        return this.processControl.waitForPortReleased(existing.port, 500);
+      }
+      return true;
+    }
+    const startTimes = await this.processControl.queryStartTimes([existing.pid]);
+    const observed = startTimes.get(existing.pid) ?? null;
+    if (!isSameProcess(existing.processStartedAt, observed)) {
+      this.liveManagedIds.delete(existing.id);
+      return true;
+    }
+    const killRes = await this.processControl.killTree(existing.pid, {
+      verifyPort: existing.port
+    });
+    this.liveManagedIds.delete(existing.id);
+    return killRes.portReleased;
   }
   async sleepPreview(id, reason = "idle_timeout") {
     const existing = this.getPreview(id);
     if (!existing) {
       throw new BoardDomainError("NOT_FOUND", `Preview "${id}" not found`, 404);
     }
-    let portReleased = true;
-    if (existing.pid) {
-      const killRes = await this.processControl.killTree(existing.pid, {
-        verifyPort: existing.port
-      });
-      portReleased = killRes.portReleased;
-      this.liveManagedIds.delete(existing.id);
-    }
+    const portReleased = existing.pid ? await this.killVerifiedPreviewProcess(existing) : true;
     this.liveCapTokens.delete(existing.id);
+    this.invalidateCacheForPreview(existing.id);
     const updated = this.store.writeControlTx((db, emit) => {
       db.prepare("UPDATE preview_registrations SET status = 'sleeping' WHERE id = ?;").run(id);
       const row = db.prepare("SELECT * FROM preview_registrations WHERE id = ?;").get(id);
@@ -5767,7 +10364,7 @@ var PreviewManager = class {
         type: "preview.slept",
         taskId: decoded.taskId,
         specVersion: decoded.specVersion,
-        payload: { previewId: decoded.id, reason, portReleased }
+        payload: { previewId: decoded.id, reason, portReleased, preview: decoded }
       });
       return decoded;
     });
@@ -5782,10 +10379,10 @@ var PreviewManager = class {
     } catch {
       return;
     }
-    if (!existsSync11(safeDir)) return;
+    if (!existsSync18(safeDir)) return;
     try {
       detachNtfsJunctions(safeDir, homesRoot);
-      rmSync(safeDir, { recursive: true, force: true });
+      rmSync3(resolveCanonicalPath(safeDir), { recursive: true, force: true });
     } catch {
     }
   }
@@ -5794,17 +10391,9 @@ var PreviewManager = class {
     if (!existing) {
       throw new BoardDomainError("NOT_FOUND", `Preview "${id}" not found`, 404);
     }
-    let portReleased = true;
-    if (existing.pid) {
-      const killRes = await this.processControl.killTree(existing.pid, {
-        verifyPort: existing.port
-      });
-      portReleased = killRes.portReleased;
-      this.liveManagedIds.delete(existing.id);
-    } else if (existing.port && existing.status === "active") {
-      portReleased = await this.processControl.waitForPortReleased(existing.port, 500);
-    }
+    const portReleased = await this.killVerifiedPreviewProcess(existing);
     this.liveCapTokens.delete(existing.id);
+    this.invalidateCacheForPreview(existing.id);
     this.removeShadowDshHome(existing.shadowDshHome);
     const ts = this.nowFn();
     const updated = this.store.writeControlTx((db, emit) => {
@@ -5817,7 +10406,7 @@ var PreviewManager = class {
         type: "preview.stopped",
         taskId: decoded.taskId,
         specVersion: decoded.specVersion,
-        payload: { previewId: decoded.id, reason, portReleased }
+        payload: { previewId: decoded.id, reason, portReleased, preview: decoded }
       });
       return decoded;
     });
@@ -5836,16 +10425,17 @@ var PreviewManager = class {
   }
   async sweepIdlePreviews() {
     const cutoff = this.nowFn() - this.idleTimeoutMs;
-    const idle = this.store.readControl((db) => {
+    const candidates = this.store.readControl((db) => {
       const rows = db.prepare(
         `SELECT * FROM preview_registrations
            WHERE status = 'active' AND last_accessed_at <= ?
-           ORDER BY last_accessed_at ASC;`
+           ORDER BY last_accessed_at ASC, created_at ASC;`
       ).all(cutoff);
       return rows.map(decodePreviewDetailRow);
     });
     const sleptIds = [];
-    for (const item of idle) {
+    for (const item of candidates) {
+      if (this.getEffectiveLastAccessed(item) > cutoff) continue;
       await this.sleepPreview(item.id, "idle_timeout");
       sleptIds.push(item.id);
     }
@@ -5878,12 +10468,15 @@ var PreviewManager = class {
       } else {
         skippedRecycledPidIds.push(cand.id);
       }
+      this.invalidateCacheForPreview(cand.id);
       this.removeShadowDshHome(cand.shadowDshHome);
       const ts = this.nowFn();
       this.store.writeControlTx((db, emit) => {
         db.prepare(
           "UPDATE preview_registrations SET status = 'stopped', stopped_at = ? WHERE id = ?;"
         ).run(ts, cand.id);
+        const row = db.prepare("SELECT * FROM preview_registrations WHERE id = ?;").get(cand.id);
+        const decoded = row ? decodePreviewDetailRow(row) : void 0;
         emit({
           type: "preview.orphan_reclaimed",
           taskId: cand.taskId,
@@ -5893,7 +10486,8 @@ var PreviewManager = class {
             pid,
             matchedIdentity: isMatch,
             recordedStartedAt: cand.processStartedAt,
-            observedStartedAt: observedStart
+            observedStartedAt: observedStart,
+            ...decoded ? { preview: decoded } : {}
           }
         });
       });
@@ -5907,6 +10501,9 @@ var PreviewManager = class {
 };
 
 // src/sse-bus.ts
+var DEFAULT_MAX_SSE_SUBSCRIBERS = 32;
+var DEFAULT_MAX_LONG_POLL_WAITERS = 64;
+var DEFAULT_MAX_BUFFERED_BYTES = 256 * 1024;
 function matchesFilter(event, filter) {
   if (!filter) return true;
   if (filter.projectId && event.projectId !== filter.projectId) return false;
@@ -5929,19 +10526,57 @@ function parseEventCursor(raw) {
 var TaskBoardEventBus = class {
   store;
   heartbeatMs;
+  maxSseSubscribers;
+  maxLongPollWaiters;
+  maxBufferedBytes;
   subscribers = /* @__PURE__ */ new Set();
+  sseSubscribers = /* @__PURE__ */ new Set();
+  longPollWaiters = /* @__PURE__ */ new Set();
+  sharedHeartbeatTimer = null;
   disposed = false;
   constructor(store, options = {}) {
     this.store = store;
     this.heartbeatMs = Math.max(1e3, options.heartbeatMs ?? 15e3);
+    this.maxSseSubscribers = Math.max(1, options.maxSseSubscribers ?? DEFAULT_MAX_SSE_SUBSCRIBERS);
+    this.maxLongPollWaiters = Math.max(1, options.maxLongPollWaiters ?? DEFAULT_MAX_LONG_POLL_WAITERS);
+    this.maxBufferedBytes = Math.max(1, options.maxBufferedBytes ?? DEFAULT_MAX_BUFFERED_BYTES);
     this.store.setEventListener((ev) => this.publish(ev));
   }
   get subscriberCount() {
     return this.subscribers.size;
   }
+  get sseSubscriberCount() {
+    return this.sseSubscribers.size;
+  }
+  get longPollWaiterCount() {
+    return this.longPollWaiters.size;
+  }
+  ensureSharedHeartbeat() {
+    if (this.sharedHeartbeatTimer || this.sseSubscribers.size === 0 || this.disposed) return;
+    this.sharedHeartbeatTimer = setInterval(() => {
+      const ts = Date.now();
+      for (const sub of Array.from(this.sseSubscribers)) {
+        try {
+          sub.onHeartbeat?.(ts);
+        } catch {
+          sub.onClose?.();
+        }
+      }
+      if (this.sseSubscribers.size === 0) {
+        this.stopSharedHeartbeat();
+      }
+    }, this.heartbeatMs);
+    this.sharedHeartbeatTimer.unref?.();
+  }
+  stopSharedHeartbeat() {
+    if (this.sharedHeartbeatTimer) {
+      clearInterval(this.sharedHeartbeatTimer);
+      this.sharedHeartbeatTimer = null;
+    }
+  }
   publish(event) {
     if (this.disposed) return;
-    for (const sub of this.subscribers) {
+    for (const sub of Array.from(this.subscribers)) {
       if (!matchesFilter(event, sub.filter)) continue;
       try {
         sub.onEvent(event);
@@ -5983,19 +10618,29 @@ var TaskBoardEventBus = class {
         events: immediate
       });
     }
+    if (this.longPollWaiters.size >= this.maxLongPollWaiters) {
+      return Promise.reject(
+        new BoardDomainError(
+          "CONFLICT",
+          `Too many concurrent long-poll waiters (limit: ${this.maxLongPollWaiters})`,
+          503
+        )
+      );
+    }
     const timeoutMs = Math.max(50, Math.min(options.timeoutMs ?? 25e3, 3e5));
-    return new Promise((resolve8) => {
+    return new Promise((resolve13) => {
       let settled = false;
       const cleanup = () => {
         clearTimeout(timer);
         this.subscribers.delete(sub);
+        this.longPollWaiters.delete(sub);
         options.signal?.removeEventListener("abort", onAbort);
       };
       const finish = (res) => {
         if (settled) return;
         settled = true;
         cleanup();
-        resolve8(res);
+        resolve13(res);
       };
       const onAbort = () => {
         finish({
@@ -6031,6 +10676,7 @@ var TaskBoardEventBus = class {
       }, timeoutMs);
       timer.unref?.();
       this.subscribers.add(sub);
+      this.longPollWaiters.add(sub);
       if (options.signal?.aborted) {
         onAbort();
       } else {
@@ -6040,7 +10686,7 @@ var TaskBoardEventBus = class {
   }
   /**
    * Attaches a standard HTTP SSE response with cursor replay (`Last-Event-ID` or
-   * `?afterEventId=`) + live deduplicated push + `Cache-Control: no-cache, no-store, no-transform`.
+   * `?afterEventId=`) + live deduplicated push + slow-writer eviction + single shared heartbeat.
    */
   attachSseStream(req, res, options = {}) {
     if (this.disposed) {
@@ -6049,6 +10695,21 @@ var TaskBoardEventBus = class {
         "Cache-Control": "no-store"
       });
       res.end(JSON.stringify({ ok: false, error: "event bus disposed" }));
+      return () => {
+      };
+    }
+    if (this.sseSubscribers.size >= this.maxSseSubscribers) {
+      res.writeHead(503, {
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": "no-store"
+      });
+      res.end(
+        JSON.stringify({
+          ok: false,
+          code: "CONFLICT",
+          error: `SSE subscriber limit (${this.maxSseSubscribers}) reached`
+        })
+      );
       return () => {
       };
     }
@@ -6065,15 +10726,33 @@ var TaskBoardEventBus = class {
     let closed = false;
     const bufferedDuringReplay = [];
     let replaying = true;
+    const isSlowWriter = () => {
+      const queued = typeof res.writableLength === "number" ? res.writableLength : 0;
+      return queued > this.maxBufferedBytes;
+    };
+    const safeWrite = (chunk) => {
+      if (closed || res.writableEnded || res.destroyed) return false;
+      if (isSlowWriter()) {
+        detach();
+        return false;
+      }
+      try {
+        res.write(chunk);
+        if (isSlowWriter()) {
+          detach();
+          return false;
+        }
+        return true;
+      } catch {
+        detach();
+        return false;
+      }
+    };
     const writeEvent = (ev) => {
       if (closed || res.writableEnded || res.destroyed) return;
       if (ev.eventId <= lastSentId) return;
       lastSentId = ev.eventId;
-      try {
-        res.write(formatSseFrame(ev));
-      } catch {
-        detach();
-      }
+      safeWrite(formatSseFrame(ev));
     };
     const sub = {
       filter: options.filter,
@@ -6084,27 +10763,21 @@ var TaskBoardEventBus = class {
           writeEvent(ev);
         }
       },
-      onClose: () => detach()
-    };
-    const heartbeat = setInterval(() => {
-      if (closed || res.writableEnded || res.destroyed) {
-        detach();
-        return;
-      }
-      try {
-        res.write(`: heartbeat ${Date.now()}
+      onHeartbeat: (ts) => {
+        safeWrite(`: heartbeat ${ts}
 
 `);
-      } catch {
-        detach();
-      }
-    }, this.heartbeatMs);
-    heartbeat.unref?.();
+      },
+      onClose: () => detach()
+    };
     const detach = () => {
       if (closed) return;
       closed = true;
-      clearInterval(heartbeat);
       this.subscribers.delete(sub);
+      this.sseSubscribers.delete(sub);
+      if (this.sseSubscribers.size === 0) {
+        this.stopSharedHeartbeat();
+      }
       req.off("close", detach);
       req.off("error", detach);
       res.off("close", detach);
@@ -6117,13 +10790,24 @@ var TaskBoardEventBus = class {
       }
     };
     this.subscribers.add(sub);
+    this.sseSubscribers.add(sub);
+    this.ensureSharedHeartbeat();
     req.once("close", detach);
     req.once("error", detach);
     res.once("close", detach);
     res.once("error", detach);
-    res.write(`: connected latest=${this.store.getLatestEventId()}
+    safeWrite(`: connected latest=${this.store.getLatestEventId()}
 
 `);
+    const minRetained = this.store.getMinRetainedEventId();
+    if (cursor > 0 && minRetained > 1 && cursor < minRetained - 1) {
+      safeWrite(
+        `event: resync_required
+data: ${JSON.stringify({ reason: "cursor_pruned", minRetainedEventId: minRetained })}
+
+`
+      );
+    }
     const backlog = this.store.listEventsAfter(cursor, {
       limit: 500,
       projectId: options.filter?.projectId,
@@ -6142,6 +10826,7 @@ var TaskBoardEventBus = class {
   disposeAll() {
     if (this.disposed) return;
     this.disposed = true;
+    this.stopSharedHeartbeat();
     this.store.setEventListener(void 0);
     for (const sub of Array.from(this.subscribers)) {
       try {
@@ -6150,6 +10835,8 @@ var TaskBoardEventBus = class {
       }
     }
     this.subscribers.clear();
+    this.sseSubscribers.clear();
+    this.longPollWaiters.clear();
   }
   safeLatestEventId() {
     try {
@@ -6169,38 +10856,130 @@ function sendJson(res, status, body) {
   });
   res.end(JSON.stringify(body));
 }
-async function admitControlRequest(connection, req, res, agentToken) {
-  if (verifyAgentTokenHeader(req, agentToken)) {
-    return true;
-  }
-  if (typeof connection?.admit !== "function") {
-    sendJson(res, 503, { ok: false, error: "admit unavailable (fail-closed)" });
-    return false;
-  }
-  let admission;
+function safeDecodeParam(raw) {
   try {
-    const reqUrl = new URL(req.url ?? "/", "http://dsh.invalid");
-    admission = await connection.admit({
-      headers: req.headers,
-      method: req.method,
-      url: reqUrl,
-      transport: "http",
-      socket: req.socket
-    });
+    return decodeURIComponent(raw);
   } catch {
-    sendJson(res, 503, { ok: false, error: "admission check failed (fail-closed)" });
+    throw new BoardDomainError("INVALID_INPUT", "Malformed URL path parameter encoding", 400);
+  }
+}
+function hasQueryToken(url) {
+  for (const key of url.searchParams.keys()) {
+    if (key.toLowerCase() === "token") return true;
+  }
+  return false;
+}
+function isOwnerPeer(peer) {
+  if (!peer || typeof peer !== "object" || Array.isArray(peer)) return false;
+  const record = peer;
+  if ("principal" in record) {
+    const principal = record.principal;
+    if (!principal || typeof principal !== "object" || Array.isArray(principal)) return false;
+    return principal.kind === "owner";
+  }
+  return typeof record.id === "string" && record.id.trim().length > 0;
+}
+async function admitOwnerRequest(connection, req, res, peer, options = {}) {
+  let reqUrl;
+  try {
+    reqUrl = new URL(req.url ?? "/", "http://dsh.invalid");
+  } catch {
+    sendJson(res, 400, { ok: false, code: "INVALID_INPUT", error: "Malformed request URL" });
     return false;
   }
-  if (admission === false || admission == null || typeof admission === "object" && "rejection" in admission && Boolean(admission.rejection)) {
-    const rejectionVal = typeof admission === "object" && admission !== null ? admission.rejection : void 0;
-    const status = typeof rejectionVal === "number" ? rejectionVal : 403;
-    sendJson(res, status, {
+  if (hasQueryToken(reqUrl)) {
+    sendJson(res, 400, {
       ok: false,
-      error: status === 401 ? "Unauthorized" : "Forbidden"
+      code: "TOKEN_IN_QUERY_FORBIDDEN",
+      error: "Authentication tokens in URL query parameters are forbidden"
+    });
+    return false;
+  }
+  const hasAgentHeader = req.headers[AGENT_TOKEN_HEADER] !== void 0;
+  if (hasAgentHeader) {
+    if (options.allowAgentToken === false) {
+      sendJson(res, 403, {
+        ok: false,
+        code: "FORBIDDEN_NON_OWNER",
+        error: "Local agent token is rejected on non-loopback listener"
+      });
+      return false;
+    }
+    if (verifyAgentTokenHeader(req, options.agentToken)) {
+      const prefix = normalizeApiPrefix(options.apiPrefix);
+      const subPath = reqUrl.pathname.startsWith(prefix) ? reqUrl.pathname.slice(prefix.length) || "/" : reqUrl.pathname;
+      const method = (req.method ?? "GET").toUpperCase();
+      if (!isAgentTokenRouteAllowed(method, subPath)) {
+        sendJson(res, 403, {
+          ok: false,
+          code: "FORBIDDEN_NON_OWNER",
+          error: `Local agent token is not permitted to invoke ${method} ${subPath}`
+        });
+        return false;
+      }
+      return true;
+    }
+    sendJson(res, 403, {
+      ok: false,
+      code: "FORBIDDEN_NON_OWNER",
+      error: "Forbidden (invalid local agent token)"
+    });
+    return false;
+  }
+  let resolvedPeer = peer;
+  if (resolvedPeer === void 0) {
+    if (typeof connection?.admit !== "function") {
+      sendJson(res, 503, {
+        ok: false,
+        code: "ADMIT_UNAVAILABLE",
+        error: "admit unavailable (fail-closed)"
+      });
+      return false;
+    }
+    let admission;
+    try {
+      admission = await connection.admit({
+        headers: req.headers,
+        method: req.method,
+        url: reqUrl,
+        transport: "http",
+        socket: req.socket
+      });
+    } catch {
+      sendJson(res, 503, {
+        ok: false,
+        code: "ADMIT_UNAVAILABLE",
+        error: "admission check failed (fail-closed)"
+      });
+      return false;
+    }
+    if (admission === false || admission == null || typeof admission === "object" && "rejection" in admission && Boolean(admission.rejection)) {
+      const rejectionVal = typeof admission === "object" && admission !== null ? admission.rejection : void 0;
+      const status = typeof rejectionVal === "number" ? rejectionVal : 403;
+      sendJson(res, status, {
+        ok: false,
+        code: status === 401 ? "UNAUTHORIZED" : "FORBIDDEN_NON_OWNER",
+        error: status === 401 ? "Unauthorized" : "Forbidden"
+      });
+      return false;
+    }
+    resolvedPeer = typeof admission === "object" && "peer" in admission ? admission.peer : admission;
+  }
+  if (!isOwnerPeer(resolvedPeer)) {
+    sendJson(res, 403, {
+      ok: false,
+      code: "FORBIDDEN_NON_OWNER",
+      error: "Forbidden: owner principal required"
     });
     return false;
   }
   return true;
+}
+async function admitControlRequest(connection, req, res, agentToken, peer) {
+  return admitOwnerRequest(connection, req, res, peer, {
+    agentToken,
+    allowAgentToken: Boolean(agentToken)
+  });
 }
 async function readJsonBody(req) {
   const chunks = [];
@@ -6231,6 +11010,10 @@ function normalizeApiPrefix(raw) {
   if (!trimmed || !trimmed.startsWith("/")) return "/api/task-board";
   return trimmed.length > 1 && trimmed.endsWith("/") ? trimmed.slice(0, -1) : trimmed;
 }
+function asStringArray(val) {
+  if (!Array.isArray(val)) return void 0;
+  return val.map((item) => String(item));
+}
 function createTaskBoardHttpHandler(deps) {
   const prefix = normalizeApiPrefix(deps.apiPrefix);
   const harnessPool = deps.harnessPool ?? new HarnessPool(deps.store);
@@ -6239,24 +11022,32 @@ function createTaskBoardHttpHandler(deps) {
     dshHome: deps.dshHome,
     apiPrefix: prefix
   });
-  return async (req, res) => {
-    const admitted = await admitControlRequest(deps.connection, req, res, deps.agentToken);
+  return async (req, res, peer) => {
+    const admitted = await admitOwnerRequest(deps.connection, req, res, peer, {
+      agentToken: deps.agentToken,
+      allowAgentToken: deps.allowAgentToken,
+      apiPrefix: prefix
+    });
     if (!admitted) return;
     const url = new URL(req.url ?? "/", "http://dsh.invalid");
     const subPath = url.pathname.startsWith(prefix) ? url.pathname.slice(prefix.length) || "/" : url.pathname;
     const method = (req.method ?? "GET").toUpperCase();
     try {
       if (method === "GET" && subPath === "/health") {
+        const metrics = deps.store.getHealthMetrics();
         sendJson(res, 200, {
           ok: true,
+          schemaVersion: deps.store.schemaVersion,
           nodeVersion: process.versions.node,
           journalMode: deps.store.journalMode,
-          latestEventId: deps.store.getLatestEventId(),
+          latestEventId: metrics.latestEventId,
           subscribers: deps.bus.subscriberCount,
+          pendingCleanups: metrics.pendingCleanups,
+          outbox: metrics.outbox,
           counts: {
-            nodes: deps.store.listNodes().length,
-            projects: deps.store.listProjects().length,
-            tasks: deps.store.listTasks().length
+            nodes: metrics.nodes,
+            projects: metrics.projects,
+            tasks: metrics.tasks
           }
         });
         return;
@@ -6316,7 +11107,25 @@ function createTaskBoardHttpHandler(deps) {
       }
       if (method === "POST" && subPath === "/nodes") {
         const body = await readJsonBody(req);
-        const node = deps.store.upsertNode(body);
+        if (!isHarnessNodeKind(body.kind)) {
+          throw new BoardDomainError(
+            "INVALID_INPUT",
+            `Invalid node.kind "${String(body.kind)}". Allowed values: ${HARNESS_NODE_KINDS.join(", ")}`,
+            400
+          );
+        }
+        const node = deps.store.upsertNode({
+          id: String(body.id ?? ""),
+          displayName: String(body.displayName ?? ""),
+          kind: body.kind,
+          connState: String(body.connState ?? ""),
+          loadState: typeof body.loadState === "string" ? body.loadState : void 0,
+          declaredCapabilities: asStringArray(body.declaredCapabilities),
+          verifiedCapabilities: asStringArray(body.verifiedCapabilities),
+          maxConcurrency: typeof body.maxConcurrency === "number" ? body.maxConcurrency : void 0,
+          errorReason: typeof body.errorReason === "string" ? body.errorReason : body.errorReason === null ? null : void 0,
+          lastHeartbeatAt: typeof body.lastHeartbeatAt === "number" ? body.lastHeartbeatAt : body.lastHeartbeatAt === null ? null : void 0
+        });
         sendJson(res, 200, { ok: true, node });
         return;
       }
@@ -6326,15 +11135,24 @@ function createTaskBoardHttpHandler(deps) {
       }
       if (method === "POST" && subPath === "/projects") {
         const body = await readJsonBody(req);
-        const project = deps.store.createProject(body);
+        const project = deps.store.createProject({
+          id: typeof body.id === "string" ? body.id : void 0,
+          name: String(body.name ?? ""),
+          rootPath: String(body.rootPath ?? ""),
+          isGitRepo: typeof body.isGitRepo === "boolean" ? body.isGitRepo : void 0,
+          defaultBranch: typeof body.defaultBranch === "string" ? body.defaultBranch : body.defaultBranch === null ? null : void 0
+        });
         sendJson(res, 201, { ok: true, project });
         return;
       }
       const projectMatch = /^\/projects\/([^/]+)$/.exec(subPath);
       if (method === "DELETE" && projectMatch?.[1]) {
-        const projectId = decodeURIComponent(projectMatch[1]);
+        const projectId = safeDecodeParam(projectMatch[1]);
         const cascadeAction = url.searchParams.get("cascadeAction") === "cancel_active" ? "cancel_active" : void 0;
         const result = deps.store.removeProject(projectId, { cascadeAction });
+        for (const cancelledId of result.cancelledTaskIds) {
+          cleanupCancelledTaskAttachments(deps.store, cancelledId, deps.dshHome);
+        }
         sendJson(res, 200, { ok: true, ...result });
         return;
       }
@@ -6346,13 +11164,37 @@ function createTaskBoardHttpHandler(deps) {
       }
       if (method === "POST" && subPath === "/tasks") {
         const body = await readJsonBody(req);
-        const task = deps.store.createTask(body);
+        const task = deps.store.createTask({
+          id: typeof body.id === "string" ? body.id : void 0,
+          projectId: String(body.projectId ?? ""),
+          title: String(body.title ?? ""),
+          summary: typeof body.summary === "string" ? body.summary : void 0,
+          assignedNodeId: typeof body.assignedNodeId === "string" ? body.assignedNodeId : body.assignedNodeId === null ? null : void 0,
+          reviewerNodeId: typeof body.reviewerNodeId === "string" ? body.reviewerNodeId : body.reviewerNodeId === null ? null : void 0,
+          deviceTestTarget: body.deviceTestTarget === "pc_only" || body.deviceTestTarget === "mobile_only" || body.deviceTestTarget === "both" ? body.deviceTestTarget : void 0,
+          acceptanceItems: Array.isArray(body.acceptanceItems) ? body.acceptanceItems : void 0
+        });
         sendJson(res, 201, { ok: true, task });
         return;
       }
+      const handledAttachment = await handleAttachmentRoute(
+        {
+          store: deps.store,
+          dshHome: deps.dshHome,
+          getAttachmentsService: deps.getAttachmentsService,
+          safeDecodeParam,
+          sendJson
+        },
+        method,
+        subPath,
+        url,
+        req,
+        res
+      );
+      if (handledAttachment) return;
       const taskMatch = /^\/tasks\/([^/]+)(?:\/([^/]+))?$/.exec(subPath);
       if (taskMatch?.[1]) {
-        const taskId = decodeURIComponent(taskMatch[1]);
+        const taskId = safeDecodeParam(taskMatch[1]);
         const action = taskMatch[2];
         if (method === "GET" && !action) {
           const task = deps.store.getTask(taskId);
@@ -6364,7 +11206,8 @@ function createTaskBoardHttpHandler(deps) {
             ok: true,
             task,
             messages: deps.store.listMessages(taskId),
-            runs: deps.store.listRuns(taskId)
+            runs: deps.store.listRuns(taskId),
+            attachments: listTaskAttachments(deps.store, taskId)
           });
           return;
         }
@@ -6436,6 +11279,7 @@ function createTaskBoardHttpHandler(deps) {
             taskId,
             typeof body.reason === "string" ? body.reason : void 0
           );
+          cleanupCancelledTaskAttachments(deps.store, task.id, deps.dshHome);
           enqueueFinalArchive(deps.store, task.id);
           outboxWorker.nudge();
           sendJson(res, 200, { ok: true, task });
@@ -6443,10 +11287,25 @@ function createTaskBoardHttpHandler(deps) {
         }
         if (method === "POST" && action === "messages") {
           const body = await readJsonBody(req);
+          if (!isTaskMessageSenderKind(body.senderKind)) {
+            throw new BoardDomainError(
+              "INVALID_INPUT",
+              `Invalid senderKind "${String(body.senderKind)}". Allowed values: ${TASK_MESSAGE_SENDER_KINDS.join(", ")}`,
+              400
+            );
+          }
           const message = deps.store.appendMessage({
-            ...body,
-            taskId
+            id: typeof body.id === "string" ? body.id : void 0,
+            taskId,
+            senderKind: body.senderKind,
+            senderId: String(body.senderId ?? ""),
+            senderSessionId: typeof body.senderSessionId === "string" ? body.senderSessionId : body.senderSessionId === null ? null : void 0,
+            targetRecipients: asStringArray(body.targetRecipients),
+            replyToMessageId: typeof body.replyToMessageId === "string" ? body.replyToMessageId : body.replyToMessageId === null ? null : void 0,
+            content: String(body.content ?? ""),
+            attachments: asStringArray(body.attachments)
           });
+          linkAttachmentsToMessage(deps.store, taskId, message.id, message.attachments);
           sendJson(res, 201, { ok: true, message });
           return;
         }
@@ -6457,7 +11316,9 @@ function createTaskBoardHttpHandler(deps) {
           harnessPool,
           outboxWorker,
           dshHome: deps.dshHome,
+          allowedWorkspaceRoots: deps.allowedWorkspaceRoots,
           getOrchestrator: deps.getOrchestrator,
+          safeDecodeParam,
           sendJson,
           readJsonBody
         },
@@ -6474,6 +11335,7 @@ function createTaskBoardHttpHandler(deps) {
           previewManager,
           outboxWorker,
           dshHome: deps.dshHome,
+          safeDecodeParam,
           sendJson,
           readJsonBody
         },
@@ -6484,6 +11346,23 @@ function createTaskBoardHttpHandler(deps) {
         res
       );
       if (handledSlice3) return;
+      const handledPipeline = await handlePipelineRoute(
+        {
+          store: deps.store,
+          previewManager,
+          outboxWorker,
+          dshHome: deps.dshHome,
+          safeDecodeParam,
+          sendJson,
+          readJsonBody
+        },
+        method,
+        subPath,
+        url,
+        req,
+        res
+      );
+      if (handledPipeline) return;
       sendJson(res, 404, { ok: false, code: "NOT_FOUND", error: `Route not found: ${method} ${subPath}` });
     } catch (err) {
       if (err instanceof BoardDomainError) {
@@ -6501,9 +11380,9 @@ function createTaskBoardHttpHandler(deps) {
 }
 
 // src/preview-sandbox-proxy.ts
-import { createReadStream } from "node:fs";
+import { createReadStream as createReadStream3 } from "node:fs";
 import http from "node:http";
-import { basename as basename2 } from "node:path";
+import { basename as basename3 } from "node:path";
 var DEFAULT_SANDBOX_CSP = [
   "sandbox allow-scripts allow-forms allow-downloads",
   "default-src 'self' data: blob:",
@@ -6528,6 +11407,7 @@ var STRIPPED_REQUEST_HEADERS = /* @__PURE__ */ new Set([
   "cookie",
   "authorization",
   "proxy-authorization",
+  "x-task-board-agent-token",
   "host",
   "origin",
   "referer",
@@ -6538,6 +11418,7 @@ var STRIPPED_REQUEST_HEADERS = /* @__PURE__ */ new Set([
   "te",
   "accept-encoding"
 ]);
+var UPSTREAM_PROXY_TIMEOUT_MS = 15e3;
 var STRIPPED_RESPONSE_HEADERS = /* @__PURE__ */ new Set([
   "set-cookie",
   "content-encoding",
@@ -6695,12 +11576,12 @@ function serveStaticFileResponse(res, rootDir, safeSubpath, preview, options = {
   };
   if (preview.kind === "doc_media") {
     headers["Content-Disposition"] = buildSafeContentDisposition(
-      basename2(resolved.filePath),
+      basename3(resolved.filePath),
       options.download === true
     );
   }
   res.writeHead(200, headers);
-  const stream = createReadStream(resolved.filePath);
+  const stream = createReadStream3(resolved.filePath);
   stream.on("error", () => {
     if (!res.headersSent) {
       sendSandboxedJson(res, 500, { ok: false, error: "Failed reading preview asset" });
@@ -6709,6 +11590,13 @@ function serveStaticFileResponse(res, rootDir, safeSubpath, preview, options = {
     }
   });
   stream.pipe(res);
+}
+function sanitizePublicErrorMessage(err, fallback) {
+  const raw = err instanceof Error ? err.message : fallback;
+  if (/[A-Za-z]:\\/.test(raw) || /(?:^|[\s"'])\/(?:Users|home|etc|var|tmp|opt|usr|root)\//.test(raw)) {
+    return fallback;
+  }
+  return raw;
 }
 function proxyToLoopbackUpstream(req, res, preview, safeSubpath, search, sandboxBasePath) {
   const port = preview.port;
@@ -6721,14 +11609,24 @@ function proxyToLoopbackUpstream(req, res, preview, safeSubpath, search, sandbox
     );
     return Promise.resolve();
   }
-  return new Promise((resolve8) => {
+  return new Promise((resolve13) => {
+    let settled = false;
+    const ac = new AbortController();
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      req.off("close", onClientClose);
+      resolve13();
+    };
     const upstreamReq = http.request(
       {
         hostname: "127.0.0.1",
         port,
         method: req.method ?? "GET",
         path: `${safeSubpath}${search}`,
-        headers: buildForwardRequestHeaders(req.headers, port)
+        headers: buildForwardRequestHeaders(req.headers, port),
+        signal: ac.signal
       },
       (upstreamRes) => {
         const status = upstreamRes.statusCode ?? 502;
@@ -6743,7 +11641,7 @@ function proxyToLoopbackUpstream(req, res, preview, safeSubpath, search, sandbox
               { ok: false, code: "INVALID_PREVIEW_PATH", error: "Unsafe upstream redirect blocked" },
               { round: preview.round, artifactHash: preview.artifactHash, requestPath: safeSubpath }
             );
-            resolve8();
+            finish();
             return;
           }
           const outHeaders2 = filterUpstreamResponseHeaders(upstreamRes.headers, {
@@ -6754,7 +11652,8 @@ function proxyToLoopbackUpstream(req, res, preview, safeSubpath, search, sandbox
           outHeaders2.location = rewritten;
           res.writeHead(status, outHeaders2);
           upstreamRes.pipe(res);
-          upstreamRes.on("end", () => resolve8());
+          upstreamRes.once("end", finish);
+          upstreamRes.once("error", finish);
           return;
         }
         const outHeaders = filterUpstreamResponseHeaders(upstreamRes.headers, {
@@ -6764,9 +11663,34 @@ function proxyToLoopbackUpstream(req, res, preview, safeSubpath, search, sandbox
         });
         res.writeHead(status, outHeaders);
         upstreamRes.pipe(res);
-        upstreamRes.on("end", () => resolve8());
+        upstreamRes.once("end", finish);
+        upstreamRes.once("error", finish);
       }
     );
+    const timer = setTimeout(() => {
+      if (!settled) {
+        ac.abort();
+        upstreamReq.destroy();
+        if (!res.headersSent) {
+          sendSandboxedJson(
+            res,
+            504,
+            { ok: false, code: "PREVIEW_UNAVAILABLE", error: "Preview upstream timed out" },
+            { round: preview.round, artifactHash: preview.artifactHash, requestPath: safeSubpath }
+          );
+        }
+        finish();
+      }
+    }, UPSTREAM_PROXY_TIMEOUT_MS);
+    timer.unref?.();
+    const onClientClose = () => {
+      if (!res.writableEnded) {
+        ac.abort();
+        upstreamReq.destroy();
+        finish();
+      }
+    };
+    req.once("close", onClientClose);
     upstreamReq.on("error", () => {
       if (!res.headersSent) {
         sendSandboxedJson(
@@ -6776,7 +11700,7 @@ function proxyToLoopbackUpstream(req, res, preview, safeSubpath, search, sandbox
           { round: preview.round, artifactHash: preview.artifactHash, requestPath: safeSubpath }
         );
       }
-      resolve8();
+      finish();
     });
     if (req.method === "GET" || req.method === "HEAD") {
       upstreamReq.end();
@@ -6890,7 +11814,7 @@ function createPreviewSandboxMiddleware(deps) {
         sendSandboxedJson(
           res,
           status,
-          { ok: false, code, error: err instanceof Error ? err.message : "Preview error" },
+          { ok: false, code, error: sanitizePublicErrorMessage(err, "Preview error") },
           { round: preview.round, artifactHash: preview.artifactHash, requestPath: safeSubpath }
         );
       }
@@ -6898,307 +11822,475 @@ function createPreviewSandboxMiddleware(deps) {
   };
 }
 
+// src/approval-types.ts
+import { createHash as createHash8 } from "node:crypto";
+var MAX_JCS_DEPTH = 64;
+function compareUtf16CodeUnits(a, b) {
+  if (a === b) return 0;
+  return a < b ? -1 : 1;
+}
+function serializeJcsNode(value, depth, seen) {
+  if (depth > MAX_JCS_DEPTH) {
+    throw new Error(`JCS_MAX_DEPTH_EXCEEDED: nesting exceeds ${MAX_JCS_DEPTH}`);
+  }
+  if (value === null) return "null";
+  const kind = typeof value;
+  if (kind === "boolean") return value ? "true" : "false";
+  if (kind === "string") return JSON.stringify(value);
+  if (kind === "number") {
+    if (!Number.isFinite(value)) {
+      throw new Error("JCS_INVALID_NUMBER: non-finite numbers are forbidden by RFC 8785");
+    }
+    if (Object.is(value, -0)) return "0";
+    return JSON.stringify(value);
+  }
+  if (kind === "undefined" || kind === "bigint" || kind === "symbol" || kind === "function") {
+    throw new Error(`JCS_UNSUPPORTED_VALUE: cannot canonicalize value of type "${kind}"`);
+  }
+  const obj = value;
+  if (seen.has(obj)) {
+    throw new Error("JCS_CIRCULAR_REFERENCE: circular structures cannot be canonicalized");
+  }
+  if (typeof obj.toJSON === "function") {
+    const converted = obj.toJSON();
+    if (converted !== obj) return serializeJcsNode(converted, depth + 1, seen);
+  }
+  seen.add(obj);
+  try {
+    if (Array.isArray(obj)) {
+      return `[${obj.map(
+        (elem) => elem === void 0 || typeof elem === "function" || typeof elem === "symbol" ? "null" : serializeJcsNode(elem, depth + 1, seen)
+      ).join(",")}]`;
+    }
+    const keys = Object.keys(obj).sort(compareUtf16CodeUnits);
+    const pairs = [];
+    for (const key of keys) {
+      const propVal = obj[key];
+      if (propVal === void 0 || typeof propVal === "function" || typeof propVal === "symbol") {
+        continue;
+      }
+      pairs.push(`${JSON.stringify(key)}:${serializeJcsNode(propVal, depth + 1, seen)}`);
+    }
+    return `{${pairs.join(",")}}`;
+  } finally {
+    seen.delete(obj);
+  }
+}
+function canonicalizeJsonJcs(value) {
+  return serializeJcsNode(value, 0, /* @__PURE__ */ new Set());
+}
+function computeApprovalParamsSha256(params) {
+  return createHash8("sha256").update(canonicalizeJsonJcs(params), "utf8").digest("hex");
+}
+function resolveEstopScope(scope) {
+  const tenantId = scope?.tenantId?.trim() || "default";
+  const nodeId = scope?.nodeId?.trim() || null;
+  if (nodeId) return { scopeKey: `node:${tenantId}:${nodeId}`, tenantId, nodeId };
+  if (scope?.tenantId?.trim()) return { scopeKey: `tenant:${tenantId}`, tenantId, nodeId: null };
+  return { scopeKey: "global", tenantId: "default", nodeId: null };
+}
+
+// src/store-approvals.ts
+function decodeApprovalRow(row) {
+  return {
+    id: Number(row.id),
+    requestKey: String(row.request_key),
+    tenantId: String(row.tenant_id),
+    taskId: row.task_id == null ? null : String(row.task_id),
+    specVersion: Number(row.spec_version),
+    policyVersion: Number(row.policy_version),
+    nodeId: String(row.node_id),
+    method: String(row.method),
+    sideEffects: String(row.side_effects),
+    paramsSha256: String(row.params_sha256),
+    paramsSummaryJson: String(row.params_summary_json),
+    requesterPrincipal: String(row.requester_principal),
+    state: String(row.state),
+    decisionActor: row.decision_actor == null ? null : String(row.decision_actor),
+    decisionReason: row.decision_reason == null ? null : String(row.decision_reason),
+    createdAtMs: Number(row.created_at_ms),
+    expiresAtMs: Number(row.expires_at_ms),
+    decidedAtMs: row.decided_at_ms == null ? null : Number(row.decided_at_ms),
+    executedAtMs: row.executed_at_ms == null ? null : Number(row.executed_at_ms),
+    executionError: row.execution_error == null ? null : String(row.execution_error),
+    manifestFingerprint: row.manifest_fingerprint == null ? null : String(row.manifest_fingerprint)
+  };
+}
+function decodeEstopRow(row) {
+  return {
+    scopeKey: String(row.scope_key),
+    tenantId: String(row.tenant_id),
+    nodeId: row.node_id == null ? null : String(row.node_id),
+    latched: Number(row.latched) === 1,
+    reason: String(row.reason),
+    latchedBy: String(row.latched_by),
+    latchedAtMs: Number(row.latched_at_ms),
+    resetBy: row.reset_by == null ? null : String(row.reset_by),
+    resetAtMs: row.reset_at_ms == null ? null : Number(row.reset_at_ms)
+  };
+}
+var LIVE_TASK_FENCE_SQL = `(
+  task_id IS NULL OR EXISTS (
+    SELECT 1 FROM tasks t
+    WHERE t.id = approvals.task_id
+      AND t.spec_version = approvals.spec_version
+      AND t.paused = 0
+      AND t.stage NOT IN ('done', 'cancelled')
+  )
+)`;
+var ESTOP_CLEAR_SQL = `NOT EXISTS (
+  SELECT 1 FROM estop_latches e
+  WHERE e.latched = 1
+    AND (
+      e.scope_key = 'global'
+      OR e.scope_key = ('tenant:' || approvals.tenant_id)
+      OR e.scope_key = ('node:' || approvals.tenant_id || ':' || approvals.node_id)
+    )
+)`;
+function upsertEstopLatchTx(db, input) {
+  const { scopeKey, tenantId, nodeId } = resolveEstopScope(input.scope);
+  const reason = assertNonEmptyString(input.reason, "estop.reason");
+  const latchedBy = assertNonEmptyString(input.latchedBy, "estop.latchedBy");
+  db.prepare(
+    `INSERT INTO estop_latches (
+      scope_key, tenant_id, node_id, latched, reason, latched_by, latched_at_ms, reset_by, reset_at_ms
+    ) VALUES (?, ?, ?, 1, ?, ?, ?, NULL, NULL)
+    ON CONFLICT(scope_key) DO UPDATE SET
+      tenant_id = excluded.tenant_id, node_id = excluded.node_id, latched = 1,
+      reason = excluded.reason, latched_by = excluded.latched_by,
+      latched_at_ms = excluded.latched_at_ms, reset_by = NULL, reset_at_ms = NULL;`
+  ).run(scopeKey, tenantId, nodeId, reason, latchedBy, input.nowMs);
+  if (scopeKey === "global") {
+    supersedeApprovalsTx(db, { reason: `estop:${reason}`, nowMs: input.nowMs });
+  } else if (nodeId) {
+    supersedeApprovalsTx(db, { tenantId, nodeId, reason: `estop:${reason}`, nowMs: input.nowMs });
+  } else {
+    supersedeApprovalsTx(db, { tenantId, reason: `estop:${reason}`, nowMs: input.nowMs });
+  }
+  const row = db.prepare("SELECT * FROM estop_latches WHERE scope_key = ?;").get(scopeKey);
+  return decodeEstopRow(row);
+}
+function supersedeApprovalsTx(db, filter, fallbackNowMs) {
+  const clauses = ["state IN ('pending', 'approved')"];
+  const params = [];
+  if (filter.tenantId) {
+    clauses.push("tenant_id = ?");
+    params.push(filter.tenantId);
+  }
+  if (filter.taskId) {
+    clauses.push("task_id = ?");
+    params.push(filter.taskId);
+  }
+  if (filter.nodeId) {
+    clauses.push("node_id = ?");
+    params.push(filter.nodeId);
+  }
+  if (filter.method) {
+    clauses.push("method = ?");
+    params.push(filter.method);
+  }
+  if (typeof filter.policyVersionBelow === "number") {
+    clauses.push("policy_version < ?");
+    params.push(filter.policyVersionBelow);
+  }
+  if (typeof filter.expectedManifestFingerprint === "string") {
+    clauses.push("(manifest_fingerprint IS NOT NULL AND manifest_fingerprint != ?)");
+    params.push(filter.expectedManifestFingerprint);
+  }
+  const ts = filter.nowMs ?? fallbackNowMs ?? Date.now();
+  const reason = filter.reason?.trim() || "superseded";
+  const res = db.prepare(
+    `UPDATE approvals
+       SET state = 'superseded', decision_reason = ?, decided_at_ms = COALESCE(decided_at_ms, ?)
+       WHERE ${clauses.join(" AND ")};`
+  ).run(reason, ts, ...params);
+  return Number(res.changes ?? 0);
+}
+var SqliteApprovalLedger = class {
+  constructor(store) {
+    this.store = store;
+  }
+  createRequest(input) {
+    const requestKey = assertNonEmptyString(input.requestKey, "approval.requestKey");
+    const nodeId = assertNonEmptyString(input.nodeId, "approval.nodeId");
+    const method = assertNonEmptyString(input.method, "approval.method");
+    const paramsSha256 = assertNonEmptyString(input.paramsSha256, "approval.paramsSha256");
+    const requesterPrincipal = assertNonEmptyString(
+      input.requesterPrincipal,
+      "approval.requesterPrincipal"
+    );
+    if (input.sideEffects !== "write" && input.sideEffects !== "physical") {
+      throw new BoardDomainError("INVALID_INPUT", `Invalid sideEffects "${String(input.sideEffects)}"`, 400);
+    }
+    if (!Number.isInteger(input.policyVersion) || input.policyVersion < 1) {
+      throw new BoardDomainError("INVALID_INPUT", "policyVersion must be a positive integer", 400);
+    }
+    if (!Number.isFinite(input.expiresAtMs)) {
+      throw new BoardDomainError("INVALID_INPUT", "expiresAtMs must be a finite timestamp", 400);
+    }
+    return this.store.writeControlTx((db, _emit, now) => {
+      const ts = now();
+      const tenantId = input.tenantId?.trim() || "default";
+      const taskId = input.taskId?.trim() || null;
+      let specVersion = input.specVersion ?? 0;
+      if (taskId) {
+        const taskRow = db.prepare("SELECT spec_version, paused, stage FROM tasks WHERE id = ?;").get(taskId);
+        if (!taskRow) throw new BoardDomainError("NOT_FOUND", `Task "${taskId}" not found`, 404);
+        const stage = String(taskRow.stage);
+        if (Number(taskRow.paused) === 1 || stage === "done" || stage === "cancelled") {
+          throw new BoardDomainError("CONFLICT", `Task "${taskId}" is paused or terminal`, 409);
+        }
+        if (input.specVersion === void 0) {
+          specVersion = Number(taskRow.spec_version);
+        } else if (input.specVersion !== Number(taskRow.spec_version)) {
+          throw new BoardDomainError("STALE_SPEC_VERSION", "Approval specVersion mismatch", 409);
+        }
+      }
+      try {
+        const res = db.prepare(
+          `INSERT INTO approvals (
+              request_key, tenant_id, task_id, spec_version, policy_version,
+              node_id, method, side_effects, params_sha256, params_summary_json,
+              requester_principal, state, created_at_ms, expires_at_ms, manifest_fingerprint
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?);`
+        ).run(
+          requestKey,
+          tenantId,
+          taskId,
+          specVersion,
+          input.policyVersion,
+          nodeId,
+          method,
+          input.sideEffects,
+          paramsSha256,
+          input.paramsSummaryJson || "{}",
+          requesterPrincipal,
+          ts,
+          Math.floor(input.expiresAtMs),
+          input.manifestFingerprint?.trim() || null
+        );
+        const row = db.prepare("SELECT * FROM approvals WHERE id = ?;").get(Number(res.lastInsertRowid));
+        return decodeApprovalRow(row);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/UNIQUE/i.test(msg)) {
+          throw new BoardDomainError(
+            "APPROVAL_ALREADY_RESOLVED",
+            `Duplicate approval request_key "${requestKey}" rejected`,
+            409,
+            { requestKey }
+          );
+        }
+        throw err;
+      }
+    });
+  }
+  getById(id) {
+    return this.store.readControl((db) => {
+      const row = db.prepare("SELECT * FROM approvals WHERE id = ?;").get(id);
+      return row ? decodeApprovalRow(row) : void 0;
+    });
+  }
+  getByRequestKey(requestKey) {
+    return this.store.readControl((db) => {
+      const row = db.prepare("SELECT * FROM approvals WHERE request_key = ?;").get(requestKey);
+      return row ? decodeApprovalRow(row) : void 0;
+    });
+  }
+  listApprovals(filter = {}) {
+    return this.store.readControl((db) => {
+      const clauses = [];
+      const params = [];
+      if (filter.state) {
+        clauses.push("state = ?");
+        params.push(filter.state);
+      }
+      if (filter.taskId) {
+        clauses.push("task_id = ?");
+        params.push(filter.taskId);
+      }
+      if (filter.nodeId) {
+        clauses.push("node_id = ?");
+        params.push(filter.nodeId);
+      }
+      const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+      const rows = db.prepare(`SELECT * FROM approvals ${where} ORDER BY id DESC LIMIT 200;`).all(...params);
+      return rows.map(decodeApprovalRow);
+    });
+  }
+  /** Invariant A1: atomic first-writer-wins decision with live task, expiry & policy_version fences. */
+  decide(input) {
+    if (input.decision !== "approved" && input.decision !== "denied") {
+      throw new BoardDomainError("INVALID_INPUT", 'decision must be "approved" or "denied"', 400);
+    }
+    const actor = assertNonEmptyString(input.actor, "decision.actor");
+    return this.store.writeControlTx((db, _emit, now) => {
+      const nowMs = input.nowMs ?? now();
+      const res = db.prepare(
+        `UPDATE approvals
+           SET state = ?, decision_actor = ?, decision_reason = ?, decided_at_ms = ?
+           WHERE id = ? AND state = 'pending' AND expires_at_ms > ? AND policy_version = ?
+             AND ${LIVE_TASK_FENCE_SQL};`
+      ).run(input.decision, actor, input.reason?.trim() || null, nowMs, input.id, nowMs, input.policyVersion);
+      if (Number(res.changes ?? 0) !== 1) {
+        db.prepare(
+          `UPDATE approvals SET state = 'expired', decided_at_ms = COALESCE(decided_at_ms, ?)
+           WHERE id = ? AND state = 'pending' AND expires_at_ms <= ?;`
+        ).run(nowMs, input.id, nowMs);
+        return null;
+      }
+      return decodeApprovalRow(db.prepare("SELECT * FROM approvals WHERE id = ?;").get(input.id));
+    });
+  }
+  /** Invariant A2: atomic single-use `approved -> executing` claim verifying JCS hash, policy, task & E-Stop. */
+  claimForExecution(input) {
+    return this.store.writeControlTx((db, _emit, now) => {
+      const nowMs = input.nowMs ?? now();
+      const fp = input.manifestFingerprint?.trim() || null;
+      const res = db.prepare(
+        `UPDATE approvals
+           SET state = 'executing', executed_at_ms = ?
+           WHERE id = ? AND state = 'approved' AND expires_at_ms > ?
+             AND params_sha256 = ? AND policy_version = ?
+             AND (manifest_fingerprint IS NULL OR manifest_fingerprint = ?)
+             AND ${LIVE_TASK_FENCE_SQL}
+             AND ${ESTOP_CLEAR_SQL};`
+      ).run(nowMs, input.id, nowMs, input.paramsSha256, input.policyVersion, fp);
+      if (Number(res.changes ?? 0) !== 1) return null;
+      return decodeApprovalRow(db.prepare("SELECT * FROM approvals WHERE id = ?;").get(input.id));
+    });
+  }
+  /** Invariant A4: transitions `executing` -> terminal outcome; `'uncertain'` latches node E-Stop and never retries. */
+  completeExecution(input) {
+    if (input.outcome !== "executed" && input.outcome !== "failed" && input.outcome !== "uncertain") {
+      throw new BoardDomainError("INVALID_INPUT", "Invalid execution outcome", 400);
+    }
+    return this.store.writeControlTx((db, _emit, now) => {
+      const nowMs = input.nowMs ?? now();
+      const errorText = input.error?.trim() || null;
+      const res = db.prepare(
+        `UPDATE approvals
+           SET state = ?, executed_at_ms = COALESCE(executed_at_ms, ?), execution_error = ?
+           WHERE id = ? AND state = 'executing';`
+      ).run(input.outcome, nowMs, errorText, input.id);
+      if (Number(res.changes ?? 0) !== 1) return null;
+      const record = decodeApprovalRow(
+        db.prepare("SELECT * FROM approvals WHERE id = ?;").get(input.id)
+      );
+      if (input.outcome === "uncertain") {
+        upsertEstopLatchTx(db, {
+          scope: { tenantId: record.tenantId, nodeId: record.nodeId },
+          reason: `approval_uncertain:${record.id}:${errorText ?? "RPC_TIMEOUT_OR_DISCONNECT"}`,
+          latchedBy: "system:approval-uncertain",
+          nowMs
+        });
+      }
+      return record;
+    });
+  }
+  markUncertain(id, error = "RPC_TIMEOUT", nowMs) {
+    return this.completeExecution({ id, outcome: "uncertain", error, nowMs });
+  }
+  /** Invariant A3: supersedes all matching `pending`/`approved` rows. */
+  supersede(filter) {
+    return this.store.writeControlTx((db, _emit, now) => supersedeApprovalsTx(db, filter, now()));
+  }
+  supersedeApprovals(filter) {
+    return this.supersede(filter);
+  }
+  /** Invariant A4 startup recovery: orphan `executing` rows -> terminal `'uncertain'` + persisted E-Stop latch. */
+  recoverOrphanExecutions(nowMs) {
+    return this.store.writeControlTx((db, _emit, now) => {
+      const ts = nowMs ?? now();
+      const orphanRows = db.prepare("SELECT * FROM approvals WHERE state = 'executing' ORDER BY id ASC;").all();
+      if (orphanRows.length === 0) return [];
+      const recovered = [];
+      const updateStmt = db.prepare(
+        `UPDATE approvals
+         SET state = 'uncertain', executed_at_ms = COALESCE(executed_at_ms, ?),
+             execution_error = COALESCE(execution_error, 'Recovered orphan executing approval on startup')
+         WHERE id = ? AND state = 'executing';`
+      );
+      const selectStmt = db.prepare("SELECT * FROM approvals WHERE id = ?;");
+      for (const row of orphanRows) {
+        const id = Number(row.id);
+        if (Number(updateStmt.run(ts, id).changes ?? 0) === 1) {
+          const updated = decodeApprovalRow(selectStmt.get(id));
+          recovered.push(updated);
+          upsertEstopLatchTx(db, {
+            scope: { tenantId: updated.tenantId, nodeId: updated.nodeId },
+            reason: `orphan_executing_recovered:${updated.id}`,
+            latchedBy: "system:startup-recovery",
+            nowMs: ts
+          });
+        }
+      }
+      return recovered;
+    });
+  }
+  recoverExecutingApprovals(nowMs) {
+    return this.recoverOrphanExecutions(nowMs);
+  }
+};
+var SqliteEstopStore = class {
+  constructor(store) {
+    this.store = store;
+  }
+  latch(input) {
+    return this.store.writeControlTx(
+      (db, _emit, now) => upsertEstopLatchTx(db, {
+        scope: input.scope,
+        reason: input.reason,
+        latchedBy: input.latchedBy,
+        nowMs: input.nowMs ?? now()
+      })
+    );
+  }
+  reset(input) {
+    const resetBy = assertNonEmptyString(input.resetBy, "estop.resetBy");
+    const { scopeKey } = resolveEstopScope(input.scope);
+    return this.store.writeControlTx((db, _emit, now) => {
+      const ts = input.nowMs ?? now();
+      const res = db.prepare("UPDATE estop_latches SET latched = 0, reset_by = ?, reset_at_ms = ? WHERE scope_key = ? AND latched = 1;").run(resetBy, ts, scopeKey);
+      if (Number(res.changes ?? 0) !== 1) return null;
+      return decodeEstopRow(db.prepare("SELECT * FROM estop_latches WHERE scope_key = ?;").get(scopeKey));
+    });
+  }
+  isLatched(scope) {
+    const keys = ["global"];
+    const tenantId = scope?.tenantId?.trim() || "default";
+    if (scope?.tenantId?.trim() || scope?.nodeId?.trim()) keys.push(`tenant:${tenantId}`);
+    if (scope?.nodeId?.trim()) keys.push(`node:${tenantId}:${scope.nodeId.trim()}`);
+    const placeholders = keys.map(() => "?").join(", ");
+    return this.store.readControl(
+      (db) => Boolean(
+        db.prepare(`SELECT 1 AS hit FROM estop_latches WHERE latched = 1 AND scope_key IN (${placeholders}) LIMIT 1;`).get(...keys)
+      )
+    );
+  }
+  listActiveLatches(tenantId) {
+    return this.store.readControl((db) => {
+      const rows = tenantId?.trim() ? db.prepare(
+        `SELECT * FROM estop_latches
+               WHERE latched = 1 AND (scope_key = 'global' OR tenant_id = ?)
+               ORDER BY latched_at_ms DESC, scope_key ASC;`
+      ).all(tenantId.trim()) : db.prepare("SELECT * FROM estop_latches WHERE latched = 1 ORDER BY latched_at_ms DESC, scope_key ASC;").all();
+      return rows.map(decodeEstopRow);
+    });
+  }
+};
+function createApprovalLedger(store) {
+  return new SqliteApprovalLedger(store);
+}
+function createEstopStore(store) {
+  return new SqliteEstopStore(store);
+}
+
 // src/store.ts
-import { randomUUID as randomUUID6 } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 
-// src/schema.ts
-import { mkdirSync as mkdirSync7 } from "node:fs";
-import { homedir as homedir5 } from "node:os";
-import { dirname as dirname2, join as join9, resolve as resolve7 } from "node:path";
-var CURRENT_SCHEMA_VERSION = 4;
-function resolveDefaultDbPath(dshHome) {
-  const baseHome = dshHome?.trim() || process.env.DSH_HOME?.trim() || join9(homedir5(), ".dsh");
-  return resolve7(baseHome, "task-board", "board.sqlite");
-}
-function ensureParentDir(dbPath) {
-  if (dbPath === ":memory:") return;
-  mkdirSync7(dirname2(dbPath), { recursive: true });
-}
-var MIGRATION_V1_SQL = `
-CREATE TABLE IF NOT EXISTS schema_migrations (
-  version INTEGER PRIMARY KEY,
-  applied_at INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS harness_nodes (
-  id TEXT PRIMARY KEY,
-  display_name TEXT NOT NULL,
-  kind TEXT NOT NULL,
-  conn_state TEXT NOT NULL,
-  load_state TEXT NOT NULL DEFAULT 'idle',
-  declared_capabilities_json TEXT NOT NULL DEFAULT '[]',
-  verified_capabilities_json TEXT NOT NULL DEFAULT '[]',
-  max_concurrency INTEGER NOT NULL DEFAULT 1,
-  error_reason TEXT,
-  last_heartbeat_at INTEGER,
-  created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS projects (
-  id TEXT PRIMARY KEY,
-  name TEXT NOT NULL,
-  root_path TEXT NOT NULL UNIQUE,
-  is_git_repo INTEGER NOT NULL DEFAULT 1,
-  default_branch TEXT,
-  status TEXT NOT NULL DEFAULT 'active',
-  created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS tasks (
-  id TEXT PRIMARY KEY,
-  project_id TEXT NOT NULL,
-  title TEXT NOT NULL,
-  summary TEXT NOT NULL DEFAULT '',
-  stage TEXT NOT NULL DEFAULT 'confirm',
-  spec_version INTEGER NOT NULL DEFAULT 0,
-  locked_spec_text TEXT,
-  locked_spec_hash TEXT,
-  paused INTEGER NOT NULL DEFAULT 0,
-  paused_at INTEGER,
-  stopped_reason TEXT,
-  stopped_node_id TEXT,
-  claimed_by_node_id TEXT,
-  assigned_node_id TEXT,
-  reviewer_node_id TEXT,
-  device_test_target TEXT NOT NULL DEFAULT 'both',
-  must_preserve_item_ids_json TEXT NOT NULL DEFAULT '[]',
-  acceptance_items_json TEXT NOT NULL DEFAULT '[]',
-  rework_count INTEGER NOT NULL DEFAULT 0,
-  same_root_cause_streak INTEGER NOT NULL DEFAULT 0,
-  last_failure_fingerprint TEXT,
-  created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL,
-  FOREIGN KEY (project_id) REFERENCES projects(id)
-);
-
-CREATE INDEX IF NOT EXISTS idx_tasks_project_stage ON tasks(project_id, stage);
-CREATE INDEX IF NOT EXISTS idx_tasks_updated_at ON tasks(updated_at DESC);
-
-CREATE TABLE IF NOT EXISTS task_messages (
-  id TEXT PRIMARY KEY,
-  task_id TEXT NOT NULL,
-  spec_version INTEGER NOT NULL,
-  sender_kind TEXT NOT NULL,
-  sender_id TEXT NOT NULL,
-  sender_session_id TEXT,
-  target_recipients_json TEXT NOT NULL DEFAULT '[]',
-  reply_to_message_id TEXT,
-  content TEXT NOT NULL,
-  attachments_json TEXT NOT NULL DEFAULT '[]',
-  created_at INTEGER NOT NULL,
-  FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
-);
-
-CREATE INDEX IF NOT EXISTS idx_task_messages_task_created ON task_messages(task_id, created_at ASC);
-
-CREATE TABLE IF NOT EXISTS task_runs (
-  id TEXT PRIMARY KEY,
-  task_id TEXT NOT NULL,
-  spec_version INTEGER NOT NULL,
-  role TEXT NOT NULL,
-  node_id TEXT NOT NULL,
-  session_id TEXT NOT NULL,
-  status TEXT NOT NULL,
-  summary TEXT,
-  artifact_hash TEXT,
-  created_at INTEGER NOT NULL,
-  finished_at INTEGER,
-  FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
-);
-
-CREATE INDEX IF NOT EXISTS idx_task_runs_task_spec ON task_runs(task_id, spec_version);
-
-CREATE TABLE IF NOT EXISTS preview_registrations (
-  id TEXT PRIMARY KEY,
-  task_id TEXT NOT NULL,
-  kind TEXT NOT NULL,
-  cap_token_hash TEXT NOT NULL,
-  port INTEGER,
-  pid INTEGER,
-  process_started_at INTEGER,
-  round INTEGER NOT NULL DEFAULT 1,
-  artifact_hash TEXT,
-  status TEXT NOT NULL DEFAULT 'active',
-  last_accessed_at INTEGER NOT NULL,
-  created_at INTEGER NOT NULL,
-  FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
-);
-
-CREATE INDEX IF NOT EXISTS idx_previews_task_status ON preview_registrations(task_id, status);
-
-CREATE TABLE IF NOT EXISTS memory_outbox (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  task_id TEXT NOT NULL,
-  spec_version INTEGER NOT NULL,
-  kind TEXT NOT NULL,
-  payload_json TEXT NOT NULL,
-  status TEXT NOT NULL DEFAULT 'pending',
-  attempts INTEGER NOT NULL DEFAULT 0,
-  created_at INTEGER NOT NULL,
-  sent_at INTEGER,
-  FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
-);
-
-CREATE INDEX IF NOT EXISTS idx_memory_outbox_status ON memory_outbox(status, id ASC);
-
-CREATE TABLE IF NOT EXISTS board_events (
-  event_id INTEGER PRIMARY KEY AUTOINCREMENT,
-  type TEXT NOT NULL,
-  project_id TEXT,
-  task_id TEXT,
-  spec_version INTEGER,
-  payload_json TEXT NOT NULL,
-  created_at INTEGER NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_board_events_task ON board_events(task_id, event_id ASC);
-CREATE INDEX IF NOT EXISTS idx_board_events_project ON board_events(project_id, event_id ASC);
-`;
-var MIGRATION_V2_SUBSTEPS_SQL = `
-CREATE TABLE IF NOT EXISTS task_substeps (
-  id TEXT PRIMARY KEY,
-  task_id TEXT NOT NULL,
-  parent_substep_id TEXT,
-  title TEXT NOT NULL,
-  mode TEXT NOT NULL,
-  kind TEXT NOT NULL,
-  allowed_paths_json TEXT NOT NULL DEFAULT '[]',
-  status TEXT NOT NULL DEFAULT 'pending',
-  worktree_path TEXT,
-  branch_name TEXT,
-  base_head_sha TEXT,
-  verified_at_head_sha TEXT,
-  stale INTEGER NOT NULL DEFAULT 0,
-  created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL,
-  FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
-);
-
-CREATE INDEX IF NOT EXISTS idx_task_substeps_task ON task_substeps(task_id, created_at ASC);
-`;
-function hasColumn(db, table, column) {
-  const rows = db.prepare(`PRAGMA table_info(${table});`).all();
-  return rows.some((r) => String(r.name) === column);
-}
-function addColumnIfMissing(db, table, column, ddl) {
-  if (!hasColumn(db, table, column)) {
-    db.exec(`ALTER TABLE ${table} ADD COLUMN ${ddl};`);
-  }
-}
-function applyMigrationV2(db) {
-  db.exec(MIGRATION_V2_SUBSTEPS_SQL);
-  addColumnIfMissing(db, "tasks", "fingerprint_history_json", "fingerprint_history_json TEXT NOT NULL DEFAULT '[]'");
-  addColumnIfMissing(db, "tasks", "circuit_breaker_reason", "circuit_breaker_reason TEXT");
-  addColumnIfMissing(db, "tasks", "stopped_head_sha", "stopped_head_sha TEXT");
-  addColumnIfMissing(db, "memory_outbox", "last_error", "last_error TEXT");
-  addColumnIfMissing(db, "memory_outbox", "next_retry_at", "next_retry_at INTEGER");
-  addColumnIfMissing(db, "memory_outbox", "archive_ref", "archive_ref TEXT");
-}
-var MIGRATION_V3_SLICE3_SQL = `
-CREATE TABLE IF NOT EXISTS pending_cleanups (
-  id TEXT PRIMARY KEY,
-  task_id TEXT NOT NULL,
-  project_id TEXT NOT NULL,
-  project_root TEXT NOT NULL,
-  worktree_path TEXT NOT NULL,
-  reason TEXT NOT NULL,
-  attempts INTEGER NOT NULL DEFAULT 0,
-  last_error TEXT,
-  created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_pending_cleanups_task ON pending_cleanups(task_id, updated_at ASC);
-
-CREATE TABLE IF NOT EXISTS repo_merge_locks (
-  repo_key TEXT PRIMARY KEY,
-  task_id TEXT NOT NULL,
-  holder_id TEXT NOT NULL,
-  acquired_at INTEGER NOT NULL
-);
-`;
-function applyMigrationV3(db) {
-  addColumnIfMissing(db, "preview_registrations", "spec_version", "spec_version INTEGER NOT NULL DEFAULT 0");
-  addColumnIfMissing(db, "preview_registrations", "worktree_path", "worktree_path TEXT");
-  addColumnIfMissing(db, "preview_registrations", "static_dir", "static_dir TEXT");
-  addColumnIfMissing(db, "preview_registrations", "doc_root", "doc_root TEXT");
-  addColumnIfMissing(db, "preview_registrations", "shadow_dsh_home", "shadow_dsh_home TEXT");
-  addColumnIfMissing(db, "preview_registrations", "runner_schema_json", "runner_schema_json TEXT");
-  addColumnIfMissing(
-    db,
-    "preview_registrations",
-    "device_test_target",
-    "device_test_target TEXT NOT NULL DEFAULT 'both'"
-  );
-  addColumnIfMissing(db, "preview_registrations", "metadata_json", "metadata_json TEXT NOT NULL DEFAULT '{}'");
-  addColumnIfMissing(db, "preview_registrations", "stopped_at", "stopped_at INTEGER");
-  db.exec(MIGRATION_V3_SLICE3_SQL);
-}
-var MIGRATION_V4_WORKTREES_SQL = `
-CREATE TABLE IF NOT EXISTS task_worktrees (
-  task_id TEXT PRIMARY KEY,
-  project_id TEXT NOT NULL,
-  worktree_path TEXT NOT NULL,
-  branch_name TEXT NOT NULL,
-  base_head_sha TEXT NOT NULL,
-  last_artifact_hash TEXT,
-  created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL,
-  FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
-);
-`;
-function applyMigrationV4(db) {
-  db.exec(MIGRATION_V4_WORKTREES_SQL);
-}
-function initializeDatabase(db, isMemory) {
-  db.exec("PRAGMA foreign_keys = ON;");
-  db.exec("PRAGMA busy_timeout = 5000;");
-  let journalMode = "memory";
-  if (!isMemory) {
-    const row = db.prepare("PRAGMA journal_mode = WAL;").get();
-    journalMode = String(row?.journal_mode ?? "unknown").toLowerCase();
-    db.exec("PRAGMA synchronous = NORMAL;");
-  }
-  db.exec(MIGRATION_V1_SQL);
-  const v1Existing = db.prepare("SELECT version FROM schema_migrations WHERE version = ?;").get(1);
-  if (!v1Existing) {
-    db.prepare("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?);").run(
-      1,
-      Date.now()
-    );
-  }
-  applyMigrationV2(db);
-  const v2Existing = db.prepare("SELECT version FROM schema_migrations WHERE version = ?;").get(2);
-  if (!v2Existing) {
-    db.prepare("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?);").run(
-      2,
-      Date.now()
-    );
-  }
-  applyMigrationV3(db);
-  const v3Existing = db.prepare("SELECT version FROM schema_migrations WHERE version = ?;").get(3);
-  if (!v3Existing) {
-    db.prepare("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?);").run(
-      3,
-      Date.now()
-    );
-  }
-  applyMigrationV4(db);
-  const v4Existing = db.prepare("SELECT version FROM schema_migrations WHERE version = ?;").get(CURRENT_SCHEMA_VERSION);
-  if (!v4Existing) {
-    db.prepare("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?);").run(
-      CURRENT_SCHEMA_VERSION,
-      Date.now()
-    );
-  }
-  return { journalMode };
-}
-
 // src/store-aux.ts
-import { randomUUID as randomUUID5 } from "node:crypto";
+import { randomUUID as randomUUID9 } from "node:crypto";
 function requireRunRow(db, id) {
   const row = db.prepare("SELECT * FROM task_runs WHERE id = ?;").get(id);
   if (!row) {
@@ -7216,7 +12308,7 @@ function registerRunTx(deps, emit, input) {
   }
   const nodeId = assertNonEmptyString(input.nodeId, "nodeId");
   const sessionId = assertNonEmptyString(input.sessionId, "sessionId");
-  const id = input.id?.trim() || `run_${randomUUID5().slice(0, 8)}`;
+  const id = input.id?.trim() || `run_${randomUUID9().slice(0, 8)}`;
   const task = deps.requireTask(input.taskId);
   assertSpecVersionFence(task, input.specVersion);
   if (input.role === "review") {
@@ -7304,9 +12396,16 @@ function completeRunTx(deps, emit, input) {
   return { accepted: true, run: completed };
 }
 function appendMessageTx(deps, emit, input) {
+  if (!isTaskMessageSenderKind(input.senderKind)) {
+    throw new BoardDomainError(
+      "INVALID_INPUT",
+      `Invalid senderKind "${String(input.senderKind)}". Allowed values: ${TASK_MESSAGE_SENDER_KINDS.join(", ")}`,
+      400
+    );
+  }
   const content = assertNonEmptyString(input.content, "message.content");
   const senderId = assertNonEmptyString(input.senderId, "message.senderId");
-  const id = input.id?.trim() || `msg_${randomUUID5().slice(0, 8)}`;
+  const id = input.id?.trim() || `msg_${randomUUID9().slice(0, 8)}`;
   const task = deps.requireTask(input.taskId);
   const ts = deps.nowFn();
   deps.db.prepare(
@@ -7341,7 +12440,7 @@ function appendMessageTx(deps, emit, input) {
 }
 function registerPreviewTx(deps, emit, input) {
   const capTokenHash = assertNonEmptyString(input.capTokenHash, "capTokenHash");
-  const id = input.id?.trim() || `prev_${randomUUID5().slice(0, 8)}`;
+  const id = input.id?.trim() || `prev_${randomUUID9().slice(0, 8)}`;
   const task = deps.requireTask(input.taskId);
   const ts = deps.nowFn();
   deps.db.prepare(
@@ -7375,11 +12474,45 @@ function registerPreviewTx(deps, emit, input) {
 }
 function enqueueOutboxRow(db, taskId, specVersion, kind, payload, createdAt) {
   const res = db.prepare(
-    `INSERT INTO memory_outbox (task_id, spec_version, kind, payload_json, status, attempts, created_at)
-       VALUES (?, ?, ?, ?, 'pending', 0, ?);`
+    `INSERT INTO memory_outbox (task_id, spec_version, kind, payload_json, status, attempts, next_retry_at, created_at)
+       VALUES (?, ?, ?, ?, 'pending', 0, 0, ?);`
   ).run(taskId, specVersion, kind, JSON.stringify(payload), createdAt);
   const row = db.prepare("SELECT * FROM memory_outbox WHERE id = ?;").get(Number(res.lastInsertRowid));
   return decodeOutboxRow(row);
+}
+function pruneBoardEventsTx(db, nowFn, retentionMs, maxRows) {
+  const safeRetention = Math.max(0, Math.floor(retentionMs));
+  const safeMaxRows = Math.max(1, Math.floor(maxRows));
+  const cutoffTs = nowFn() - safeRetention;
+  let deletedCount = 0;
+  if (safeRetention > 0) {
+    const expired = db.prepare(
+      `DELETE FROM board_events
+         WHERE event_id IN (
+           SELECT event_id FROM board_events
+           WHERE created_at < ?
+           ORDER BY created_at ASC, event_id ASC
+           LIMIT 5000
+         );`
+    ).run(cutoffTs);
+    deletedCount += Number(expired.changes ?? 0);
+  }
+  const totalRow = db.prepare("SELECT COUNT(*) AS cnt FROM board_events;").get();
+  const total = Number(totalRow?.cnt ?? 0);
+  if (total > safeMaxRows) {
+    const excess = total - safeMaxRows;
+    const trimmed = db.prepare(
+      `DELETE FROM board_events
+         WHERE event_id IN (
+           SELECT event_id FROM board_events
+           ORDER BY created_at ASC, event_id ASC
+           LIMIT ?
+         );`
+    ).run(excess);
+    deletedCount += Number(trimmed.changes ?? 0);
+  }
+  const minRow = db.prepare("SELECT COALESCE(MIN(event_id), 0) AS min_id FROM board_events;").get();
+  return { deletedCount, minRetainedEventId: Number(minRow?.min_id ?? 0) };
 }
 function queryEventsAfter(db, afterEventId, options = {}) {
   const cursor = Number.isFinite(afterEventId) && afterEventId >= 0 ? Math.floor(afterEventId) : 0;
@@ -7398,9 +12531,26 @@ function queryEventsAfter(db, afterEventId, options = {}) {
   const rows = db.prepare(`SELECT * FROM board_events WHERE ${clauses.join(" AND ")} ORDER BY event_id ASC LIMIT ?;`).all(...params);
   return rows.map(decodeEventRow);
 }
+function arraysEqual(a, b) {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+function hasNodeSemanticDiff(prev, next) {
+  return prev.displayName !== next.displayName || prev.kind !== next.kind || prev.connState !== next.connState || prev.loadState !== next.loadState || prev.maxConcurrency !== next.maxConcurrency || prev.errorReason !== next.errorReason || !arraysEqual(prev.declaredCapabilities, next.declaredCapabilities) || !arraysEqual(prev.verifiedCapabilities, next.verifiedCapabilities);
+}
 function upsertNodeTx(db, nowFn, emit, input) {
   const id = assertNonEmptyString(input.id, "node.id");
   const displayName = assertNonEmptyString(input.displayName, "node.displayName");
+  if (!isHarnessNodeKind(input.kind)) {
+    throw new BoardDomainError(
+      "INVALID_INPUT",
+      `Invalid node.kind "${String(input.kind)}". Allowed values: ${HARNESS_NODE_KINDS.join(", ")}`,
+      400
+    );
+  }
   if (!NODE_CONN_STATES.includes(input.connState)) {
     throw new BoardDomainError("INVALID_INPUT", `Invalid connState "${String(input.connState)}"`, 400);
   }
@@ -7449,13 +12599,15 @@ function upsertNodeTx(db, nowFn, emit, input) {
     throw new BoardDomainError("NOT_FOUND", `Harness node "${id}" not found`, 404);
   }
   const updated = decodeNodeRow(updatedRow);
-  emit({ type: "node.upserted", payload: { node: updated } });
+  if (!existing || hasNodeSemanticDiff(existing, updated)) {
+    emit({ type: "node.upserted", payload: { node: updated } });
+  }
   return updated;
 }
 function createProjectTx(db, nowFn, emit, input) {
   const name2 = assertNonEmptyString(input.name, "project.name");
   const rootPath = assertNonEmptyString(input.rootPath, "project.rootPath");
-  const id = input.id?.trim() || `proj_${randomUUID5().slice(0, 8)}`;
+  const id = input.id?.trim() || `proj_${randomUUID9().slice(0, 8)}`;
   const ts = nowFn();
   try {
     db.prepare(
@@ -7510,6 +12662,7 @@ function removeProjectTx(db, nowFn, emit, projectId, options = {}) {
        SET status = 'failed', summary = COALESCE(summary, 'Project removed'), finished_at = ?
        WHERE task_id = ? AND status = 'running';`
     ).run(ts, active.id);
+    supersedeApprovalsTx(db, { taskId: active.id, reason: "project_removed", nowMs: ts });
     cancelledTaskIds.push(active.id);
     emit({
       type: "task.cancelled",
@@ -7533,29 +12686,440 @@ function removeProjectTx(db, nowFn, emit, projectId, options = {}) {
   return { project: archived, cancelledTaskIds };
 }
 
+// src/store-tasks.ts
+import { randomUUID as randomUUID10 } from "node:crypto";
+function createTaskTx(deps, emit, input) {
+  const projectId = assertNonEmptyString(input.projectId, "task.projectId");
+  const title = assertNonEmptyString(input.title, "task.title");
+  const id = input.id?.trim() || `task_${randomUUID10().slice(0, 8)}`;
+  const project = deps.requireProject(projectId);
+  if (project.status !== "active") {
+    throw new BoardDomainError("CONFLICT", `Project "${projectId}" is archived`, 409);
+  }
+  const ts = deps.nowFn();
+  deps.stmt(
+    `INSERT INTO tasks (
+        id, project_id, title, summary, stage, spec_version,
+        assigned_node_id, reviewer_node_id, device_test_target,
+        acceptance_items_json, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, 'confirm', 0, ?, ?, ?, ?, ?, ?);`
+  ).run(
+    id,
+    projectId,
+    title,
+    (input.summary ?? "").trim(),
+    input.assignedNodeId ?? null,
+    input.reviewerNodeId ?? null,
+    input.deviceTestTarget ?? "both",
+    JSON.stringify(input.acceptanceItems ?? []),
+    ts,
+    ts
+  );
+  deps.touchProject(projectId, ts);
+  const created = deps.requireTask(id);
+  emit({
+    type: "task.created",
+    projectId,
+    taskId: created.id,
+    specVersion: created.specVersion,
+    payload: { task: created }
+  });
+  return created;
+}
+function lockSpecTx(deps, emit, input) {
+  const specText = assertNonEmptyString(input.specText, "specText");
+  const task = deps.requireTask(input.taskId);
+  if (!isTaskActive(task.stage)) {
+    throw new BoardDomainError("CONFLICT", `Cannot lock spec on terminal task "${task.id}"`, 409);
+  }
+  if (input.expectedSpecVersion !== void 0) {
+    assertSpecVersionFence(task, input.expectedSpecVersion);
+  }
+  const nextVersion = Math.max(1, task.specVersion + 1);
+  const specHash = normalizeTextHash(specText);
+  const nextStage = input.autoQueue && task.stage === "confirm" ? "queued" : task.stage;
+  const nextItems = input.acceptanceItems ?? task.acceptanceItems;
+  const ts = deps.nowFn();
+  deps.stmt(
+    `UPDATE task_runs
+       SET status = 'rejected_stale_spec', finished_at = ?
+       WHERE task_id = ? AND spec_version < ? AND status = 'running';`
+  ).run(ts, task.id, nextVersion);
+  supersedeApprovalsTx(deps.db, { taskId: task.id, reason: "task_spec_locked", nowMs: ts });
+  deps.stmt(
+    `UPDATE tasks
+       SET spec_version = ?, locked_spec_text = ?, locked_spec_hash = ?,
+           stage = ?, acceptance_items_json = ?, updated_at = ?
+       WHERE id = ?;`
+  ).run(nextVersion, specText, specHash, nextStage, JSON.stringify(nextItems), ts, task.id);
+  deps.touchProject(task.projectId, ts);
+  const updated = deps.requireTask(task.id);
+  const outbox = enqueueOutboxRow(
+    deps.db,
+    task.id,
+    nextVersion,
+    "locked_spec",
+    {
+      taskId: task.id,
+      projectId: task.projectId,
+      specVersion: nextVersion,
+      specHash,
+      specText,
+      acceptanceItems: nextItems
+    },
+    ts
+  );
+  emit({
+    type: "task.spec_locked",
+    projectId: updated.projectId,
+    taskId: updated.id,
+    specVersion: nextVersion,
+    payload: {
+      previousSpecVersion: task.specVersion,
+      specVersion: nextVersion,
+      specHash,
+      stage: updated.stage,
+      outboxId: outbox.id,
+      task: updated
+    }
+  });
+  emit({
+    type: "outbox.enqueued",
+    projectId: updated.projectId,
+    taskId: updated.id,
+    specVersion: nextVersion,
+    payload: { outboxId: outbox.id, kind: outbox.kind }
+  });
+  return { task: updated, outbox };
+}
+function bumpSpecVersionTx(deps, emit, input) {
+  const reason = assertNonEmptyString(input.reason, "reason");
+  const task = deps.requireTask(input.taskId);
+  if (!isTaskActive(task.stage)) {
+    throw new BoardDomainError("CONFLICT", `Cannot bump spec on terminal task "${task.id}"`, 409);
+  }
+  const nextVersion = task.specVersion + 1;
+  const ts = deps.nowFn();
+  const runningRows = deps.stmt(
+    `SELECT id FROM task_runs WHERE task_id = ? AND spec_version < ? AND status = 'running';`
+  ).all(task.id, nextVersion);
+  const fencedRunIds = runningRows.map((r) => String(r.id));
+  if (fencedRunIds.length > 0) {
+    deps.stmt(
+      `UPDATE task_runs
+         SET status = 'rejected_stale_spec', finished_at = ?
+         WHERE task_id = ? AND spec_version < ? AND status = 'running';`
+    ).run(ts, task.id, nextVersion);
+  }
+  supersedeApprovalsTx(deps.db, { taskId: task.id, reason: `task_spec_bumped:${reason}`, nowMs: ts });
+  const nextSpecText = input.newSpecText !== void 0 ? input.newSpecText : task.lockedSpecText;
+  const nextSpecHash = input.newSpecText !== void 0 ? normalizeTextHash(input.newSpecText) : task.lockedSpecHash;
+  const nextStage = input.returnToConfirm ? "confirm" : task.stage;
+  deps.stmt(
+    `UPDATE tasks
+       SET spec_version = ?, locked_spec_text = ?, locked_spec_hash = ?,
+           stage = ?, paused = 0, paused_at = NULL, claimed_by_node_id = ?,
+           stopped_reason = ?, stopped_node_id = ?, circuit_breaker_reason = ?, updated_at = ?
+       WHERE id = ?;`
+  ).run(
+    nextVersion,
+    nextSpecText,
+    nextSpecHash,
+    nextStage,
+    nextStage === "confirm" ? null : task.claimedByNodeId,
+    nextStage === "confirm" ? null : task.stoppedReason,
+    nextStage === "confirm" ? null : task.stoppedNodeId,
+    nextStage === "confirm" ? null : task.circuitBreakerReason,
+    ts,
+    task.id
+  );
+  deps.touchProject(task.projectId, ts);
+  const updated = deps.requireTask(task.id);
+  emit({
+    type: "task.spec_bumped",
+    projectId: updated.projectId,
+    taskId: updated.id,
+    specVersion: nextVersion,
+    payload: {
+      previousSpecVersion: task.specVersion,
+      specVersion: nextVersion,
+      reason,
+      fencedRunIds,
+      stage: updated.stage,
+      task: updated
+    }
+  });
+  return { task: updated, fencedRunIds };
+}
+function claimTaskTx(deps, emit, input) {
+  const nodeId = assertNonEmptyString(input.nodeId, "nodeId");
+  const task = deps.requireTask(input.taskId);
+  assertSpecVersionFence(task, input.expectedSpecVersion);
+  if (task.stage !== "queued" && task.stage !== "developing") {
+    throw new BoardDomainError(
+      "INVALID_STAGE_TRANSITION",
+      `Cannot claim task "${task.id}" in stage "${task.stage}"`,
+      409
+    );
+  }
+  if (task.stoppedReason) {
+    throw new BoardDomainError(
+      "TASK_STOPPED_OFFLINE",
+      `Task "${task.id}" is stopped offline (${task.stoppedReason})`,
+      409
+    );
+  }
+  if (task.stage === "developing" && task.claimedByNodeId && task.claimedByNodeId !== nodeId) {
+    throw new BoardDomainError(
+      "CONFLICT",
+      `Task "${task.id}" is already claimed by node "${task.claimedByNodeId}"`,
+      409,
+      { taskId: task.id, claimedByNodeId: task.claimedByNodeId, requestedNodeId: nodeId }
+    );
+  }
+  const ts = deps.nowFn();
+  const res = deps.stmt(
+    `UPDATE tasks
+       SET stage = 'developing', claimed_by_node_id = ?, assigned_node_id = ?, updated_at = ?
+       WHERE id = ? AND spec_version = ? AND stopped_reason IS NULL
+         AND (stage = 'queued' OR (stage = 'developing' AND (claimed_by_node_id IS NULL OR claimed_by_node_id = ?)));`
+  ).run(nodeId, nodeId, ts, task.id, input.expectedSpecVersion, nodeId);
+  if (Number(res.changes ?? 0) !== 1) {
+    throw new BoardDomainError(
+      "CONFLICT",
+      `Atomic claim CAS failed for task "${task.id}"`,
+      409,
+      { taskId: task.id, nodeId }
+    );
+  }
+  deps.touchProject(task.projectId, ts);
+  const updated = deps.requireTask(task.id);
+  emit({
+    type: "task.claimed",
+    projectId: updated.projectId,
+    taskId: updated.id,
+    specVersion: updated.specVersion,
+    payload: { nodeId, fromStage: task.stage, toStage: updated.stage, task: updated }
+  });
+  return updated;
+}
+function transitionStageTx(deps, emit, input) {
+  const task = deps.requireTask(input.taskId);
+  if (input.expectedSpecVersion !== void 0) {
+    assertSpecVersionFence(task, input.expectedSpecVersion);
+  }
+  assertLegalStageTransition(task, input.toStage);
+  if (input.toStage === "verifying" || input.toStage === "done") {
+    const substepRows = deps.stmt("SELECT * FROM task_substeps WHERE task_id = ? ORDER BY created_at ASC, id ASC;").all(task.id);
+    assertSubstepsJoinBarrier(task.id, input.toStage, substepRows.map(decodeSubstepRow));
+  }
+  const ts = deps.nowFn();
+  const clearClaim = input.toStage === "confirm" || input.toStage === "queued" || input.toStage === "done" || input.toStage === "cancelled";
+  const resetConfirm = input.toStage === "confirm";
+  deps.stmt(
+    `UPDATE tasks
+       SET stage = ?, paused = 0, paused_at = NULL, claimed_by_node_id = ?,
+           stopped_reason = ?, stopped_node_id = ?, circuit_breaker_reason = ?, updated_at = ?
+       WHERE id = ?;`
+  ).run(
+    input.toStage,
+    clearClaim ? null : task.claimedByNodeId,
+    resetConfirm ? null : task.stoppedReason,
+    resetConfirm ? null : task.stoppedNodeId,
+    resetConfirm ? null : task.circuitBreakerReason,
+    ts,
+    task.id
+  );
+  deps.touchProject(task.projectId, ts);
+  const updated = deps.requireTask(task.id);
+  emit({
+    type: "task.stage_changed",
+    projectId: updated.projectId,
+    taskId: updated.id,
+    specVersion: updated.specVersion,
+    payload: {
+      fromStage: task.stage,
+      toStage: updated.stage,
+      reason: input.reason ?? null,
+      task: updated
+    }
+  });
+  return updated;
+}
+function pauseTaskTx(deps, emit, taskId, reason) {
+  const task = deps.requireTask(taskId);
+  assertCanPause(task);
+  const ts = deps.nowFn();
+  deps.stmt("UPDATE tasks SET paused = 1, paused_at = ?, updated_at = ? WHERE id = ?;").run(ts, ts, task.id);
+  supersedeApprovalsTx(deps.db, {
+    taskId: task.id,
+    reason: reason ? `task_paused:${reason}` : "task_paused",
+    nowMs: ts
+  });
+  deps.touchProject(task.projectId, ts);
+  const updated = deps.requireTask(task.id);
+  emit({
+    type: "task.paused",
+    projectId: updated.projectId,
+    taskId: updated.id,
+    specVersion: updated.specVersion,
+    payload: { stage: updated.stage, reason: reason ?? null, task: updated }
+  });
+  return updated;
+}
+function resumeTaskTx(deps, emit, taskId) {
+  const task = deps.requireTask(taskId);
+  assertCanResume(task);
+  const ts = deps.nowFn();
+  deps.stmt("UPDATE tasks SET paused = 0, paused_at = NULL, updated_at = ? WHERE id = ?;").run(ts, task.id);
+  deps.touchProject(task.projectId, ts);
+  const updated = deps.requireTask(task.id);
+  emit({
+    type: "task.resumed",
+    projectId: updated.projectId,
+    taskId: updated.id,
+    specVersion: updated.specVersion,
+    payload: { stage: updated.stage, task: updated }
+  });
+  return updated;
+}
+function markStoppedOfflineTx(deps, emit, taskId, nodeId, reason) {
+  const cleanNode = assertNonEmptyString(nodeId, "nodeId");
+  const cleanReason = assertNonEmptyString(reason, "reason");
+  const task = deps.requireTask(taskId);
+  if (!isTaskActive(task.stage)) {
+    throw new BoardDomainError("CONFLICT", `Task "${taskId}" is already terminal`, 409);
+  }
+  const ts = deps.nowFn();
+  deps.stmt("UPDATE tasks SET stopped_reason = ?, stopped_node_id = ?, updated_at = ? WHERE id = ?;").run(cleanReason, cleanNode, ts, task.id);
+  deps.touchProject(task.projectId, ts);
+  const updated = deps.requireTask(task.id);
+  emit({
+    type: "task.stopped_offline",
+    projectId: updated.projectId,
+    taskId: updated.id,
+    specVersion: updated.specVersion,
+    payload: { nodeId: cleanNode, reason: cleanReason, stage: updated.stage, task: updated }
+  });
+  return updated;
+}
+function reassignStoppedTaskTx(deps, emit, taskId, newNodeId) {
+  const cleanNode = assertNonEmptyString(newNodeId, "newNodeId");
+  const task = deps.requireTask(taskId);
+  if (!task.stoppedReason) {
+    throw new BoardDomainError("CONFLICT", `Task "${taskId}" is not stopped offline`, 409);
+  }
+  const ts = deps.nowFn();
+  if (task.stage === "verifying") {
+    deps.stmt(
+      "UPDATE tasks SET stopped_reason = NULL, stopped_node_id = NULL, reviewer_node_id = ?, updated_at = ? WHERE id = ?;"
+    ).run(cleanNode, ts, task.id);
+  } else {
+    deps.stmt(
+      "UPDATE tasks SET stopped_reason = NULL, stopped_node_id = NULL, assigned_node_id = ?, claimed_by_node_id = ?, updated_at = ? WHERE id = ?;"
+    ).run(cleanNode, task.claimedByNodeId ? cleanNode : null, ts, task.id);
+  }
+  deps.touchProject(task.projectId, ts);
+  const updated = deps.requireTask(task.id);
+  emit({
+    type: "task.reassigned",
+    projectId: updated.projectId,
+    taskId: updated.id,
+    specVersion: updated.specVersion,
+    payload: { previousNodeId: task.stoppedNodeId, newNodeId: cleanNode, task: updated }
+  });
+  return updated;
+}
+function cancelTaskTx(deps, emit, taskId, reason) {
+  const task = deps.requireTask(taskId);
+  if (!isTaskActive(task.stage)) {
+    throw new BoardDomainError("CONFLICT", `Task "${taskId}" is already in "${task.stage}"`, 409);
+  }
+  const ts = deps.nowFn();
+  deps.stmt(
+    `UPDATE tasks SET stage = 'cancelled', paused = 0, paused_at = NULL,
+       stopped_reason = NULL, stopped_node_id = NULL, claimed_by_node_id = NULL, updated_at = ? WHERE id = ?;`
+  ).run(ts, task.id);
+  deps.stmt(
+    `UPDATE task_runs SET status = 'failed', summary = COALESCE(summary, 'Task cancelled'), finished_at = ? WHERE task_id = ? AND status = 'running';`
+  ).run(ts, task.id);
+  supersedeApprovalsTx(deps.db, {
+    taskId: task.id,
+    reason: reason ? `task_cancelled:${reason}` : "task_cancelled",
+    nowMs: ts
+  });
+  deps.touchProject(task.projectId, ts);
+  const updated = deps.requireTask(task.id);
+  emit({
+    type: "task.cancelled",
+    projectId: updated.projectId,
+    taskId: updated.id,
+    specVersion: updated.specVersion,
+    payload: { fromStage: task.stage, reason: reason ?? null, task: updated }
+  });
+  return updated;
+}
+
 // src/store.ts
+var HEALTH_METRICS_SQL = "SELECT (SELECT COUNT(*) FROM harness_nodes) AS nodes, (SELECT COUNT(*) FROM projects) AS projects, (SELECT COUNT(*) FROM tasks) AS tasks, (SELECT COALESCE(MAX(event_id), 0) FROM board_events) AS latest_event_id, (SELECT COUNT(*) FROM pending_cleanups) AS pending_cleanups, (SELECT COUNT(*) FROM memory_outbox WHERE status = 'pending') AS outbox_pending, (SELECT COUNT(*) FROM memory_outbox WHERE status = 'failed') AS outbox_failed, (SELECT COUNT(*) FROM memory_outbox WHERE status = 'sent') AS outbox_sent;";
 var TaskBoardStore = class {
   dbPath;
   journalMode;
+  schemaVersion;
+  lastMigrationBackupPath;
   db;
   nowFn;
+  stmts = /* @__PURE__ */ new Map();
   auxDeps;
+  taskDeps;
   onEvent;
   closed = false;
+  healthCountsDirty = true;
+  cachedHealth = null;
   constructor(options = {}) {
+    if (options !== void 0 && (typeof options !== "object" || options === null || Array.isArray(options))) {
+      throw new TypeError("TaskBoardStore options must be an object");
+    }
     this.dbPath = options.dbPath ?? resolveDefaultDbPath(options.dshHome);
     this.nowFn = options.now ?? (() => Date.now());
     this.onEvent = options.onEvent;
     ensureParentDir(this.dbPath);
     this.db = new DatabaseSync(this.dbPath);
-    const init = initializeDatabase(this.db, this.dbPath === ":memory:");
+    let init;
+    try {
+      init = initializeDatabase(this.db, this.dbPath === ":memory:", this.dbPath);
+    } catch (err) {
+      try {
+        this.db.close();
+      } catch {
+      }
+      throw err;
+    }
     this.journalMode = init.journalMode;
+    this.schemaVersion = init.schemaVersion || CURRENT_SCHEMA_VERSION;
+    this.lastMigrationBackupPath = init.backupPath;
     this.auxDeps = {
       db: this.db,
       nowFn: this.nowFn,
       requireTask: (id) => this.requireTaskInternal(id),
       touchTaskAndProject: (taskId, projectId, ts) => this.touchTaskAndProjectInternal(taskId, projectId, ts)
     };
+    this.taskDeps = {
+      db: this.db,
+      stmt: (sql) => this.stmt(sql),
+      nowFn: this.nowFn,
+      requireProject: (id) => this.requireProjectInternal(id),
+      requireTask: (id) => this.requireTaskInternal(id),
+      touchProject: (projectId, ts) => this.touchProjectInternal(projectId, ts)
+    };
+  }
+  stmt(sql) {
+    let cached = this.stmts.get(sql);
+    if (!cached) {
+      cached = this.db.prepare(sql);
+      this.stmts.set(sql, cached);
+    }
+    return cached;
   }
   setEventListener(listener) {
     this.onEvent = listener;
@@ -7563,6 +13127,11 @@ var TaskBoardStore = class {
   close() {
     if (this.closed) return;
     this.closed = true;
+    try {
+      this.db.exec("PRAGMA optimize;");
+    } catch {
+    }
+    this.stmts.clear();
     this.db.close();
   }
   assertOpen() {
@@ -7582,12 +13151,13 @@ var TaskBoardStore = class {
   runTransaction(fn) {
     this.assertOpen();
     const committedEvents = [];
+    const insertEventStmt = this.stmt(
+      `INSERT INTO board_events (type, project_id, task_id, spec_version, payload_json, created_at)
+       VALUES (?, ?, ?, ?, ?, ?);`
+    );
     const emit = (ev) => {
       const createdAt = this.nowFn();
-      const res = this.db.prepare(
-        `INSERT INTO board_events (type, project_id, task_id, spec_version, payload_json, created_at)
-           VALUES (?, ?, ?, ?, ?, ?);`
-      ).run(
+      const res = insertEventStmt.run(
         ev.type,
         ev.projectId ?? null,
         ev.taskId ?? null,
@@ -7619,6 +13189,7 @@ var TaskBoardStore = class {
       }
       throw err;
     }
+    this.healthCountsDirty = true;
     if (this.onEvent) {
       for (const ev of committedEvents) {
         this.onEvent(ev);
@@ -7626,7 +13197,36 @@ var TaskBoardStore = class {
     }
     return result;
   }
-  // ── Harness Nodes ──────────────────────────────────────────────────────────
+  getHealthMetrics() {
+    this.assertOpen();
+    if (!this.healthCountsDirty && this.cachedHealth) {
+      return { ...this.cachedHealth, outbox: { ...this.cachedHealth.outbox } };
+    }
+    const row = this.stmt(HEALTH_METRICS_SQL).get();
+    const snapshot = {
+      nodes: Number(row?.nodes ?? 0),
+      projects: Number(row?.projects ?? 0),
+      tasks: Number(row?.tasks ?? 0),
+      latestEventId: Number(row?.latest_event_id ?? 0),
+      pendingCleanups: Number(row?.pending_cleanups ?? 0),
+      outbox: {
+        pending: Number(row?.outbox_pending ?? 0),
+        failed: Number(row?.outbox_failed ?? 0),
+        sent: Number(row?.outbox_sent ?? 0)
+      }
+    };
+    this.cachedHealth = snapshot;
+    this.healthCountsDirty = false;
+    return { ...snapshot, outbox: { ...snapshot.outbox } };
+  }
+  pruneBoardEvents(retentionMs = 30 * 24 * 60 * 60 * 1e3, maxRows = 5e4) {
+    return this.runTransaction(() => pruneBoardEventsTx(this.db, this.nowFn, retentionMs, maxRows));
+  }
+  getMinRetainedEventId() {
+    this.assertOpen();
+    const row = this.stmt("SELECT COALESCE(MIN(event_id), 0) AS min_id FROM board_events;").get();
+    return Number(row?.min_id ?? 0);
+  }
   upsertNode(input) {
     return this.runTransaction((emit) => upsertNodeTx(this.db, this.nowFn, emit, input));
   }
@@ -7636,10 +13236,8 @@ var TaskBoardStore = class {
   }
   listNodes() {
     this.assertOpen();
-    const rows = this.db.prepare("SELECT * FROM harness_nodes ORDER BY kind ASC, id ASC;").all();
-    return rows.map(decodeNodeRow);
+    return this.stmt("SELECT * FROM harness_nodes ORDER BY kind ASC, id ASC;").all().map(decodeNodeRow);
   }
-  // ── Projects ───────────────────────────────────────────────────────────────
   createProject(input) {
     return this.runTransaction((emit) => createProjectTx(this.db, this.nowFn, emit, input));
   }
@@ -7649,54 +13247,13 @@ var TaskBoardStore = class {
   }
   listProjects() {
     this.assertOpen();
-    const rows = this.db.prepare("SELECT * FROM projects ORDER BY updated_at DESC, id ASC;").all();
-    return rows.map(decodeProjectRow);
+    return this.stmt("SELECT * FROM projects ORDER BY updated_at DESC, id ASC;").all().map(decodeProjectRow);
   }
   removeProject(projectId, options = {}) {
-    return this.runTransaction(
-      (emit) => removeProjectTx(this.db, this.nowFn, emit, projectId, options)
-    );
+    return this.runTransaction((emit) => removeProjectTx(this.db, this.nowFn, emit, projectId, options));
   }
-  // ── Tasks & SpecVersion Fencing ────────────────────────────────────────────
   createTask(input) {
-    const projectId = assertNonEmptyString(input.projectId, "task.projectId");
-    const title = assertNonEmptyString(input.title, "task.title");
-    const id = input.id?.trim() || `task_${randomUUID6().slice(0, 8)}`;
-    return this.runTransaction((emit) => {
-      const project = this.requireProjectInternal(projectId);
-      if (project.status !== "active") {
-        throw new BoardDomainError("CONFLICT", `Project "${projectId}" is archived`, 409);
-      }
-      const ts = this.nowFn();
-      this.db.prepare(
-        `INSERT INTO tasks (
-            id, project_id, title, summary, stage, spec_version,
-            assigned_node_id, reviewer_node_id, device_test_target,
-            acceptance_items_json, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, 'confirm', 0, ?, ?, ?, ?, ?, ?);`
-      ).run(
-        id,
-        projectId,
-        title,
-        (input.summary ?? "").trim(),
-        input.assignedNodeId ?? null,
-        input.reviewerNodeId ?? null,
-        input.deviceTestTarget ?? "both",
-        JSON.stringify(input.acceptanceItems ?? []),
-        ts,
-        ts
-      );
-      this.touchProjectInternal(projectId, ts);
-      const created = this.requireTaskInternal(id);
-      emit({
-        type: "task.created",
-        projectId,
-        taskId: created.id,
-        specVersion: created.specVersion,
-        payload: { task: created }
-      });
-      return created;
-    });
+    return this.runTransaction((emit) => createTaskTx(this.taskDeps, emit, input));
   }
   getTask(id) {
     this.assertOpen();
@@ -7704,366 +13261,73 @@ var TaskBoardStore = class {
   }
   listTasks(filter = {}) {
     this.assertOpen();
-    const clauses = [];
-    const params = [];
-    if (filter.projectId) {
-      clauses.push("project_id = ?");
-      params.push(filter.projectId);
-    }
-    if (filter.stage) {
-      clauses.push("stage = ?");
-      params.push(filter.stage);
-    }
-    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
-    const rows = this.db.prepare(`SELECT * FROM tasks ${where} ORDER BY updated_at DESC, id ASC;`).all(...params);
+    const rows = filter.projectId && filter.stage ? this.stmt("SELECT * FROM tasks WHERE project_id = ? AND stage = ? ORDER BY updated_at DESC, id ASC;").all(filter.projectId, filter.stage) : filter.projectId ? this.stmt("SELECT * FROM tasks WHERE project_id = ? ORDER BY updated_at DESC, id ASC;").all(filter.projectId) : filter.stage ? this.stmt("SELECT * FROM tasks WHERE stage = ? ORDER BY updated_at DESC, id ASC;").all(filter.stage) : this.stmt("SELECT * FROM tasks ORDER BY updated_at DESC, id ASC;").all();
     return rows.map(decodeTaskRow);
   }
   lockSpec(input) {
-    const specText = assertNonEmptyString(input.specText, "specText");
-    return this.runTransaction((emit) => {
-      const task = this.requireTaskInternal(input.taskId);
-      if (!isTaskActive(task.stage)) {
-        throw new BoardDomainError("CONFLICT", `Cannot lock spec on terminal task "${task.id}"`, 409);
-      }
-      if (input.expectedSpecVersion !== void 0) {
-        assertSpecVersionFence(task, input.expectedSpecVersion);
-      }
-      const nextVersion = Math.max(1, task.specVersion + 1);
-      const specHash = normalizeTextHash(specText);
-      const nextStage = input.autoQueue && task.stage === "confirm" ? "queued" : task.stage;
-      const nextItems = input.acceptanceItems ?? task.acceptanceItems;
-      const ts = this.nowFn();
-      this.db.prepare(
-        `UPDATE task_runs
-           SET status = 'rejected_stale_spec', finished_at = ?
-           WHERE task_id = ? AND spec_version < ? AND status = 'running';`
-      ).run(ts, task.id, nextVersion);
-      this.db.prepare(
-        `UPDATE tasks
-           SET spec_version = ?, locked_spec_text = ?, locked_spec_hash = ?,
-               stage = ?, acceptance_items_json = ?, updated_at = ?
-           WHERE id = ?;`
-      ).run(nextVersion, specText, specHash, nextStage, JSON.stringify(nextItems), ts, task.id);
-      this.touchProjectInternal(task.projectId, ts);
-      const updated = this.requireTaskInternal(task.id);
-      const outbox = enqueueOutboxRow(
-        this.db,
-        task.id,
-        nextVersion,
-        "locked_spec",
-        {
-          taskId: task.id,
-          projectId: task.projectId,
-          specVersion: nextVersion,
-          specHash,
-          specText,
-          acceptanceItems: nextItems
-        },
-        ts
-      );
-      emit({
-        type: "task.spec_locked",
-        projectId: updated.projectId,
-        taskId: updated.id,
-        specVersion: nextVersion,
-        payload: {
-          previousSpecVersion: task.specVersion,
-          specVersion: nextVersion,
-          specHash,
-          stage: updated.stage,
-          outboxId: outbox.id
-        }
-      });
-      emit({
-        type: "outbox.enqueued",
-        projectId: updated.projectId,
-        taskId: updated.id,
-        specVersion: nextVersion,
-        payload: { outboxId: outbox.id, kind: outbox.kind }
-      });
-      return { task: updated, outbox };
-    });
+    return this.runTransaction((emit) => lockSpecTx(this.taskDeps, emit, input));
   }
   bumpSpecVersion(input) {
-    const reason = assertNonEmptyString(input.reason, "reason");
-    return this.runTransaction((emit) => {
-      const task = this.requireTaskInternal(input.taskId);
-      if (!isTaskActive(task.stage)) {
-        throw new BoardDomainError("CONFLICT", `Cannot bump spec on terminal task "${task.id}"`, 409);
-      }
-      const nextVersion = task.specVersion + 1;
-      const ts = this.nowFn();
-      const runningRows = this.db.prepare(
-        `SELECT id FROM task_runs WHERE task_id = ? AND spec_version < ? AND status = 'running';`
-      ).all(task.id, nextVersion);
-      const fencedRunIds = runningRows.map((r) => String(r.id));
-      if (fencedRunIds.length > 0) {
-        this.db.prepare(
-          `UPDATE task_runs
-             SET status = 'rejected_stale_spec', finished_at = ?
-             WHERE task_id = ? AND spec_version < ? AND status = 'running';`
-        ).run(ts, task.id, nextVersion);
-      }
-      const nextSpecText = input.newSpecText !== void 0 ? input.newSpecText : task.lockedSpecText;
-      const nextSpecHash = input.newSpecText !== void 0 ? normalizeTextHash(input.newSpecText) : task.lockedSpecHash;
-      const nextStage = input.returnToConfirm ? "confirm" : task.stage;
-      this.db.prepare(
-        `UPDATE tasks
-           SET spec_version = ?, locked_spec_text = ?, locked_spec_hash = ?,
-               stage = ?, paused = 0, paused_at = NULL, claimed_by_node_id = ?,
-               stopped_reason = ?, stopped_node_id = ?, circuit_breaker_reason = ?, updated_at = ?
-           WHERE id = ?;`
-      ).run(
-        nextVersion,
-        nextSpecText,
-        nextSpecHash,
-        nextStage,
-        nextStage === "confirm" ? null : task.claimedByNodeId,
-        nextStage === "confirm" ? null : task.stoppedReason,
-        nextStage === "confirm" ? null : task.stoppedNodeId,
-        nextStage === "confirm" ? null : task.circuitBreakerReason,
-        ts,
-        task.id
-      );
-      this.touchProjectInternal(task.projectId, ts);
-      const updated = this.requireTaskInternal(task.id);
-      emit({
-        type: "task.spec_bumped",
-        projectId: updated.projectId,
-        taskId: updated.id,
-        specVersion: nextVersion,
-        payload: {
-          previousSpecVersion: task.specVersion,
-          specVersion: nextVersion,
-          reason,
-          fencedRunIds,
-          stage: updated.stage
-        }
-      });
-      return { task: updated, fencedRunIds };
-    });
+    return this.runTransaction((emit) => bumpSpecVersionTx(this.taskDeps, emit, input));
   }
   claimTask(input) {
-    const nodeId = assertNonEmptyString(input.nodeId, "nodeId");
-    return this.runTransaction((emit) => {
-      const task = this.requireTaskInternal(input.taskId);
-      assertSpecVersionFence(task, input.expectedSpecVersion);
-      if (task.stage !== "queued" && task.stage !== "developing") {
-        throw new BoardDomainError(
-          "INVALID_STAGE_TRANSITION",
-          `Cannot claim task "${task.id}" in stage "${task.stage}"`,
-          409
-        );
-      }
-      if (task.stoppedReason) {
-        throw new BoardDomainError(
-          "TASK_STOPPED_OFFLINE",
-          `Task "${task.id}" is stopped offline (${task.stoppedReason})`,
-          409
-        );
-      }
-      const ts = this.nowFn();
-      this.db.prepare(
-        `UPDATE tasks
-           SET stage = 'developing', claimed_by_node_id = ?, assigned_node_id = ?, updated_at = ?
-           WHERE id = ?;`
-      ).run(nodeId, nodeId, ts, task.id);
-      this.touchProjectInternal(task.projectId, ts);
-      const updated = this.requireTaskInternal(task.id);
-      emit({
-        type: "task.claimed",
-        projectId: updated.projectId,
-        taskId: updated.id,
-        specVersion: updated.specVersion,
-        payload: { nodeId, fromStage: task.stage, toStage: updated.stage }
-      });
-      return updated;
-    });
+    return this.runTransaction((emit) => claimTaskTx(this.taskDeps, emit, input));
   }
   transitionStage(input) {
-    return this.runTransaction((emit) => {
-      const task = this.requireTaskInternal(input.taskId);
-      if (input.expectedSpecVersion !== void 0) {
-        assertSpecVersionFence(task, input.expectedSpecVersion);
-      }
-      assertLegalStageTransition(task, input.toStage);
-      const ts = this.nowFn();
-      const clearClaim = input.toStage === "confirm" || input.toStage === "queued" || input.toStage === "done" || input.toStage === "cancelled";
-      const resetConfirm = input.toStage === "confirm";
-      this.db.prepare(
-        `UPDATE tasks
-           SET stage = ?, paused = 0, paused_at = NULL, claimed_by_node_id = ?,
-               stopped_reason = ?, stopped_node_id = ?, circuit_breaker_reason = ?, updated_at = ?
-           WHERE id = ?;`
-      ).run(
-        input.toStage,
-        clearClaim ? null : task.claimedByNodeId,
-        resetConfirm ? null : task.stoppedReason,
-        resetConfirm ? null : task.stoppedNodeId,
-        resetConfirm ? null : task.circuitBreakerReason,
-        ts,
-        task.id
-      );
-      this.touchProjectInternal(task.projectId, ts);
-      const updated = this.requireTaskInternal(task.id);
-      emit({
-        type: "task.stage_changed",
-        projectId: updated.projectId,
-        taskId: updated.id,
-        specVersion: updated.specVersion,
-        payload: { fromStage: task.stage, toStage: updated.stage, reason: input.reason ?? null }
-      });
-      return updated;
-    });
+    return this.runTransaction((emit) => transitionStageTx(this.taskDeps, emit, input));
   }
   pauseTask(taskId, reason) {
-    return this.runTransaction((emit) => {
-      const task = this.requireTaskInternal(taskId);
-      assertCanPause(task);
-      const ts = this.nowFn();
-      this.db.prepare("UPDATE tasks SET paused = 1, paused_at = ?, updated_at = ? WHERE id = ?;").run(ts, ts, task.id);
-      this.touchProjectInternal(task.projectId, ts);
-      const updated = this.requireTaskInternal(task.id);
-      emit({
-        type: "task.paused",
-        projectId: updated.projectId,
-        taskId: updated.id,
-        specVersion: updated.specVersion,
-        payload: { stage: updated.stage, reason: reason ?? null }
-      });
-      return updated;
-    });
+    return this.runTransaction((emit) => pauseTaskTx(this.taskDeps, emit, taskId, reason));
   }
   resumeTask(taskId) {
-    return this.runTransaction((emit) => {
-      const task = this.requireTaskInternal(taskId);
-      assertCanResume(task);
-      const ts = this.nowFn();
-      this.db.prepare("UPDATE tasks SET paused = 0, paused_at = NULL, updated_at = ? WHERE id = ?;").run(ts, task.id);
-      this.touchProjectInternal(task.projectId, ts);
-      const updated = this.requireTaskInternal(task.id);
-      emit({
-        type: "task.resumed",
-        projectId: updated.projectId,
-        taskId: updated.id,
-        specVersion: updated.specVersion,
-        payload: { stage: updated.stage }
-      });
-      return updated;
-    });
+    return this.runTransaction((emit) => resumeTaskTx(this.taskDeps, emit, taskId));
   }
   markStoppedOffline(taskId, nodeId, reason) {
-    const cleanNode = assertNonEmptyString(nodeId, "nodeId");
-    const cleanReason = assertNonEmptyString(reason, "reason");
-    return this.runTransaction((emit) => {
-      const task = this.requireTaskInternal(taskId);
-      if (!isTaskActive(task.stage)) {
-        throw new BoardDomainError("CONFLICT", `Task "${taskId}" is already terminal`, 409);
-      }
-      const ts = this.nowFn();
-      this.db.prepare(
-        "UPDATE tasks SET stopped_reason = ?, stopped_node_id = ?, updated_at = ? WHERE id = ?;"
-      ).run(cleanReason, cleanNode, ts, task.id);
-      this.touchProjectInternal(task.projectId, ts);
-      const updated = this.requireTaskInternal(task.id);
-      emit({
-        type: "task.stopped_offline",
-        projectId: updated.projectId,
-        taskId: updated.id,
-        specVersion: updated.specVersion,
-        payload: { nodeId: cleanNode, reason: cleanReason, stage: updated.stage }
-      });
-      return updated;
-    });
+    return this.runTransaction((emit) => markStoppedOfflineTx(this.taskDeps, emit, taskId, nodeId, reason));
   }
   reassignStoppedTask(taskId, newNodeId) {
-    const cleanNode = assertNonEmptyString(newNodeId, "newNodeId");
-    return this.runTransaction((emit) => {
-      const task = this.requireTaskInternal(taskId);
-      if (!task.stoppedReason) {
-        throw new BoardDomainError("CONFLICT", `Task "${taskId}" is not stopped offline`, 409);
-      }
-      const ts = this.nowFn();
-      if (task.stage === "verifying") {
-        this.db.prepare("UPDATE tasks SET stopped_reason = NULL, stopped_node_id = NULL, reviewer_node_id = ?, updated_at = ? WHERE id = ?;").run(cleanNode, ts, task.id);
-      } else {
-        this.db.prepare("UPDATE tasks SET stopped_reason = NULL, stopped_node_id = NULL, assigned_node_id = ?, claimed_by_node_id = ?, updated_at = ? WHERE id = ?;").run(cleanNode, task.claimedByNodeId ? cleanNode : null, ts, task.id);
-      }
-      this.touchProjectInternal(task.projectId, ts);
-      const updated = this.requireTaskInternal(task.id);
-      emit({
-        type: "task.reassigned",
-        projectId: updated.projectId,
-        taskId: updated.id,
-        specVersion: updated.specVersion,
-        payload: { previousNodeId: task.stoppedNodeId, newNodeId: cleanNode }
-      });
-      return updated;
-    });
+    return this.runTransaction((emit) => reassignStoppedTaskTx(this.taskDeps, emit, taskId, newNodeId));
   }
   cancelTask(taskId, reason) {
-    return this.runTransaction((emit) => {
-      const task = this.requireTaskInternal(taskId);
-      if (!isTaskActive(task.stage)) {
-        throw new BoardDomainError("CONFLICT", `Task "${taskId}" is already in "${task.stage}"`, 409);
-      }
-      const ts = this.nowFn();
-      this.db.prepare(
-        `UPDATE tasks SET stage = 'cancelled', paused = 0, paused_at = NULL,
-           stopped_reason = NULL, stopped_node_id = NULL, claimed_by_node_id = NULL, updated_at = ? WHERE id = ?;`
-      ).run(ts, task.id);
-      this.db.prepare(
-        `UPDATE task_runs SET status = 'failed', summary = COALESCE(summary, 'Task cancelled'), finished_at = ? WHERE task_id = ? AND status = 'running';`
-      ).run(ts, task.id);
-      this.touchProjectInternal(task.projectId, ts);
-      const updated = this.requireTaskInternal(task.id);
-      emit({
-        type: "task.cancelled",
-        projectId: updated.projectId,
-        taskId: updated.id,
-        specVersion: updated.specVersion,
-        payload: { fromStage: task.stage, reason: reason ?? null }
-      });
-      return updated;
-    });
+    return this.runTransaction((emit) => cancelTaskTx(this.taskDeps, emit, taskId, reason));
   }
-  // ── Runs, Messages, Previews, Outbox, Events (delegated to store-aux) ─────
   registerRun(input) {
     return this.runTransaction((emit) => registerRunTx(this.auxDeps, emit, input));
   }
   completeRun(input) {
     return this.runTransaction((emit) => completeRunTx(this.auxDeps, emit, input));
   }
+  getRun(runId) {
+    this.assertOpen();
+    const row = this.stmt("SELECT * FROM task_runs WHERE id = ?;").get(runId);
+    return row ? decodeRunRow(row) : null;
+  }
   listRuns(taskId) {
     this.assertOpen();
-    const rows = this.db.prepare("SELECT * FROM task_runs WHERE task_id = ? ORDER BY created_at ASC, id ASC;").all(taskId);
-    return rows.map(decodeRunRow);
+    return this.stmt("SELECT * FROM task_runs WHERE task_id = ? ORDER BY created_at ASC, id ASC;").all(taskId).map(decodeRunRow);
   }
   appendMessage(input) {
     return this.runTransaction((emit) => appendMessageTx(this.auxDeps, emit, input));
   }
   listMessages(taskId) {
     this.assertOpen();
-    const rows = this.db.prepare("SELECT * FROM task_messages WHERE task_id = ? ORDER BY created_at ASC, id ASC;").all(taskId);
-    return rows.map(decodeMessageRow);
+    return this.stmt("SELECT * FROM task_messages WHERE task_id = ? ORDER BY created_at ASC, id ASC;").all(taskId).map(decodeMessageRow);
   }
   registerPreview(input) {
     return this.runTransaction((emit) => registerPreviewTx(this.auxDeps, emit, input));
   }
   listPreviews(taskId) {
     this.assertOpen();
-    const rows = taskId ? this.db.prepare("SELECT * FROM preview_registrations WHERE task_id = ? ORDER BY created_at DESC;").all(taskId) : this.db.prepare("SELECT * FROM preview_registrations ORDER BY created_at DESC;").all();
+    const rows = taskId ? this.stmt("SELECT * FROM preview_registrations WHERE task_id = ? ORDER BY created_at DESC, id ASC;").all(taskId) : this.stmt("SELECT * FROM preview_registrations ORDER BY created_at DESC, id ASC;").all();
     return rows.map(decodePreviewRow);
   }
   listPendingOutbox(limit = 50) {
     this.assertOpen();
-    const rows = this.db.prepare("SELECT * FROM memory_outbox WHERE status = 'pending' ORDER BY id ASC LIMIT ?;").all(Math.max(1, Math.min(limit, 500)));
-    return rows.map(decodeOutboxRow);
+    return this.stmt("SELECT * FROM memory_outbox WHERE status = 'pending' ORDER BY next_retry_at ASC, id ASC LIMIT ?;").all(Math.max(1, Math.min(limit, 500))).map(decodeOutboxRow);
   }
   getLatestEventId() {
     this.assertOpen();
-    const row = this.db.prepare("SELECT COALESCE(MAX(event_id), 0) AS max_id FROM board_events;").get();
-    return Number(row?.max_id ?? 0);
+    return this.getHealthMetrics().latestEventId;
   }
   listEventsAfter(afterEventId, options = {}) {
     this.assertOpen();
@@ -8071,11 +13335,11 @@ var TaskBoardStore = class {
   }
   // ── Private lookups ────────────────────────────────────────────────────────
   getNodeInternal(id) {
-    const row = this.db.prepare("SELECT * FROM harness_nodes WHERE id = ?;").get(id);
+    const row = this.stmt("SELECT * FROM harness_nodes WHERE id = ?;").get(id);
     return row ? decodeNodeRow(row) : null;
   }
   getProjectInternal(id) {
-    const row = this.db.prepare("SELECT * FROM projects WHERE id = ?;").get(id);
+    const row = this.stmt("SELECT * FROM projects WHERE id = ?;").get(id);
     return row ? decodeProjectRow(row) : null;
   }
   requireProjectInternal(id) {
@@ -8084,7 +13348,7 @@ var TaskBoardStore = class {
     return found;
   }
   getTaskInternal(id) {
-    const row = this.db.prepare("SELECT * FROM tasks WHERE id = ?;").get(id);
+    const row = this.stmt("SELECT * FROM tasks WHERE id = ?;").get(id);
     return row ? decodeTaskRow(row) : null;
   }
   requireTaskInternal(id) {
@@ -8093,10 +13357,10 @@ var TaskBoardStore = class {
     return found;
   }
   touchProjectInternal(projectId, ts) {
-    this.db.prepare("UPDATE projects SET updated_at = ? WHERE id = ?;").run(ts, projectId);
+    this.stmt("UPDATE projects SET updated_at = ? WHERE id = ?;").run(ts, projectId);
   }
   touchTaskAndProjectInternal(taskId, projectId, ts) {
-    this.db.prepare("UPDATE tasks SET updated_at = ? WHERE id = ?;").run(ts, taskId);
+    this.stmt("UPDATE tasks SET updated_at = ? WHERE id = ?;").run(ts, taskId);
     this.touchProjectInternal(projectId, ts);
   }
 };
@@ -8128,15 +13392,32 @@ function apply(ctx, config = {}) {
     idleTimeoutMs: config.previewIdleTimeoutMs,
     enableDesktopSubdomain: config.enableDesktopSubdomain
   });
+  const approvalLedger = createApprovalLedger(store);
+  const estopStore = createEstopStore(store);
   const loggerObj = typeof ctx.logger === "function" ? ctx.logger("dsh-task-board") : ctx.logger;
+  try {
+    const recovered = approvalLedger.recoverOrphanExecutions();
+    if (recovered.length > 0) {
+      loggerObj?.warn?.(
+        `dsh-task-board: recovered ${recovered.length} orphan executing approval(s) to terminal uncertain state`
+      );
+    }
+  } catch (err) {
+    loggerObj?.error?.("dsh-task-board: startup approval recovery failed:", err);
+  }
   let activeModelDiscovery = null;
   let activeOrchestrator = null;
+  let activeFileUploads;
+  let activeAttachmentsSvc;
+  let attachmentPruneTimer = null;
   const service = {
     store,
     bus,
     harnessPool,
     outboxWorker,
     previewManager,
+    approvalLedger,
+    estopStore,
     apiPrefix,
     getOrchestrator: () => activeOrchestrator
   };
@@ -8144,21 +13425,39 @@ function apply(ctx, config = {}) {
     harnessPool.start();
     outboxWorker.start(bus);
     previewManager.start();
+    attachmentPruneTimer = setInterval(() => {
+      try {
+        cleanupExpiredStagedAttachments(store, { dshHome: config.dshHome });
+      } catch {
+      }
+    }, 60 * 60 * 1e3);
+    attachmentPruneTimer.unref?.();
     if (config.reclaimOnStart !== false) {
       void previewManager.reclaimOrphanPreviews().catch(() => {
       });
-      try {
-        reclaimPendingCleanups(store, { dshHome: config.dshHome });
-      } catch {
-      }
+      setImmediate(() => {
+        try {
+          reclaimPendingCleanups(store, { dshHome: config.dshHome });
+          cleanupExpiredStagedAttachments(store, { dshHome: config.dshHome });
+        } catch {
+        }
+      });
     }
   }
   if (typeof ctx.provide === "function") {
+    ctx.provide("approvalLedger", approvalLedger);
+    ctx.provide("estopStore", estopStore);
     ctx.provide("taskBoard", service);
   } else {
+    ctx.approvalLedger = approvalLedger;
+    ctx.estopStore = estopStore;
     ctx.taskBoard = service;
   }
   ctx.effect?.(() => () => {
+    if (attachmentPruneTimer) {
+      clearInterval(attachmentPruneTimer);
+      attachmentPruneTimer = null;
+    }
     activeOrchestrator?.stop();
     activeOrchestrator = null;
     activeModelDiscovery?.stopHeartbeat();
@@ -8168,6 +13467,26 @@ function apply(ctx, config = {}) {
     void previewManager.stop();
     bus.disposeAll();
     store.close();
+  });
+  ctx.inject(["fileUploads"], (fuCtx) => {
+    try {
+      const svc = fuCtx.get?.("fileUploads") ?? fuCtx.fileUploads;
+      if (svc) activeFileUploads = svc;
+      fuCtx.effect?.(() => () => {
+        if (activeFileUploads === svc) activeFileUploads = void 0;
+      });
+    } catch {
+    }
+  });
+  ctx.inject(["attachments"], (attCtx) => {
+    try {
+      const svc = attCtx.get?.("attachments") ?? attCtx.attachments;
+      if (svc) activeAttachmentsSvc = svc;
+      attCtx.effect?.(() => () => {
+        if (activeAttachmentsSvc === svc) activeAttachmentsSvc = void 0;
+      });
+    } catch {
+    }
   });
   if (config.enableAutoOrchestrator !== false) {
     const resolveService = (localCtx, key) => {
@@ -8237,6 +13556,7 @@ function apply(ctx, config = {}) {
           previewManager,
           sessionController: sc,
           workspaceRegistry: wsReg,
+          getFileUploads: () => activeFileUploads ?? resolveService(scCtx, "fileUploads"),
           getModelDiscovery: () => activeModelDiscovery,
           dshHome: config.dshHome,
           turnTimeoutMs: config.orchestratorTurnTimeoutMs,
@@ -8266,7 +13586,9 @@ function apply(ctx, config = {}) {
     const webServer = subCtx.webServer;
     if (!webServer) return;
     const agentToken = createAgentToken();
-    const resolvedDshHome = (config.dshHome ?? process.env.DSH_HOME ?? join10(homedir6(), ".dsh")).trim();
+    const resolvedDshHome = (config.dshHome ?? process.env.DSH_HOME ?? join14(homedir10(), ".dsh")).trim();
+    const rawHost = typeof webServer.host === "string" ? webServer.host.trim() : "";
+    const isLanHost = Boolean(rawHost) && !isLoopbackHostname(rawHost);
     const sandboxMiddleware = createPreviewSandboxMiddleware({
       previewManager,
       apiPrefix
@@ -8278,59 +13600,148 @@ function apply(ctx, config = {}) {
       outboxWorker,
       previewManager,
       dshHome: config.dshHome,
+      allowedWorkspaceRoots: config.allowedWorkspaceRoots,
       connection: subCtx.connection,
       apiPrefix,
       agentToken,
+      allowAgentToken: !isLanHost,
+      getAttachmentsService: () => activeAttachmentsSvc,
       getOrchestrator: () => activeOrchestrator
     });
+    const localAgentHandler = isLanHost ? createTaskBoardHttpHandler({
+      store,
+      bus,
+      harnessPool,
+      outboxWorker,
+      previewManager,
+      dshHome: config.dshHome,
+      allowedWorkspaceRoots: config.allowedWorkspaceRoots,
+      connection: subCtx.connection,
+      apiPrefix,
+      agentToken,
+      allowAgentToken: true,
+      getAttachmentsService: () => activeAttachmentsSvc,
+      getOrchestrator: () => activeOrchestrator
+    }) : handler;
     const localAgentMiddleware = createLocalAgentMiddleware({
       apiPrefix,
       expectedToken: agentToken,
-      handler
+      handler: localAgentHandler
     });
     const disposeSandbox = typeof subCtx.on === "function" ? subCtx.on("webserver/request", async (req, res, next) => {
       await sandboxMiddleware(req, res, async () => {
+        if (isLanHost) {
+          if (req.headers[AGENT_TOKEN_HEADER] !== void 0) {
+            res.writeHead(403, {
+              "Content-Type": "application/json; charset=utf-8",
+              "Cache-Control": "no-store"
+            });
+            res.end(
+              JSON.stringify({
+                ok: false,
+                code: "FORBIDDEN_NON_OWNER",
+                error: "Local agent token is rejected on non-loopback listener"
+              })
+            );
+            return;
+          }
+          await next();
+          return;
+        }
         await localAgentMiddleware(req, res, next);
       });
     }) : void 0;
     const disposeRoute = webServer.register({
       kind: "prefix",
       path: apiPrefix,
-      handler
+      auth: "required",
+      handler: (req, res, peer) => handler(req, res, peer)
     });
     let runtimeFilePath = null;
     let portAttempts = 0;
     let portTimer = null;
-    const publishRuntimeInfo = () => {
-      const port = webServer.port;
-      if (typeof port === "number" && port > 0) {
-        try {
-          runtimeFilePath = writeRuntimeInfo({
-            version: 1,
-            pid: process.pid,
-            host: typeof webServer.host === "string" && webServer.host ? webServer.host : "127.0.0.1",
-            port,
-            apiPrefix,
-            agentToken,
-            dshHome: resolvedDshHome,
-            startedAt: Date.now()
-          });
-        } catch (err) {
-          loggerObj?.warn?.("dsh-task-board: failed to write runtime.json:", err);
-        }
-        return;
-      }
-      portAttempts += 1;
-      if (portAttempts <= 20) {
-        portTimer = setTimeout(publishRuntimeInfo, 200);
-        portTimer.unref?.();
+    let localAgentServer = null;
+    const writeRuntimeForLoopback = (port) => {
+      try {
+        runtimeFilePath = writeRuntimeInfo({
+          version: 1,
+          pid: process.pid,
+          host: "127.0.0.1",
+          port,
+          apiPrefix,
+          agentToken,
+          dshHome: resolvedDshHome,
+          startedAt: Date.now()
+        });
+      } catch (err) {
+        loggerObj?.warn?.("dsh-task-board: failed to write runtime.json:", err);
       }
     };
-    publishRuntimeInfo();
+    if (isLanHost) {
+      localAgentServer = http2.createServer((req, res) => {
+        const hostHeader = typeof req.headers.host === "string" ? req.headers.host.trim() : "";
+        if (!/^127\.0\.0\.1:\d+$/.test(hostHeader)) {
+          res.writeHead(403, {
+            "Content-Type": "application/json; charset=utf-8",
+            "Cache-Control": "no-store"
+          });
+          res.end(
+            JSON.stringify({
+              ok: false,
+              code: "FORBIDDEN_NON_OWNER",
+              error: "Invalid Host header on local agent loopback listener"
+            })
+          );
+          return;
+        }
+        void localAgentMiddleware(req, res, () => {
+          res.writeHead(403, {
+            "Content-Type": "application/json; charset=utf-8",
+            "Cache-Control": "no-store"
+          });
+          res.end(
+            JSON.stringify({
+              ok: false,
+              code: "FORBIDDEN_NON_OWNER",
+              error: "Local agent loopback listener requires valid agent token"
+            })
+          );
+        });
+      });
+      localAgentServer.listen(0, "127.0.0.1", () => {
+        const addr = localAgentServer?.address();
+        if (addr && typeof addr === "object" && addr.port > 0) {
+          writeRuntimeForLoopback(addr.port);
+        }
+      });
+      localAgentServer.unref?.();
+    } else {
+      const publishRuntimeInfo = () => {
+        const port = webServer.port;
+        if (typeof port === "number" && port > 0) {
+          writeRuntimeForLoopback(port);
+          return;
+        }
+        portAttempts += 1;
+        if (portAttempts <= 20) {
+          portTimer = setTimeout(publishRuntimeInfo, 200);
+          portTimer.unref?.();
+        }
+      };
+      publishRuntimeInfo();
+    }
     subCtx.effect?.(() => () => {
       if (portTimer) {
         clearTimeout(portTimer);
         portTimer = null;
+      }
+      if (localAgentServer) {
+        try {
+          localAgentServer.close();
+          localAgentServer.closeAllConnections?.();
+        } catch {
+        }
+        localAgentServer = null;
       }
       if (runtimeFilePath) {
         removeRuntimeInfoIfOwned(runtimeFilePath, process.pid, agentToken);
@@ -8348,35 +13759,57 @@ export {
   CURRENT_SCHEMA_VERSION,
   DEFAULT_IDLE_TIMEOUT_MS,
   DEFAULT_MAX_ACTIVE_PREVIEWS,
+  DEFAULT_STAGED_ATTACHMENT_TTL_MS,
   DshModelDiscovery,
   DshSessionOrchestrator,
+  HARNESS_NODE_KINDS,
   HarnessPool,
   HttpMemoryArchiveTransport,
+  MAX_ATTACHMENTS_PER_TASK,
+  MAX_ATTACHMENT_BYTES,
+  MAX_ATTACHMENT_TOTAL_BYTES_PER_TASK,
+  MAX_GIF_DIMENSION,
+  MAX_IMAGE_DIMENSION,
+  MAX_IMAGE_PIXELS,
+  MAX_PNG_METADATA_BYTES,
   MemoryOutboxWorker,
   NODE_CONN_STATES,
   PreviewManager,
+  SqliteApprovalLedger,
+  SqliteEstopStore,
   TASK_BRANCH_PREFIX,
+  TASK_MESSAGE_SENDER_KINDS,
   TASK_RUN_ROLES,
   TASK_STAGES,
   TERMINAL_TASK_STAGES,
   TaskBoardEventBus,
   TaskBoardStore,
   acquireRepoMergeLock,
+  addSubstepDependency,
   admitControlRequest,
+  admitOwnerRequest,
   allowedPathsOverlap,
   apply,
+  applyOwnerOnlyAcl,
   assertCanPause,
   assertCanResume,
   assertDistinctReviewSession,
+  assertInsideOrEqualRoot,
   assertInsideRoot,
   assertLegalStageTransition,
+  assertLoopbackUrl,
   assertOutsideRepo,
   assertPrPushAllowed,
   assertSpecVersionFence,
   assertSubstepAllowedForProject,
+  assertSubstepWriteAllowed,
+  assertSubstepsJoinBarrier,
+  assertValidGitRef,
   assertWorktreeAllowedPaths,
   batchQueryProcessStartTimes,
   bindProjectDirectory,
+  buildAttachmentContentDisposition,
+  buildAttachmentRelPath,
   buildBlindReviewPacket,
   buildForwardRequestHeaders,
   buildMinimalEnvWhitelist,
@@ -8385,48 +13818,77 @@ export {
   buildTaskBranchName,
   buildTestFingerprintPayload,
   canTransitionStage,
+  cancelMergeQueueItem,
+  canonicalizeJsonJcs,
   captureDirectorySnapshot,
+  claimNextMerge,
+  cleanupCancelledTaskAttachments,
+  cleanupExpiredStagedAttachments,
   collectWorktreeChangedPaths,
+  completeMergeQueueItem,
+  computeApprovalParamsSha256,
+  computeFrozenContractsHash,
   computeWorktreeArtifactHash,
   countDirtyEntries,
   createAgentToken,
+  createApprovalLedger,
+  createEstopStore,
   createLocalAgentMiddleware,
   createPreviewSandboxMiddleware,
   createSubstep,
   createSubstepWorktree,
   createTaskBoardHttpHandler,
   createTaskWorktree,
+  decodeAttachmentRow,
   defaultProcessControlAdapter,
+  deleteStagedAttachment,
   deleteTaskWorktreeRecord,
   detachNtfsJunctions,
   detectPauseIntent,
   diffDirectorySnapshots,
+  drainMergeQueue,
   enqueueFinalArchive,
+  enqueueMerge,
+  ensureTaskAttachmentsDir,
   evaluateCircuitBreaker,
   evaluatePathPolicy,
   evaluateTestBaseline,
   executeCliRunner,
+  failMergeQueueItem,
   filterUpstreamResponseHeaders,
   finalizeTaskAndCleanup,
   formatSseFrame,
+  generateEvidenceBundle,
   getMimeType,
+  getTaskAttachment,
   getTaskWorktree,
+  handleAttachmentRoute,
   hashCapToken,
   hashContentSha256,
   hashFailureFingerprint,
+  isAgentTokenRouteAllowed,
   isCompleteRunOutcome,
+  isHarnessNodeKind,
+  isLoopbackHostname,
   isLoopbackPortOpen,
+  isOwnerPeer,
   isSameMachineRequest,
   isSameProcess,
   isTaskActive,
+  isTaskMessageSenderKind,
   isTaskRunRole,
   killProcessTree,
+  linkAttachmentsToMessage,
+  listDeliverySignoffs,
+  listMergeQueue,
   listPendingCleanups,
   listSubsteps,
+  listTaskAttachments,
   markSubstepIntegrated,
   matchesAllowedPattern,
   name,
   normalizeApiPrefix,
+  normalizeDeclaredMime,
   normalizeFailureFingerprint,
   normalizeRepoLockKey,
   normalizeRepoRelPath,
@@ -8436,40 +13898,63 @@ export {
   prepareShadowDshHome,
   probeProjectDirectory,
   queryProcessStartTimeMs,
+  readEvidenceBundle,
   readGitHeadSha,
   readRuntimeInfo,
   reclaimPendingCleanups,
+  recordDeliverySignoff,
   recordTaskFailureAttempt,
   redactPayload,
   redactSensitiveText,
+  rehearseShadowMerge,
   releaseRepoMergeLock,
   removeRuntimeInfoIfOwned,
   removeTaskWorktree,
+  reserveAndInsertAttachment,
   resetTaskCircuitBreaker,
   resolveArchivesRoot,
+  resolveAttachmentDiskPath,
+  resolveAttachmentsRoot,
   resolveBaseUrlFromRuntime,
+  resolveCanonicalPath,
   resolveDefaultDbPath,
+  resolveEstopScope,
+  resolveEvidenceRoot,
   resolveManagedNodeExecutable,
+  resolveMessageAttachments,
   resolvePreviewAccessUrl,
   resolvePreviewHomesRoot,
   resolveRuntimeInfoPath,
   resolveSafeStaticFile,
+  resolveTaskAttachmentsDir,
+  resolveTaskEvidenceDir,
   resolveTaskWorktreePath,
+  resolveWindowsUserSid,
   resolveWorktreesRoot,
   rewriteUpstreamRedirectLocation,
   runGit,
+  runGitAsync,
   runMechanicalGate,
   runPreflightChecks,
+  safeDecodeParam,
+  sanitizeAttachmentFilename,
   sanitizeBrowserEnv,
   sanitizePathSegment,
   sanitizeSandboxSubpath,
+  scanAntiCheatAddedLines,
+  scanUntrackedFilesAntiCheat,
+  sniffAndValidateAttachment,
   submitTestingVerdict,
+  supersedeApprovalsTx,
   updateSubstepStatus,
   updateTaskWorktreeHash,
   upsertTaskWorktree,
   validateAndBuildCliArgv,
+  validateCliPreviewCommand,
   verifyAgentTokenHeader,
   verifyCapTokenHash,
+  verifyEvidenceBundle,
+  verifyHeldRepoMergeLock,
   waitForPortReleased,
   writeRuntimeInfo
 };

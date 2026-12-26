@@ -4,11 +4,12 @@
  *
  * Enforces:
  * 1. All v2 cross-package `archRules` from `.devflow/config.json`
- * 2. Zero TypeScript suppression comments (`@ts-ignore`, `@ts-expect-error`, `@ts-nocheck`) in production code
- * 3. `maxFileLines <= 800` across all workspace source/test files
- * 4. Every workspace package defines `scripts.typecheck`
- * 5. DSH 0.3.x / 0.4.x plugin manifests (`packages/dsh-gateway` & `plugins/*`) comply with manifest rules
- *    (`engines.dsh` matches `^0.3.0-rc.1` or `^0.4.0*` range, `dependencies` is `{}`)
+ * 2. Dynamic reverse-dependency ban: packages and nodes cannot import any plugin package
+ * 3. Zero TypeScript suppression directives in production code (excluding tests)
+ * 4. `maxFileLines <= 800` across `packages/`, `nodes/`, `plugins/`, `scripts/`, and `tests/contracts/`
+ * 5. Every workspace package defines both `scripts.build` and `scripts.typecheck`
+ * 6. Static ban on top-level `export const inject` in DSH gateway and plugin index entrypoints
+ * 7. DSH 0.3.x / 0.4.x plugin manifests (`packages/dsh-gateway` & plugins) comply with manifest rules
  */
 
 import fs from 'node:fs'
@@ -19,6 +20,9 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const DEVFLOW_CFG_PATH = path.join(ROOT, '.devflow', 'config.json')
 const cfg = JSON.parse(fs.readFileSync(DEVFLOW_CFG_PATH, 'utf8'))
 const MAX_LINES = Number(cfg?.gates?.maxFileLines) || 800
+const TS_SUPPRESS_RE = /(?:\/\/|\/\*+)\s*@ts-(?:ignore|expect-error|nocheck)\b/
+const TOP_LEVEL_INJECT_RE =
+  /^\s*export\s+(?:(?:const|let|var)\s+inject\b|\{[^}]*\binject\b[^}]*\})/m
 
 function globToRegex(glob) {
   let s = glob.replace(/[.+^${}()|[\]\\]/g, '\\$&')
@@ -34,6 +38,8 @@ function walkFiles(relDir, out = []) {
       ent.name === 'node_modules' ||
       ent.name === 'dist' ||
       ent.name === 'lib' ||
+      ent.name === 'target' ||
+      ent.name === '__pycache__' ||
       ent.name === '.git' ||
       ent.name === '.vite'
     ) {
@@ -42,7 +48,7 @@ function walkFiles(relDir, out = []) {
     const relPath = path.posix.join(relDir.replace(/\\/g, '/'), ent.name)
     if (ent.isDirectory()) {
       walkFiles(relPath, out)
-    } else if (/\.(ts|tsx|js|mjs|vue)$/.test(ent.name)) {
+    } else if (/\.(ts|tsx|js|mjs|vue|css|py|rs)$/.test(ent.name)) {
       out.push(relPath)
     }
   }
@@ -68,14 +74,40 @@ function extractImports(source) {
   return specs
 }
 
+function collectPluginPackageNames() {
+  const names = []
+  const pluginsDir = path.join(ROOT, 'plugins')
+  if (!fs.existsSync(pluginsDir)) return names
+  for (const ent of fs.readdirSync(pluginsDir, { withFileTypes: true })) {
+    if (!ent.isDirectory()) continue
+    const pkgPath = path.join(pluginsDir, ent.name, 'package.json')
+    if (!fs.existsSync(pkgPath)) continue
+    const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'))
+    if (typeof pkg?.name === 'string' && pkg.name.trim()) {
+      names.push(pkg.name.trim())
+    }
+  }
+  return names
+}
+
 const errors = []
-const allFiles = [...walkFiles('packages'), ...walkFiles('nodes'), ...walkFiles('plugins')]
+const pluginPkgNames = collectPluginPackageNames()
+const allFiles = [
+  ...walkFiles('packages'),
+  ...walkFiles('nodes'),
+  ...walkFiles('plugins'),
+  ...walkFiles('scripts'),
+  ...walkFiles('tests/contracts'),
+]
 
 for (const relFile of allFiles) {
   const absFile = path.join(ROOT, relFile)
   const raw = fs.readFileSync(absFile, 'utf8')
   const lines = raw.split(/\r?\n/)
-  const isTest = relFile.includes('/test/') || /\.(spec|test)\.(ts|tsx|js|mjs)$/.test(relFile)
+  const isTest =
+    relFile.includes('/test/') ||
+    relFile.startsWith('tests/') ||
+    /\.(spec|test)\.(ts|tsx|js|mjs)$/.test(relFile)
 
   if (lines.length > MAX_LINES) {
     errors.push(
@@ -83,9 +115,10 @@ for (const relFile of allFiles) {
     )
   }
 
-  if (!isTest) {
+  const isJsTs = /\.(ts|tsx|js|mjs|vue)$/.test(relFile)
+  if (!isTest && isJsTs) {
     lines.forEach((line, idx) => {
-      if (/@ts-(ignore|expect-error|nocheck)\b/.test(line)) {
+      if (TS_SUPPRESS_RE.test(line)) {
         errors.push(
           `[no-ts-suppression] ${relFile}:${idx + 1} uses TypeScript error suppression. Fix the underlying type contract instead.`,
         )
@@ -93,6 +126,7 @@ for (const relFile of allFiles) {
     })
   }
 
+  if (!isJsTs) continue
   const specs = extractImports(raw)
   for (const rule of cfg.archRules || []) {
     if (!globToRegex(rule.from).test(relFile)) continue
@@ -109,9 +143,43 @@ for (const relFile of allFiles) {
       }
     }
   }
+
+  // Dynamic reverse-dependency ban: packages/* and nodes/* must not import any plugins/* package
+  if (/^(?:packages|nodes)\/[^/]+\/src\//.test(relFile)) {
+    for (const spec of specs) {
+      for (const pluginName of pluginPkgNames) {
+        if (spec === pluginName || spec.startsWith(`${pluginName}/`)) {
+          errors.push(
+            `[no-plugin-reverse-dep] ${relFile} imports plugin package "${spec}" (from plugins/*). Base packages and device nodes must never depend on plugins.`,
+          )
+        }
+      }
+    }
+  }
 }
 
-// Workspace typecheck coverage check
+// Static ban on top-level `export const inject` in DSH plugin entrypoints
+const dshEntryFiles = ['packages/dsh-gateway/src/index.ts']
+const pluginsDir = path.join(ROOT, 'plugins')
+if (fs.existsSync(pluginsDir)) {
+  for (const ent of fs.readdirSync(pluginsDir, { withFileTypes: true })) {
+    if (!ent.isDirectory()) continue
+    const relEntry = `plugins/${ent.name}/src/index.ts`
+    if (fs.existsSync(path.join(ROOT, relEntry))) dshEntryFiles.push(relEntry)
+  }
+}
+for (const relEntry of dshEntryFiles) {
+  const absEntry = path.join(ROOT, relEntry)
+  if (!fs.existsSync(absEntry)) continue
+  const cleaned = stripComments(fs.readFileSync(absEntry, 'utf8'))
+  if (TOP_LEVEL_INJECT_RE.test(cleaned)) {
+    errors.push(
+      `[no-top-level-inject] ${relEntry} must not export top-level "inject"; use lazy ctx.inject(..., subCtx => ...) with subCtx.effect cleanup.`,
+    )
+  }
+}
+
+// Workspace build & typecheck script coverage check
 for (const group of ['packages', 'nodes', 'plugins']) {
   const groupDir = path.join(ROOT, group)
   if (!fs.existsSync(groupDir)) continue
@@ -120,6 +188,11 @@ for (const group of ['packages', 'nodes', 'plugins']) {
     const pkgJsonPath = path.join(groupDir, ent.name, 'package.json')
     if (!fs.existsSync(pkgJsonPath)) continue
     const pkgJson = JSON.parse(fs.readFileSync(pkgJsonPath, 'utf8'))
+    if (!pkgJson?.scripts?.build) {
+      errors.push(
+        `[workspace-build-coverage] ${group}/${ent.name}/package.json is missing "scripts.build".`,
+      )
+    }
     if (!pkgJson?.scripts?.typecheck) {
       errors.push(
         `[workspace-typecheck-coverage] ${group}/${ent.name}/package.json is missing "scripts.typecheck".`,
@@ -128,7 +201,7 @@ for (const group of ['packages', 'nodes', 'plugins']) {
   }
 }
 
-// DSH 0.3.0 plugin manifest check for packages/dsh-gateway and all plugins/*
+// DSH 0.3.x / 0.4.x plugin manifest check for packages/dsh-gateway and all plugins/*
 function validateDshManifest(relPkgDir) {
   const pkgPath = path.join(ROOT, relPkgDir, 'package.json')
   if (!fs.existsSync(pkgPath)) {
@@ -137,7 +210,8 @@ function validateDshManifest(relPkgDir) {
   }
   const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'))
   const dshEngine = pkg?.engines?.dsh
-  const validDshEngineRe = /^\^(?:0\.3\.0-rc\.1|0\.4\.0(?:-[0-9A-Za-z.-]+)?)(?:\s*\|\|\s*\^0\.4\.0(?:-[0-9A-Za-z.-]+)?)?$/
+  const validDshEngineRe =
+    /^\^(?:0\.3\.0-rc\.1|0\.4\.0(?:-[0-9A-Za-z.-]+)?)(?:\s*\|\|\s*\^0\.4\.0(?:-[0-9A-Za-z.-]+)?)?$/
   if (typeof dshEngine !== 'string' || !validDshEngineRe.test(dshEngine)) {
     errors.push(
       `[dsh-manifest] ${relPkgDir} engines.dsh must match "^0.3.0-rc.1" (optionally "|| ^0.4.0*"), got "${dshEngine}".`,
@@ -179,7 +253,6 @@ function validateDshManifest(relPkgDir) {
 
 validateDshManifest('packages/dsh-gateway')
 
-const pluginsDir = path.join(ROOT, 'plugins')
 if (fs.existsSync(pluginsDir)) {
   for (const ent of fs.readdirSync(pluginsDir, { withFileTypes: true })) {
     if (!ent.isDirectory()) continue
@@ -197,5 +270,5 @@ if (errors.length > 0) {
 }
 
 console.log(
-  `✅ Architecture check passed (${allFiles.length} files, ${cfg.archRules.length} archRules, DSH 0.3.0 manifest valid, maxFileLines <= ${MAX_LINES}).`,
+  `✅ Architecture check passed (${allFiles.length} files, ${cfg.archRules.length} archRules, ${pluginPkgNames.length} plugin(s), DSH 0.3.x/0.4.x manifest valid, maxFileLines <= ${MAX_LINES}).`,
 )

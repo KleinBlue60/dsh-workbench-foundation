@@ -8,10 +8,12 @@ import {
   isTaskGateBlocked,
   safeExternalUrl,
 } from '../domain-helpers.js'
-import type { ActiveModal, TaskAcceptanceItem, TaskRecord } from '../types-client.js'
+import type { ActiveModal, TaskRecord } from '../types-client.js'
 import type { UseTaskBoardState } from '../use-task-board.js'
+import { AttachmentUploader } from './attachment-uploader.js'
 import { ChatStream } from './chat-stream.js'
-import { CheckSvg, IconChevronLeft, IconChevronRight, IconMore } from './icons.js'
+import { IconChevronLeft, IconChevronRight, IconMore } from './icons.js'
+import { TestingVerdictPanel } from './testing-verdict-panel.js'
 
 export function MobileTaskPage({
   task,
@@ -38,31 +40,21 @@ export function MobileTaskPage({
 }) {
   const [moreOpen, setMoreOpen] = useState(false)
   const [specDraft, setSpecDraft] = useState(task.lockedSpecText ?? task.summary ?? task.title)
-  const [items, setItems] = useState<TaskAcceptanceItem[]>(task.acceptanceItems)
-  const [reworkNote, setReworkNote] = useState('')
-  const [attachments, setAttachments] = useState<string[]>([])
 
   useEffect(() => {
     setSpecDraft(task.lockedSpecText ?? task.summary ?? task.title)
-    setItems(task.acceptanceItems)
-    setReworkNote('')
-    setAttachments([])
     void board.loadTaskDetail(task.id)
   }, [task.id, task.specVersion])
 
-  useEffect(() => {
-    setItems(task.acceptanceItems)
-  }, [task.acceptanceItems])
-
   const offline = isMutationBlockedOffline(board.connectionState)
   const messages = board.messagesByTask[task.id] ?? []
+  const taskAttachments = board.attachmentsByTask[task.id] ?? []
   const runs = board.runsByTask[task.id] ?? []
   const offlineMsgs = board.offlineQueue.filter((q) => q.taskId === task.id)
   const specPrompts = board.specPromptsByTask[task.id] ?? []
   const gateBlocked = isTaskGateBlocked(task, board.gatesByTask)
   const previews = board.previews.filter((p) => p.taskId === task.id && p.status !== 'stopped')
   const isTerminal = task.stage === 'done' || task.stage === 'cancelled'
-  const hasIssueItem = items.some((i) => i.status === 'issue')
   const implNodeIds = runs.filter((r) => r.role === 'implement').map((r) => r.nodeId)
   const activeRun = [...runs].reverse().find((r) => r.status === 'running')
 
@@ -87,7 +79,11 @@ export function MobileTaskPage({
   if (sessionOpen) {
     const ordered = sessionFocusId
       ? [...runs].sort((a, b) =>
-          a.sessionId === sessionFocusId ? -1 : b.sessionId === sessionFocusId ? 1 : a.createdAt - b.createdAt,
+          a.sessionId === sessionFocusId
+            ? -1
+            : b.sessionId === sessionFocusId
+              ? 1
+              : a.createdAt - b.createdAt,
         )
       : runs
     return (
@@ -108,9 +104,14 @@ export function MobileTaskPage({
             ) : (
               <div className="tb-sess-timeline">
                 {ordered.map((run) => (
-                  <div key={run.id} className={`tb-sess-step${run.status === 'accepted' ? ' is-ok' : ''}`}>
+                  <div
+                    key={run.id}
+                    className={`tb-sess-step${run.status === 'accepted' ? ' is-ok' : ''}`}
+                  >
                     <div className="tb-sess-step-head">
-                      <span>{board.nodesById[run.nodeId]?.displayName ?? run.nodeId} · {run.role}</span>
+                      <span>
+                        {board.nodesById[run.nodeId]?.displayName ?? run.nodeId} · {run.role}
+                      </span>
                       <span className="tb-sess-step-tag">{formatShortTime(run.createdAt)}</span>
                     </div>
                     <div className="tb-sess-meta-path tb-row-between">
@@ -134,23 +135,6 @@ export function MobileTaskPage({
         </div>
       </div>
     )
-  }
-
-  const handleVerdict = async (
-    verdict: 'approve_local_merge' | 'approve_pr' | 'partial_pass' | 'reject_impl' | 'reject_spec',
-  ) => {
-    const ok = await board.submitTestingVerdict({
-      task,
-      verdict,
-      items,
-      note: reworkNote.trim() || undefined,
-      attachments,
-    })
-    if (ok) {
-      // §5.4 Rule 5: Clear draft immediately after full persistence.
-      setReworkNote('')
-      setAttachments([])
-    }
   }
 
   return (
@@ -232,7 +216,6 @@ export function MobileTaskPage({
         </>
       ) : null}
 
-      {/* Top 2-Tab Switcher: Left [协作对话 (N)] | Right [当前处理] */}
       <div className="tb-m-task-seg-wrap">
         <div className="tb-m-task-seg">
           <button
@@ -256,12 +239,16 @@ export function MobileTaskPage({
       {activeTab === 'chat' ? (
         <ChatStream
           task={task}
+          api={board.api}
           messages={messages}
+          attachments={taskAttachments}
           offlineMessages={offlineMsgs}
           specPrompts={specPrompts}
           nodes={board.nodes}
           nodesById={board.nodesById}
           connectionState={board.connectionState}
+          onUploadAttachment={(file) => board.uploadTaskAttachment(task.id, file)}
+          onDeleteAttachment={(attId) => board.deleteTaskAttachment(task.id, attId)}
           onSend={(content, opts) => board.sendTaskMessage(task, content, opts)}
           onResolveSpecPrompt={(localId, action) =>
             board.resolveSpecPrompt(task.id, localId, action)
@@ -317,7 +304,9 @@ export function MobileTaskPage({
                 type="button"
                 className="tb-btn tb-btn-primary tb-btn-block"
                 disabled={offline}
-                onClick={() => void board.transitionStage(task.id, 'developing', 'gate_rejected_rework')}
+                onClick={() =>
+                  void board.transitionStage(task.id, 'developing', 'gate_rejected_rework')
+                }
               >
                 退回重新修改
               </button>
@@ -328,8 +317,17 @@ export function MobileTaskPage({
             <div className="tb-m-work-card">
               <div className="tb-m-work-head">
                 <span>
-                  <span className="tb-dot is-pulse" style={{ background: 'var(--tb-c-doing)', marginRight: 6 }} />
-                  AI 正在执行（{activeRun.role === 'research' ? '摸底分析' : activeRun.role === 'implement' ? '开发实现' : '独立盲审'}中）…
+                  <span
+                    className="tb-dot is-pulse"
+                    style={{ background: 'var(--tb-c-doing)', marginRight: 6 }}
+                  />
+                  AI 正在执行（
+                  {activeRun.role === 'research'
+                    ? '摸底分析'
+                    : activeRun.role === 'implement'
+                      ? '开发实现'
+                      : '独立盲审'}
+                  中）…
                 </span>
                 <button
                   type="button"
@@ -342,7 +340,6 @@ export function MobileTaskPage({
             </div>
           ) : null}
 
-          {/* Universal Delivery Card (device-aware, NO mobile CLI runner form, NO <iframe>) */}
           <div className="tb-m-work-card">
             <div className="tb-m-work-head">
               <strong>{getStageLabel(task.stage)}</strong>
@@ -352,7 +349,11 @@ export function MobileTaskPage({
               <div className="tb-notice tb-notice-info">
                 此成品为电脑端专属工具/脚本，手机端仅展示摘要与核对要点，不提供试跑表单。
                 <div className="tb-actions" style={{ marginTop: 8 }}>
-                  <button type="button" className="tb-btn tb-btn-sm" onClick={() => onChangeTab('chat')}>
+                  <button
+                    type="button"
+                    className="tb-btn tb-btn-sm"
+                    onClick={() => onChangeTab('chat')}
+                  >
                     去对话留言
                   </button>
                   <button
@@ -408,98 +409,28 @@ export function MobileTaskPage({
           ) : null}
 
           {task.stage === 'testing' ? (
+            <TestingVerdictPanel
+              task={task}
+              board={board}
+              offline={offline}
+              variant="mobile"
+              onApprovePreflight={() =>
+                onOpenModal({ kind: 'preflight', task, mode: board.prefs.defaultFinishMode })
+              }
+            />
+          ) : null}
+
+          {task.stage !== 'testing' ? (
             <div className="tb-m-work-card">
-              <div className="tb-sec-label">对照你提的要求（发现不对再标出来）</div>
-              <div className="tb-checks">
-                {items.map((item, idx) => (
-                  <div key={item.id} className="tb-check-row">
-                    <div className="tb-check-top">
-                      <span className="tb-check-text">{item.label}</span>
-                      <div className="tb-check-btns">
-                        <button
-                          type="button"
-                          className={`tb-seg-btn${item.status === 'passed' ? ' is-pass' : ''}`}
-                          onClick={() =>
-                            setItems((prev) =>
-                              prev.map((it, i) =>
-                                i === idx ? { ...it, status: it.status === 'passed' ? 'pending' : 'passed' } : it,
-                              ),
-                            )
-                          }
-                        >
-                          <CheckSvg animate={item.status === 'passed'} />
-                        </button>
-                        <button
-                          type="button"
-                          className={`tb-seg-btn${item.status === 'issue' ? ' is-fail' : ''}`}
-                          onClick={() =>
-                            setItems((prev) =>
-                              prev.map((it, i) =>
-                                i === idx ? { ...it, status: it.status === 'issue' ? 'pending' : 'issue' } : it,
-                              ),
-                            )
-                          }
-                        >
-                          不对
-                        </button>
-                      </div>
-                    </div>
-                    {item.status === 'issue' ? (
-                      <input
-                        className="tb-input"
-                        value={item.note ?? ''}
-                        placeholder="备注问题细节…"
-                        onChange={(e) =>
-                          setItems((prev) =>
-                            prev.map((it, i) => (i === idx ? { ...it, note: e.target.value } : it)),
-                          )
-                        }
-                      />
-                    ) : null}
-                  </div>
-                ))}
-              </div>
-              <textarea
-                className="tb-textarea"
-                value={reworkNote}
-                placeholder="补充文字（退回时全量带入对话流）"
-                onChange={(e) => setReworkNote(e.target.value)}
+              <div className="tb-sec-label">任务附件（{taskAttachments.length}）</div>
+              <AttachmentUploader
+                api={board.api}
+                taskId={task.id}
+                attachments={taskAttachments}
+                disabled={offline || task.stage === 'cancelled'}
+                onUploadFile={(file) => board.uploadTaskAttachment(task.id, file)}
+                onRemoveAttachment={(attId) => board.deleteTaskAttachment(task.id, attId)}
               />
-              <div className="tb-actions">
-                <label className="tb-btn tb-btn-sm tb-btn-file">
-                  添加截图
-                  <input
-                    type="file"
-                    accept="image/*"
-                    multiple
-                    onChange={(e) => {
-                      const files = e.target.files
-                      if (!files) return
-                      const names = Array.from(files).map((f) => f.name)
-                      setAttachments((prev) => Array.from(new Set([...prev, ...names])))
-                    }}
-                  />
-                </label>
-                {attachments.map((n) => (
-                  <span key={n} className="tb-attach">{n}</span>
-                ))}
-              </div>
-              <button
-                type="button"
-                className="tb-btn tb-btn-primary tb-btn-block"
-                disabled={offline || hasIssueItem}
-                onClick={() => onOpenModal({ kind: 'preflight', task, mode: board.prefs.defaultFinishMode })}
-              >
-                满意，完成
-              </button>
-              <button
-                type="button"
-                className="tb-btn tb-btn-block"
-                disabled={offline}
-                onClick={() => void handleVerdict('reject_impl')}
-              >
-                退回重新修改
-              </button>
             </div>
           ) : null}
 

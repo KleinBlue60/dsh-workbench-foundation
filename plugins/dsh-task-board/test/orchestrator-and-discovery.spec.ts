@@ -322,8 +322,26 @@ describe('DshSessionOrchestrator & Preview Access / Auto-Resolving Finalize', ()
         }
         return { accepted: true }
       },
-      async wait(req) {
+      async wait(req, signal) {
         const title = sessionMeta.get(req.sessionId)?.title ?? ''
+        if (title.startsWith('[开发]') && title.includes('Slow task')) {
+          await new Promise<void>((resolve) => {
+            if (signal?.aborted) {
+              resolve()
+              return
+            }
+            const timer = setTimeout(resolve, 4_000)
+            signal?.addEventListener(
+              'abort',
+              () => {
+                clearTimeout(timer)
+                resolve()
+              },
+              { once: true },
+            )
+          })
+          return { reason: 'cancelled', state: { cursor: 1, running: false } }
+        }
         const text = title.startsWith('[摸底]')
           ? '现状：src/math.ts 只有 add。方案 1（推荐）：新增 clamp 并补单测。'
           : title.startsWith('[开发]')
@@ -467,12 +485,24 @@ describe('DshSessionOrchestrator & Preview Access / Auto-Resolving Finalize', ()
     const t2 = store.createTask({ projectId: proj.id, title: 'Slow task' })
     await waitForCondition(() => store.listMessages(t2.id).some((m) => m.senderKind === 'ai'))
     store.lockSpec({ taskId: t2.id, specText: 'v1', autoQueue: true })
-    await waitForCondition(() => orchestrator.getStatus().activeTurnCount === 0 && store.getTask(t2.id)?.stage === 'testing', 8000)
+    await waitForCondition(
+      () =>
+        orchestrator
+          .getStatus()
+          .activeTurns.some((turn) => turn.taskId === t2.id && turn.role === 'implement' && turn.sessionId.length > 0),
+      8000,
+    )
+    store.bumpSpecVersion({ taskId: t2.id, reason: 'mid-flight requirement change', returnToConfirm: true })
+    await waitForCondition(
+      () => cancelledSessions.length >= 1 && orchestrator.getStatus().activeTurnCount === 0,
+      8000,
+    )
+    expect(cancelledSessions.length).toBeGreaterThanOrEqual(1)
+    expect(store.getTask(t2.id)?.stage).toBe('confirm')
     const wt2 = getTaskWorktree(store, t2.id)
     if (wt2 && existsSync(wt2.worktreePath)) {
       removeTaskWorktree({ projectRoot: repoDir, worktreePath: wt2.worktreePath, dshHome, force: true })
     }
-    expect(cancelledSessions.length).toBeGreaterThanOrEqual(0)
   })
 
   it('revives offline dsh_local nodes, skips external_agent reviewers, fails on timeout, and fails closed on empty review', async () => {
@@ -546,5 +576,111 @@ describe('DshSessionOrchestrator & Preview Access / Auto-Resolving Finalize', ()
     expect(store.getTask(tRev.id)?.stage).not.toBe('testing')
     const revMsg = store.listMessages(tRev.id).find((m) => m.content.includes('Fail-Closed'))
     expect(revMsg).toBeTruthy()
+  })
+
+  it('handles DSH 0.4.0 sync SessionController.cancel (return & throw) and reuses existing workspace via findByMainDirectory', async () => {
+    const repoDir = initTempGitRepo()
+    const dshHome = makeTempDir('tb-040-home-')
+    const store = new TaskBoardStore({ dbPath: ':memory:', dshHome })
+    const bus = new TaskBoardEventBus(store, { heartbeatMs: 60_000 })
+    const harnessPool = new HarnessPool(store)
+    const previewManager = new PreviewManager(store, { dshHome, apiPrefix: '/api/task-board' })
+    cleanupFns.push(async () => {
+      harnessPool.stop()
+      await previewManager.stop()
+      bus.disposeAll()
+      store.close()
+    })
+
+    const createdWith: Array<{ cwd?: string; workspaceId?: string }> = []
+    let wsCreateCalled = false
+    let wsFindCalled = 0
+    const cancelledCalls: string[] = []
+    let throwOnCancel = false
+    let sessionSeq = 0
+    let resolveWait: (() => void) | null = null
+
+    const mockSc: DshSessionControllerLike = {
+      async create(req) {
+        createdWith.push({ cwd: req.cwd, workspaceId: req.workspaceId })
+        sessionSeq += 1
+        return { sessionId: `s040_${sessionSeq}` }
+      },
+      async prompt() {
+        return { accepted: true }
+      },
+      async wait() {
+        await new Promise<void>((res) => {
+          resolveWait = res
+        })
+        return { reason: 'idle', state: { cursor: 1, running: false }, output: { records: [] } }
+      },
+      cancel({ sessionId }) {
+        cancelledCalls.push(sessionId)
+        if (throwOnCancel) throw new Error('session/not-found')
+        return { accepted: true }
+      },
+    }
+
+    const orch = new DshSessionOrchestrator({
+      store,
+      bus,
+      harnessPool,
+      previewManager,
+      sessionController: mockSc,
+      workspaceRegistry: {
+        async findByMainDirectory() {
+          wsFindCalled += 1
+          return [{ id: 'ws_existing' }]
+        },
+        async create() {
+          wsCreateCalled = true
+          return { id: 'ws_new' }
+        },
+      },
+      dshHome,
+    })
+    orch.start()
+    cleanupFns.push(() => {
+      resolveWait?.()
+      orch.stop()
+    })
+
+    store.upsertNode({ id: 'dsh:default', displayName: 'Default', kind: 'dsh_local', connState: 'active_online' })
+    const proj = store.createProject({ name: 'ReuseProj', rootPath: repoDir, isGitRepo: true, defaultBranch: 'main' })
+    const task = store.createTask({ projectId: proj.id, title: 'Sync cancel test' })
+
+    await waitForCondition(() => orch.getStatus().activeTurns.some((t) => t.taskId === task.id && t.sessionId === 's040_1'))
+    expect(wsFindCalled).toBe(1)
+    expect(wsCreateCalled).toBe(false)
+    expect(createdWith[0]).toEqual({ cwd: undefined, workspaceId: 'ws_existing' })
+
+    // 1. Sync return `{ accepted: true }` must not throw `.catch is not a function`
+    orch.stop()
+    await waitForCondition(() => cancelledCalls.includes('s040_1'))
+    expect(cancelledCalls).toContain('s040_1')
+    resolveWait?.()
+
+    // 2. Sync throw `Error('session/not-found')` must be swallowed cleanly
+    throwOnCancel = true
+    resolveWait = null
+    const orch2 = new DshSessionOrchestrator({
+      store,
+      bus,
+      harnessPool,
+      previewManager,
+      sessionController: mockSc,
+      dshHome,
+    })
+    orch2.start()
+    cleanupFns.push(() => {
+      resolveWait?.()
+      orch2.stop()
+    })
+    const task2 = store.createTask({ projectId: proj.id, title: 'Sync throw test' })
+    await waitForCondition(() => orch2.getStatus().activeTurns.some((t) => t.taskId === task2.id && t.sessionId === 's040_2'))
+    expect(() => orch2.stop()).not.toThrow()
+    await waitForCondition(() => cancelledCalls.includes('s040_2'))
+    resolveWait?.()
   })
 })

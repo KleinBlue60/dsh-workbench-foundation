@@ -3733,18 +3733,27 @@ dependencies = [
 ]
 
 [[package]]
-name = "workbench-transport-iroh"
+name = "workbench-iroh-core"
 version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
+ "bytes",
  "hex",
  "iroh",
- "napi",
- "napi-build",
- "napi-derive",
  "serde",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "workbench-transport-iroh"
+version = "0.2.0"
+dependencies = [
+ "napi",
+ "napi-build",
+ "napi-derive",
+ "tokio",
+ "workbench-iroh-core",
 ]
 
 [[package]]
