@@ -3,30 +3,121 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { Duplex } from 'node:stream'
 import { WebSocketServer, type WebSocket } from 'ws'
 import {
+  DEFAULT_TENANT_ID,
   PROTOCOL_VERSION,
+  normalizeTenantId,
   validateWireFrame,
   type TransportChannel,
+  type TransportSendOptions,
   type WireFrame,
 } from '@workbench/protocol'
 import type { DeviceCapabilityBus } from './bus.js'
 
+export const WORKBENCH_WS_SUBPROTOCOL = 'workbench.v2' as const
+
+export interface WsNodeTokenEntry {
+  token: string
+  tenantId?: string
+  allowedNodeIds?: readonly string[]
+}
+
 export interface WsGatewayServerOptions {
   host?: string
   port?: number
+  /** Legacy shared token (used for admin and default-tenant WS nodes when nodeTokens is omitted). */
   authToken?: string
+  /** Admin token strictly required for HTTP management endpoints (/nodes). */
+  adminToken?: string
+  /** Tenant-scoped node tokens for WebSocket /ws connections. */
+  nodeTokens?: Record<string, string> | readonly WsNodeTokenEntry[]
   allowedOrigins?: string[]
+  allowedHosts?: string[]
   maxPayloadBytes?: number
   handshakeTimeoutMs?: number
 }
 
+interface NormalizedNodeToken {
+  token: string
+  tenantId: string
+  allowedNodeIds?: readonly string[]
+}
+
 const DEFAULT_MAX_PAYLOAD = 4 * 1024 * 1024
 const MAX_CLOSE_REASON_BYTES = 120
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1'])
 
 function formatUrlHost(host: string): string {
   if (host.includes(':') && !host.startsWith('[')) {
     return `[${host}]`
   }
   return host
+}
+
+function stripIpv6Brackets(host: string): string {
+  const lower = host.trim().toLowerCase()
+  return lower.startsWith('[') && lower.endsWith(']') ? lower.slice(1, -1) : lower
+}
+
+function parseHostHeader(rawHost: string): { hostname: string; port?: number } | null {
+  const trimmed = rawHost.trim()
+  if (!trimmed || /[\s/@\\]/.test(trimmed)) return null
+
+  if (trimmed.startsWith('[')) {
+    const closeIdx = trimmed.indexOf(']')
+    if (closeIdx <= 1) return null
+    const hostname = trimmed.slice(1, closeIdx).toLowerCase()
+    const rest = trimmed.slice(closeIdx + 1)
+    if (!rest) return { hostname }
+    if (!rest.startsWith(':')) return null
+    const portStr = rest.slice(1)
+    if (!/^\d{1,5}$/.test(portStr)) return null
+    const port = Number.parseInt(portStr, 10)
+    if (port < 1 || port > 65535) return null
+    return { hostname, port }
+  }
+
+  const colonIdx = trimmed.lastIndexOf(':')
+  if (colonIdx !== -1 && trimmed.indexOf(':') === colonIdx) {
+    const hostname = trimmed.slice(0, colonIdx).toLowerCase()
+    const portStr = trimmed.slice(colonIdx + 1)
+    if (!hostname || !/^\d{1,5}$/.test(portStr)) return null
+    const port = Number.parseInt(portStr, 10)
+    if (port < 1 || port > 65535) return null
+    return { hostname, port }
+  }
+
+  if (trimmed.includes(':')) return null
+  return { hostname: trimmed.toLowerCase() }
+}
+
+function isAllowedHostHeader(
+  rawHost: string | undefined,
+  boundHost: string,
+  actualPort: number,
+  extraAllowedHosts: readonly string[],
+): { ok: true } | { ok: false; missing: boolean } {
+  if (typeof rawHost !== 'string' || rawHost.trim().length === 0) {
+    return { ok: false, missing: true }
+  }
+  const parsed = parseHostHeader(rawHost)
+  if (!parsed) {
+    return { ok: false, missing: false }
+  }
+  if (parsed.port !== undefined && actualPort > 0 && parsed.port !== actualPort) {
+    return { ok: false, missing: false }
+  }
+
+  const normBound = stripIpv6Brackets(boundHost)
+  if (parsed.hostname === normBound) return { ok: true }
+  if (LOOPBACK_HOSTS.has(normBound) && LOOPBACK_HOSTS.has(parsed.hostname)) {
+    return { ok: true }
+  }
+  for (const allowed of extraAllowedHosts) {
+    if (parsed.hostname === stripIpv6Brackets(allowed)) {
+      return { ok: true }
+    }
+  }
+  return { ok: false, missing: false }
 }
 
 function parseRequestUrl(rawUrl: string | undefined, host: string, port: number): URL | null {
@@ -48,8 +139,7 @@ function truncateCloseReason(reason: string): string {
   const buf = Buffer.from(reason, 'utf8')
   if (buf.length <= MAX_CLOSE_REASON_BYTES) return reason
   let end = MAX_CLOSE_REASON_BYTES
-  // Avoid splitting a multi-byte UTF-8 sequence
-  while (end > 0 && (buf[end] & 0xc0) === 0x80) {
+  while (end > 0 && (buf[end]! & 0xc0) === 0x80) {
     end -= 1
   }
   return buf.subarray(0, end).toString('utf8')
@@ -76,20 +166,63 @@ function isAllowedOrigin(origin: string, extraAllowed: readonly string[]): boole
   }
 }
 
-function extractRequestToken(req: IncomingMessage): { token?: string; subprotocol?: string } {
+interface ExtractedAuth {
+  token?: string
+  viaSubprotocol: boolean
+  hasWorkbenchSubprotocol: boolean
+}
+
+function extractRequestToken(req: IncomingMessage): ExtractedAuth {
+  const rawProto = req.headers['sec-websocket-protocol']
+  const offered =
+    typeof rawProto === 'string'
+      ? rawProto
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : []
+  const hasWorkbenchSubprotocol = offered.includes(WORKBENCH_WS_SUBPROTOCOL)
+
   const auth = req.headers.authorization
   if (typeof auth === 'string' && auth.startsWith('Bearer ')) {
-    return { token: auth.slice('Bearer '.length).trim() }
+    return {
+      token: auth.slice('Bearer '.length).trim(),
+      viaSubprotocol: false,
+      hasWorkbenchSubprotocol,
+    }
   }
-  const rawProto = req.headers['sec-websocket-protocol']
-  if (typeof rawProto === 'string') {
-    for (const part of rawProto.split(',').map((s) => s.trim())) {
-      if (part.startsWith('wb-token.')) {
-        return { token: part.slice('wb-token.'.length), subprotocol: part }
+
+  for (const part of offered) {
+    if (part.startsWith('wb-token.')) {
+      return {
+        token: part.slice('wb-token.'.length),
+        viaSubprotocol: true,
+        hasWorkbenchSubprotocol,
       }
     }
   }
-  return {}
+  return { viaSubprotocol: false, hasWorkbenchSubprotocol }
+}
+
+function normalizeNodeTokens(
+  raw: Record<string, string> | readonly WsNodeTokenEntry[] | undefined,
+): NormalizedNodeToken[] | undefined {
+  if (raw === undefined) return undefined
+  if (Array.isArray(raw)) {
+    return raw.map((entry) => ({
+      token: entry.token,
+      tenantId: normalizeTenantId(entry.tenantId),
+      allowedNodeIds: entry.allowedNodeIds,
+    }))
+  }
+  const out: NormalizedNodeToken[] = []
+  for (const [tenantId, token] of Object.entries(raw)) {
+    out.push({
+      token,
+      tenantId: normalizeTenantId(tenantId),
+    })
+  }
+  return out
 }
 
 class WsServerTransport implements TransportChannel {
@@ -183,7 +316,7 @@ class WsServerTransport implements TransportChannel {
     }
   }
 
-  async send(frame: WireFrame): Promise<void> {
+  async send(frame: WireFrame, _opts?: TransportSendOptions): Promise<void> {
     if (this.closed || this.ws.readyState !== 1) {
       throw new Error('WsServerTransport is closed')
     }
@@ -232,15 +365,26 @@ function rejectUpgrade(socket: Duplex, status: number, text: string): void {
   }
 }
 
+function writeJson(res: ServerResponse, status: number, body: Record<string, unknown>): void {
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+  })
+  res.end(JSON.stringify(body))
+}
+
 /**
  * Authenticated WebSocket + status HTTP gateway for remote device nodes (`remote-node` trust tier).
  */
 export class WsGatewayServer {
+  readonly adminToken: string
   readonly authToken: string
+  private readonly nodeTokens?: NormalizedNodeToken[]
   private readonly bus: DeviceCapabilityBus
   private readonly host: string
   private readonly requestedPort: number
   private readonly allowedOrigins: string[]
+  private readonly allowedHosts: string[]
   private readonly maxPayloadBytes: number
   private readonly handshakeTimeoutMs: number
   private httpServer?: Server
@@ -251,8 +395,11 @@ export class WsGatewayServer {
     this.bus = bus
     this.host = options.host ?? '127.0.0.1'
     this.requestedPort = options.port ?? 0
-    this.authToken = options.authToken ?? randomBytes(32).toString('hex')
+    this.adminToken = options.adminToken ?? options.authToken ?? randomBytes(32).toString('hex')
+    this.authToken = this.adminToken
+    this.nodeTokens = normalizeNodeTokens(options.nodeTokens)
     this.allowedOrigins = options.allowedOrigins ?? []
+    this.allowedHosts = options.allowedHosts ?? []
     this.maxPayloadBytes = options.maxPayloadBytes ?? DEFAULT_MAX_PAYLOAD
     this.handshakeTimeoutMs = options.handshakeTimeoutMs ?? 10_000
   }
@@ -265,6 +412,30 @@ export class WsGatewayServer {
     return `ws://${formatUrlHost(this.host)}:${this.actualPort}/ws`
   }
 
+  private authenticateWsToken(
+    token: string | undefined,
+  ): { ok: true; tenantId: string; allowedNodeIds?: readonly string[] } | { ok: false } {
+    if (!token) return { ok: false }
+    if (this.nodeTokens !== undefined) {
+      let matched: NormalizedNodeToken | undefined
+      for (const entry of this.nodeTokens) {
+        if (entry.token && safeTokenEquals(token, entry.token)) {
+          matched = entry
+        }
+      }
+      if (!matched) return { ok: false }
+      return {
+        ok: true,
+        tenantId: matched.tenantId,
+        allowedNodeIds: matched.allowedNodeIds,
+      }
+    }
+    if (safeTokenEquals(token, this.authToken)) {
+      return { ok: true, tenantId: DEFAULT_TENANT_ID }
+    }
+    return { ok: false }
+  }
+
   async start(): Promise<void> {
     if (this.httpServer) return
 
@@ -272,10 +443,8 @@ export class WsGatewayServer {
       noServer: true,
       maxPayload: this.maxPayloadBytes,
       handleProtocols: (protocols) => {
-        for (const p of protocols) {
-          if (p.startsWith('wb-token.')) return p
-        }
-        return false
+        // Echo ONLY the application subprotocol; NEVER echo wb-token.<secret> in HTTP 101!
+        return protocols.has(WORKBENCH_WS_SUBPROTOCOL) ? WORKBENCH_WS_SUBPROTOCOL : false
       },
     })
     this.wss = wss
@@ -301,46 +470,53 @@ export class WsGatewayServer {
   }
 
   private handleHttp(req: IncomingMessage, res: ServerResponse): void {
+    const hostCheck = isAllowedHostHeader(
+      req.headers.host,
+      this.host,
+      this.actualPort,
+      this.allowedHosts,
+    )
+    if (!hostCheck.ok) {
+      writeJson(res, hostCheck.missing ? 400 : 403, {
+        ok: false,
+        code: hostCheck.missing ? 'INVALID_HOST' : 'FORBIDDEN_HOST',
+      })
+      return
+    }
+
     const url = parseRequestUrl(req.url, this.host, this.actualPort)
     if (!url) {
-      res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' })
-      res.end(JSON.stringify({ ok: false, code: 'INVALID_URL' }))
+      writeJson(res, 400, { ok: false, code: 'INVALID_URL' })
       return
     }
     if (url.searchParams.has('token')) {
-      res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' })
-      res.end(JSON.stringify({ ok: false, code: 'TOKEN_IN_QUERY_FORBIDDEN' }))
+      writeJson(res, 400, { ok: false, code: 'TOKEN_IN_QUERY_FORBIDDEN' })
       return
     }
 
     const origin = req.headers.origin
     if (typeof origin === 'string' && !isAllowedOrigin(origin, this.allowedOrigins)) {
-      res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' })
-      res.end(JSON.stringify({ ok: false, code: 'FORBIDDEN_ORIGIN' }))
+      writeJson(res, 403, { ok: false, code: 'FORBIDDEN_ORIGIN' })
       return
     }
 
     if (url.pathname === '/health' && req.method === 'GET') {
-      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' })
-      res.end(JSON.stringify({ ok: true }))
+      writeJson(res, 200, { ok: true })
       return
     }
 
     const { token } = extractRequestToken(req)
-    if (!token || !safeTokenEquals(token, this.authToken)) {
-      res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' })
-      res.end(JSON.stringify({ ok: false, code: 'UNAUTHORIZED' }))
+    if (!token || !safeTokenEquals(token, this.adminToken)) {
+      writeJson(res, 401, { ok: false, code: 'UNAUTHORIZED' })
       return
     }
 
     if (url.pathname === '/nodes' && req.method === 'GET') {
-      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' })
-      res.end(JSON.stringify({ ok: true, nodes: this.bus.listNodes() }))
+      writeJson(res, 200, { ok: true, nodes: this.bus.listNodes() })
       return
     }
 
-    res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' })
-    res.end(JSON.stringify({ ok: false, code: 'NOT_FOUND' }))
+    writeJson(res, 404, { ok: false, code: 'NOT_FOUND' })
   }
 
   private handleUpgrade(
@@ -349,6 +525,17 @@ export class WsGatewayServer {
     head: Buffer,
     wss: WebSocketServer,
   ): void {
+    const hostCheck = isAllowedHostHeader(
+      req.headers.host,
+      this.host,
+      this.actualPort,
+      this.allowedHosts,
+    )
+    if (!hostCheck.ok) {
+      rejectUpgrade(socket, hostCheck.missing ? 400 : 403, hostCheck.missing ? 'Bad Request' : 'Forbidden Host')
+      return
+    }
+
     const url = parseRequestUrl(req.url, this.host, this.actualPort)
     if (!url) {
       rejectUpgrade(socket, 400, 'Bad Request')
@@ -369,8 +556,14 @@ export class WsGatewayServer {
       return
     }
 
-    const { token } = extractRequestToken(req)
-    if (!token || !safeTokenEquals(token, this.authToken)) {
+    const auth = extractRequestToken(req)
+    if (auth.viaSubprotocol && !auth.hasWorkbenchSubprotocol) {
+      rejectUpgrade(socket, 400, 'MISSING_WORKBENCH_SUBPROTOCOL')
+      return
+    }
+
+    const verified = this.authenticateWsToken(auth.token)
+    if (!verified.ok) {
       rejectUpgrade(socket, 401, 'Unauthorized')
       return
     }
@@ -381,6 +574,8 @@ export class WsGatewayServer {
         .attachTransport(transport, {
           expectedTrustTier: 'remote-node',
           handshakeTimeoutMs: this.handshakeTimeoutMs,
+          tenantId: verified.tenantId,
+          allowedNodeIds: verified.allowedNodeIds,
         })
         .catch(() => {
           // Handshake errors already close the transport cleanly

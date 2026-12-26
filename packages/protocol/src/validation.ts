@@ -18,6 +18,15 @@ export interface ValidationResult<T> {
   error?: string
 }
 
+export const MAX_ID_LENGTH = 128
+export const MAX_IDEMPOTENCY_KEY_LENGTH = 128
+export const MAX_NAME_LENGTH = 128
+export const MAX_VERSION_LENGTH = 128
+export const MAX_DESCRIPTION_LENGTH = 512
+export const MAX_PROVIDES_COUNT = 128
+export const MAX_REQUIRES_COUNT = 128
+export const MAX_AUTH_TOKEN_LENGTH = 1024
+
 const SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 const TRUST_TIERS = new Set<TrustTier>(['owner-inproc', 'isolated-proc', 'remote-node'])
 const CAP_KINDS = new Set<CapabilityKind>(['command', 'state', 'event', 'stream'])
@@ -30,11 +39,19 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function isSafeId(value: unknown): value is string {
-  return typeof value === 'string' && SAFE_ID_RE.test(value)
+  return typeof value === 'string' && value.length <= MAX_ID_LENGTH && SAFE_ID_RE.test(value)
 }
 
-function isNonEmptyString(value: unknown): value is string {
-  return typeof value === 'string' && value.trim().length > 0
+function isNonEmptyString(value: unknown, maxLength?: number): value is string {
+  return (
+    typeof value === 'string' &&
+    value.trim().length > 0 &&
+    (maxLength === undefined || value.length <= maxLength)
+  )
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value)
 }
 
 function validateCapability(raw: unknown, idx: number): ValidationResult<CapabilityDescriptor> {
@@ -47,8 +64,11 @@ function validateCapability(raw: unknown, idx: number): ValidationResult<Capabil
   if (typeof raw.kind !== 'string' || !CAP_KINDS.has(raw.kind as CapabilityKind)) {
     return { ok: false, error: `provides[${idx}].kind is invalid` }
   }
-  if (typeof raw.description !== 'string') {
-    return { ok: false, error: `provides[${idx}].description must be a string` }
+  if (typeof raw.description !== 'string' || raw.description.length > MAX_DESCRIPTION_LENGTH) {
+    return {
+      ok: false,
+      error: `provides[${idx}].description must be a string <= ${MAX_DESCRIPTION_LENGTH} chars`,
+    }
   }
   if (raw.exposeToAgent !== undefined && typeof raw.exposeToAgent !== 'boolean') {
     return { ok: false, error: `provides[${idx}].exposeToAgent must be a boolean` }
@@ -76,7 +96,7 @@ export function validateNodeManifest(raw: unknown): ValidationResult<NodeManifes
   if (!isRecord(raw)) {
     return { ok: false, error: 'manifest must be an object' }
   }
-  if (!isNonEmptyString(raw.protocolVersion)) {
+  if (!isNonEmptyString(raw.protocolVersion, MAX_VERSION_LENGTH)) {
     return { ok: false, error: 'manifest.protocolVersion is required' }
   }
   if (raw.protocolVersion.split('.')[0] !== PROTOCOL_VERSION.split('.')[0]) {
@@ -88,17 +108,20 @@ export function validateNodeManifest(raw: unknown): ValidationResult<NodeManifes
   if (!isSafeId(raw.nodeId)) {
     return { ok: false, error: 'manifest.nodeId is invalid' }
   }
-  if (!isNonEmptyString(raw.name)) {
-    return { ok: false, error: 'manifest.name is required' }
+  if (!isNonEmptyString(raw.name, MAX_NAME_LENGTH)) {
+    return { ok: false, error: `manifest.name is required (<= ${MAX_NAME_LENGTH} chars)` }
   }
-  if (!isNonEmptyString(raw.version)) {
-    return { ok: false, error: 'manifest.version is required' }
+  if (!isNonEmptyString(raw.version, MAX_VERSION_LENGTH)) {
+    return { ok: false, error: `manifest.version is required (<= ${MAX_VERSION_LENGTH} chars)` }
   }
   if (typeof raw.trustTier !== 'string' || !TRUST_TIERS.has(raw.trustTier as TrustTier)) {
     return { ok: false, error: 'manifest.trustTier is invalid' }
   }
   if (!Array.isArray(raw.provides)) {
     return { ok: false, error: 'manifest.provides must be an array' }
+  }
+  if (raw.provides.length > MAX_PROVIDES_COUNT) {
+    return { ok: false, error: `manifest.provides exceeds max ${MAX_PROVIDES_COUNT} entries` }
   }
 
   const seenCaps = new Set<string>()
@@ -114,12 +137,20 @@ export function validateNodeManifest(raw: unknown): ValidationResult<NodeManifes
   }
 
   if (raw.requires !== undefined) {
-    if (!Array.isArray(raw.requires) || !raw.requires.every(isSafeId)) {
+    if (
+      !Array.isArray(raw.requires) ||
+      raw.requires.length > MAX_REQUIRES_COUNT ||
+      !raw.requires.every(isSafeId)
+    ) {
       return { ok: false, error: 'manifest.requires must be an array of safe identifiers' }
     }
   }
   if (raw.optionalRequires !== undefined) {
-    if (!Array.isArray(raw.optionalRequires) || !raw.optionalRequires.every(isSafeId)) {
+    if (
+      !Array.isArray(raw.optionalRequires) ||
+      raw.optionalRequires.length > MAX_REQUIRES_COUNT ||
+      !raw.optionalRequires.every(isSafeId)
+    ) {
       return { ok: false, error: 'manifest.optionalRequires must be an array of safe identifiers' }
     }
   }
@@ -128,7 +159,7 @@ export function validateNodeManifest(raw: unknown): ValidationResult<NodeManifes
 }
 
 export function validateWireFrame(raw: unknown): ValidationResult<WireFrame> {
-  if (!isRecord(raw) || !isNonEmptyString(raw.type)) {
+  if (!isRecord(raw) || !isNonEmptyString(raw.type, MAX_ID_LENGTH)) {
     return { ok: false, error: 'frame must be an object with a non-empty type' }
   }
 
@@ -136,20 +167,26 @@ export function validateWireFrame(raw: unknown): ValidationResult<WireFrame> {
     case 'hello': {
       const m = validateNodeManifest(raw.manifest)
       if (!m.ok) return { ok: false, error: m.error }
-      if (raw.authToken !== undefined && typeof raw.authToken !== 'string') {
-        return { ok: false, error: 'hello.authToken must be a string' }
+      if (
+        raw.authToken !== undefined &&
+        (typeof raw.authToken !== 'string' || raw.authToken.length > MAX_AUTH_TOKEN_LENGTH)
+      ) {
+        return { ok: false, error: 'hello.authToken must be a bounded string' }
       }
       return { ok: true, value: raw as unknown as WireFrame }
     }
     case 'hello:ack': {
-      if (typeof raw.ok !== 'boolean' || !isNonEmptyString(raw.protocolVersion)) {
+      if (
+        typeof raw.ok !== 'boolean' ||
+        !isNonEmptyString(raw.protocolVersion, MAX_VERSION_LENGTH)
+      ) {
         return { ok: false, error: 'hello:ack requires boolean ok and protocolVersion' }
       }
       return { ok: true, value: raw as unknown as WireFrame }
     }
     case 'rpc:req': {
-      if (!isNonEmptyString(raw.id) || !isSafeId(raw.method)) {
-        return { ok: false, error: 'rpc:req requires id and safe method' }
+      if (!isNonEmptyString(raw.id, MAX_ID_LENGTH) || !isSafeId(raw.method)) {
+        return { ok: false, error: 'rpc:req requires bounded id and safe method' }
       }
       if (raw.targetNodeId !== undefined && !isSafeId(raw.targetNodeId)) {
         return { ok: false, error: 'rpc:req.targetNodeId is invalid' }
@@ -157,8 +194,8 @@ export function validateWireFrame(raw: unknown): ValidationResult<WireFrame> {
       return { ok: true, value: raw as unknown as WireFrame }
     }
     case 'rpc:res': {
-      if (!isNonEmptyString(raw.id) || typeof raw.ok !== 'boolean') {
-        return { ok: false, error: 'rpc:res requires id and boolean ok' }
+      if (!isNonEmptyString(raw.id, MAX_ID_LENGTH) || typeof raw.ok !== 'boolean') {
+        return { ok: false, error: 'rpc:res requires bounded id and boolean ok' }
       }
       return { ok: true, value: raw as unknown as WireFrame }
     }
@@ -171,8 +208,8 @@ export function validateWireFrame(raw: unknown): ValidationResult<WireFrame> {
     }
     case 'state:snapshot':
     case 'state:patch': {
-      if (!isSafeId(raw.nodeId) || !isSafeId(raw.key) || typeof raw.version !== 'number') {
-        return { ok: false, error: `${raw.type} requires safe nodeId, key, and numeric version` }
+      if (!isSafeId(raw.nodeId) || !isSafeId(raw.key) || !isFiniteNumber(raw.version)) {
+        return { ok: false, error: `${raw.type} requires safe nodeId, key, and finite numeric version` }
       }
       return { ok: true, value: raw as unknown as WireFrame }
     }
@@ -183,25 +220,25 @@ export function validateWireFrame(raw: unknown): ValidationResult<WireFrame> {
       const env = raw.envelope
       if (
         !isSafeId(env.channelId) ||
-        typeof env.seq !== 'number' ||
-        !isNonEmptyString(env.idempotencyKey) ||
+        !isFiniteNumber(env.seq) ||
+        !isNonEmptyString(env.idempotencyKey, MAX_IDEMPOTENCY_KEY_LENGTH) ||
         !isSafeId(env.topic) ||
         !isSafeId(env.sourceNodeId) ||
-        typeof env.ts !== 'number'
+        !isFiniteNumber(env.ts)
       ) {
         return { ok: false, error: 'event:pub envelope fields are invalid' }
       }
       return { ok: true, value: raw as unknown as WireFrame }
     }
     case 'event:resume': {
-      if (!isSafeId(raw.channelId) || typeof raw.afterSeq !== 'number') {
-        return { ok: false, error: 'event:resume requires safe channelId and numeric afterSeq' }
+      if (!isSafeId(raw.channelId) || !isFiniteNumber(raw.afterSeq)) {
+        return { ok: false, error: 'event:resume requires safe channelId and finite numeric afterSeq' }
       }
       return { ok: true, value: raw as unknown as WireFrame }
     }
     case 'event:ack': {
-      if (!isSafeId(raw.channelId) || typeof raw.seq !== 'number') {
-        return { ok: false, error: 'event:ack requires safe channelId and numeric seq' }
+      if (!isSafeId(raw.channelId) || !isFiniteNumber(raw.seq)) {
+        return { ok: false, error: 'event:ack requires safe channelId and finite numeric seq' }
       }
       return { ok: true, value: raw as unknown as WireFrame }
     }
@@ -209,7 +246,7 @@ export function validateWireFrame(raw: unknown): ValidationResult<WireFrame> {
       if (
         !isSafeId(raw.channelId) ||
         !isSafeId(raw.streamId) ||
-        typeof raw.seq !== 'number' ||
+        !isFiniteNumber(raw.seq) ||
         typeof raw.encoding !== 'string' ||
         !STREAM_ENCODINGS.has(raw.encoding as StreamEncoding)
       ) {
@@ -226,12 +263,18 @@ export function validateWireFrame(raw: unknown): ValidationResult<WireFrame> {
       ) {
         return { ok: false, error: 'stream:ctrl fields are invalid' }
       }
+      if (raw.targetNodeId !== undefined && !isSafeId(raw.targetNodeId)) {
+        return { ok: false, error: 'stream:ctrl.targetNodeId is invalid' }
+      }
+      if (raw.maxHz !== undefined && (!isFiniteNumber(raw.maxHz) || raw.maxHz <= 0)) {
+        return { ok: false, error: 'stream:ctrl.maxHz must be a positive finite number' }
+      }
       return { ok: true, value: raw as unknown as WireFrame }
     }
     case 'ping':
     case 'pong': {
-      if (typeof raw.ts !== 'number') {
-        return { ok: false, error: `${raw.type} requires numeric ts` }
+      if (!isFiniteNumber(raw.ts)) {
+        return { ok: false, error: `${raw.type} requires finite numeric ts` }
       }
       return { ok: true, value: raw as unknown as WireFrame }
     }

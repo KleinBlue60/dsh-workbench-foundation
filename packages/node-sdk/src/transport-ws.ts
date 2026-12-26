@@ -1,19 +1,41 @@
 import WebSocket from 'ws'
-import { validateWireFrame, type TransportChannel, type WireFrame } from '@workbench/protocol'
+import {
+  validateWireFrame,
+  type TransportChannel,
+  type TransportSendOptions,
+  type WireFrame,
+} from '@workbench/protocol'
 
 export interface WsClientTransportOptions {
   url: string
   authToken?: string
   useSubprotocolAuth?: boolean
   maxPayloadBytes?: number
+  closeTimeoutMs?: number
   origin?: string
 }
 
+export const WORKBENCH_WS_SUBPROTOCOL = 'workbench.v2' as const
+
 const DEFAULT_MAX_PAYLOAD = 4 * 1024 * 1024
+const DEFAULT_CLOSE_TIMEOUT_MS = 2_000
+const MAX_CLOSE_REASON_BYTES = 120
+
+function truncateCloseReason(reason: string): string {
+  const buf = Buffer.from(reason, 'utf8')
+  if (buf.length <= MAX_CLOSE_REASON_BYTES) return reason
+  let end = MAX_CLOSE_REASON_BYTES
+  while (end > 0 && (buf[end] & 0xc0) === 0x80) {
+    end -= 1
+  }
+  return buf.subarray(0, end).toString('utf8')
+}
 
 /**
  * Authenticated WebSocket TransportChannel for remote nodes and cross-process links.
- * Auth token is passed via Authorization Bearer header or wb-token.<token> subprotocol (NEVER URL query).
+ * Auth token is passed via Authorization Bearer header or RFC 6455 subprotocols
+ * ['workbench.v2', 'wb-token.<token>'] (NEVER URL query).
+ * Fails closed on malformed JSON, binary frames, or invalid wire frames.
  */
 export class WsClientTransport implements TransportChannel {
   readonly kind = 'websocket'
@@ -22,11 +44,13 @@ export class WsClientTransport implements TransportChannel {
   private readonly authToken?: string
   private readonly useSubprotocolAuth: boolean
   private readonly maxPayloadBytes: number
+  private readonly closeTimeoutMs: number
   private readonly origin?: string
   private readonly frameHandlers = new Set<(frame: WireFrame) => void>()
   private readonly closeHandlers = new Set<(reason?: string) => void>()
   private ws?: WebSocket
   private closed = false
+  private closing = false
 
   constructor(options: WsClientTransportOptions) {
     const parsedUrl = new URL(options.url)
@@ -37,7 +61,12 @@ export class WsClientTransport implements TransportChannel {
     this.authToken = options.authToken
     this.useSubprotocolAuth = Boolean(options.useSubprotocolAuth)
     this.maxPayloadBytes = options.maxPayloadBytes ?? DEFAULT_MAX_PAYLOAD
+    this.closeTimeoutMs = options.closeTimeoutMs ?? DEFAULT_CLOSE_TIMEOUT_MS
     this.origin = options.origin
+  }
+
+  get negotiatedProtocol(): string | undefined {
+    return this.ws?.protocol || undefined
   }
 
   async open(): Promise<void> {
@@ -48,7 +77,7 @@ export class WsClientTransport implements TransportChannel {
 
     if (this.authToken) {
       if (this.useSubprotocolAuth) {
-        protocols.push(`wb-token.${this.authToken}`)
+        protocols.push(WORKBENCH_WS_SUBPROTOCOL, `wb-token.${this.authToken}`)
       } else {
         headers.Authorization = `Bearer ${this.authToken}`
       }
@@ -56,6 +85,9 @@ export class WsClientTransport implements TransportChannel {
     if (this.origin) {
       headers.Origin = this.origin
     }
+
+    this.closed = false
+    this.closing = false
 
     await new Promise<void>((resolve, reject) => {
       const ws = new WebSocket(this.url, protocols.length > 0 ? protocols : undefined, {
@@ -66,28 +98,51 @@ export class WsClientTransport implements TransportChannel {
 
       const onOpen = () => {
         ws.off('error', onOpenErr)
+        ws.off('unexpected-response', onUnexpectedResponse)
         resolve()
       }
       const onOpenErr = (err: Error) => {
         ws.off('open', onOpen)
+        ws.off('unexpected-response', onUnexpectedResponse)
         reject(err)
+      }
+      const onUnexpectedResponse = (_req: unknown, res: { statusCode?: number; resume?: () => void }) => {
+        ws.off('open', onOpen)
+        ws.off('error', onOpenErr)
+        res.resume?.()
+        ws.terminate()
+        reject(new Error(`Unexpected server response: ${res.statusCode ?? 0}`))
       }
 
       ws.once('open', onOpen)
       ws.once('error', onOpenErr)
+      ws.once('unexpected-response', onUnexpectedResponse)
 
-      ws.on('message', (data) => {
+      ws.on('message', (data, isBinary) => {
+        if (this.closed || this.closing) return
+        if (isBinary) {
+          this.failProtocol(1007, 'INVALID_JSON: binary WebSocket frames are not allowed')
+          return
+        }
         const text = typeof data === 'string' ? data : data.toString('utf8')
         let parsed: unknown
         try {
           parsed = JSON.parse(text)
         } catch {
+          this.failProtocol(1007, 'INVALID_JSON: malformed JSON frame')
           return
         }
         const res = validateWireFrame(parsed)
-        if (!res.ok || !res.value) return
+        if (!res.ok || !res.value) {
+          this.failProtocol(1008, `INVALID_FRAME: ${res.error ?? 'invalid wire frame'}`)
+          return
+        }
         for (const handler of this.frameHandlers) {
-          handler(res.value)
+          try {
+            handler(res.value)
+          } catch {
+            // Isolate frame listener errors from transport loop
+          }
         }
       })
 
@@ -99,6 +154,24 @@ export class WsClientTransport implements TransportChannel {
         // Errors after open are followed by 'close'
       })
     })
+  }
+
+  private failProtocol(wsCode: 1007 | 1008, reason: string): void {
+    if (this.closed || this.closing) return
+    this.closing = true
+    const safeReason = truncateCloseReason(reason)
+    this.emitClose(safeReason)
+    try {
+      if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
+        this.ws.close(wsCode, safeReason)
+      }
+    } catch {
+      try {
+        this.ws?.terminate()
+      } catch {
+        // Ignore teardown errors
+      }
+    }
   }
 
   private emitClose(reason?: string) {
@@ -113,7 +186,7 @@ export class WsClientTransport implements TransportChannel {
     }
   }
 
-  async send(frame: WireFrame): Promise<void> {
+  async send(frame: WireFrame, _opts?: TransportSendOptions): Promise<void> {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
       throw new Error('WsClientTransport is not open')
     }
@@ -141,17 +214,41 @@ export class WsClientTransport implements TransportChannel {
   }
 
   async close(): Promise<void> {
-    if (!this.ws) {
+    const ws = this.ws
+    if (!ws || ws.readyState === WebSocket.CLOSED) {
       this.emitClose('closed')
       return
     }
-    if (this.ws.readyState === WebSocket.CLOSED) {
-      this.emitClose('closed')
-      return
-    }
+    this.closing = true
     await new Promise<void>((resolve) => {
-      this.ws?.once('close', () => resolve())
-      this.ws?.close(1000, 'normal closure')
+      let finished = false
+      const finish = () => {
+        if (finished) return
+        finished = true
+        clearTimeout(timer)
+        resolve()
+      }
+      const timer = setTimeout(() => {
+        try {
+          ws.terminate()
+        } catch {
+          // Ignore terminate errors
+        }
+        finish()
+      }, this.closeTimeoutMs)
+      timer.unref?.()
+
+      ws.once('close', finish)
+      try {
+        ws.close(1000, 'normal closure')
+      } catch {
+        try {
+          ws.terminate()
+        } catch {
+          // Ignore
+        }
+        finish()
+      }
     })
     this.emitClose('closed')
   }

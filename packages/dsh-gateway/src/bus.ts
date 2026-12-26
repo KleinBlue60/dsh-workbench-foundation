@@ -1,48 +1,41 @@
 import { randomUUID } from 'node:crypto'
 import {
-  DEFAULT_TENANT_ID,
-  PROTOCOL_VERSION,
-  createTenantIsolationGuard,
-  evaluateAccess,
-  normalizeTenantId,
-  runMonotonicGuards,
-  validateNodeManifest,
-  type AccessAction,
-  type AccessPolicy,
-  type AccessPrincipal,
-  type CapabilityDescriptor,
-  type MonotonicGuard,
-  type NodeManifest,
-  type StreamDataFrame,
-  type SyncEventEnvelope,
-  type TransportChannel,
-  type TrustTier,
-  type WireFrame,
+  DEFAULT_TENANT_ID, compileAccessPolicy, createTenantIsolationGuard, evaluateAccess,
+  isAgentToolAllowed, normalizeTenantId, runMonotonicGuards, validateNodeManifest,
+  type AccessAction, type AccessPolicy, type AccessPrincipal, type CapabilityDescriptor,
+  type CompiledAccessPolicy, type GuardPhase, type MonotonicGuard, type NodeManifest,
+  type StreamDataFrame, type SyncEventEnvelope, type TransportChannel, type WireFrame,
 } from '@workbench/protocol'
+import { attachTransportWithHandshake, type AttachTransportOptions, type AttachedNodeRecord } from './bus-handshake.js'
 import {
-  isNodeIdAllowedForPeer,
-  makeScopedChannelKey,
-  makeScopedNodeKey,
-  makeScopedStateKey,
-} from './tenant-scope.js'
+  BusStateEventStore, cloneReadonlyCapability, cloneReadonlyManifest, indexManifestCapabilities,
+  type BusStateEventStoreOptions, type ChannelFrameRouterDeps, type StateRecord, type TenantListenerFilter,
+} from './bus-state-events.js'
+import { makeScopedNodeKey } from './tenant-scope.js'
 
+export type { AttachTransportOptions } from './bus-handshake.js'
+export type { StateRecord, TenantListenerFilter } from './bus-state-events.js'
 export type LocalCommandHandler = (params: unknown) => unknown | Promise<unknown>
 
 export interface ConnectedNodeInfo {
-  manifest: NodeManifest
+  manifest: Readonly<NodeManifest>
   tenantId: string
   peerEndpointId?: string
   connectedAt: number
   transportKind: string
 }
 
-export interface StateRecord {
-  tenantId: string
-  nodeId: string
-  key: string
-  version: number
-  data: unknown
-  updatedAt: number
+export interface InvokeOptions {
+  signal?: AbortSignal
+}
+
+export interface AgentToolInvokeOptions extends InvokeOptions {
+  timeoutMs?: number
+  targetTenantId?: string
+}
+
+export interface AddGuardOptions {
+  phase?: GuardPhase | 'both'
 }
 
 interface PendingBusRpc {
@@ -50,92 +43,88 @@ interface PendingBusRpc {
   targetNodeId: string
   resolve: (data: unknown) => void
   reject: (err: Error) => void
-  timer: ReturnType<typeof setTimeout>
 }
 
-interface ConnectedNodeEntry {
-  tenantId: string
-  manifest: NodeManifest
-  principal: AccessPrincipal
-  transport?: TransportChannel
+interface ConnectedNodeEntry extends AttachedNodeRecord {
   localHandlers?: Map<string, LocalCommandHandler>
-  connectedAt: number
-  unsubFrame?: () => void
-  unsubClose?: () => void
-  subscriptions: Set<string>
 }
 
-export interface AttachTransportOptions {
-  expectedTrustTier: Exclude<TrustTier, 'owner-inproc'>
-  handshakeTimeoutMs?: number
-  tenantId?: string
-  peerEndpointId?: string
-  allowedNodeIds?: readonly string[]
-}
-
-export interface DeviceCapabilityBusOptions {
+export interface DeviceCapabilityBusOptions extends BusStateEventStoreOptions {
   policy?: AccessPolicy
 }
 
-const OWNER_PRINCIPAL: AccessPrincipal = {
+const OWNER_PRINCIPAL: AccessPrincipal = Object.freeze({
   nodeId: 'host-owner',
   trustTier: 'owner-inproc',
-}
+})
 
 /**
- * Central device capability bus enforcing fail-closed access control,
- * monotonic security guards, ordered event deduplication, and 4-channel routing.
+ * Central device capability bus enforcing compiled fail-closed access policies,
+ * 2-phase monotonic security guards, bounded 4-channel routing, and abortable RPCs.
  */
 export class DeviceCapabilityBus {
   private policy: AccessPolicy
+  private compiledPolicy: CompiledAccessPolicy
+  private _registryVersion = 0
   private readonly nodes = new Map<string, ConnectedNodeEntry>()
   private readonly tenantGuard: MonotonicGuard = createTenantIsolationGuard()
-  private readonly guards: MonotonicGuard[] = []
-  private readonly states = new Map<string, StateRecord>()
-  private readonly channelLogs = new Map<string, SyncEventEnvelope[]>()
-  private readonly channelIdempotency = new Map<string, Set<string>>()
+  private readonly preLookupGuards: MonotonicGuard[] = [this.tenantGuard]
+  private readonly postLookupGuards: MonotonicGuard[] = [this.tenantGuard]
+  private readonly store: BusStateEventStore
   private readonly pendingRpcs = new Map<string, PendingBusRpc>()
-
-  private readonly stateListeners = new Set<(record: StateRecord) => void>()
-  private readonly eventListeners = new Set<(env: SyncEventEnvelope) => void>()
-  private readonly streamListeners = new Set<(frame: StreamDataFrame, sourceNodeId: string) => void>()
   private readonly nodeListeners = new Set<() => void>()
+  private readonly routerDeps: ChannelFrameRouterDeps
 
   constructor(options: DeviceCapabilityBusOptions = {}) {
     this.policy = options.policy ?? { rules: [] }
-  }
-
-  getPolicy(): AccessPolicy {
-    return this.policy
-  }
-
-  setPolicy(policy: AccessPolicy): void {
-    this.policy = policy
-  }
-
-  addGuard(guard: MonotonicGuard): () => void {
-    this.guards.push(guard)
-    return () => {
-      const idx = this.guards.indexOf(guard)
-      if (idx !== -1) this.guards.splice(idx, 1)
+    this.compiledPolicy = compileAccessPolicy(this.policy)
+    this.store = new BusStateEventStore(options)
+    this.routerDeps = {
+      nodes: this.nodes,
+      checkPreAuth: (p, a, t, params, tenant) => this.checkPreLookupAuth(p, a, t, params, tenant),
+      checkPreGuardsOnly: async (p, a, t, tenant, params) =>
+        (
+          await runMonotonicGuards(this.preLookupGuards, {
+            phase: 'pre-lookup', principal: p, action: a, targetNodeId: t, targetTenantId: tenant, params,
+          })
+        ).kind === 'allow',
+      checkPostGuards: (p, a, t, tenant, cap, params) =>
+        this.checkPostLookupGuards(p, a, t, tenant, cap, params),
     }
   }
 
-  onState(listener: (record: StateRecord) => void): () => void {
-    this.stateListeners.add(listener)
-    return () => this.stateListeners.delete(listener)
+  get registryVersion(): number { return this._registryVersion }
+  getPolicy(): AccessPolicy { return this.policy }
+  getCompiledPolicy(): CompiledAccessPolicy { return this.compiledPolicy }
+
+  setPolicy(policy: AccessPolicy): void {
+    this.policy = policy
+    this.compiledPolicy = compileAccessPolicy(policy)
+    this._registryVersion += 1
   }
 
-  onEvent(listener: (env: SyncEventEnvelope) => void): () => void {
-    this.eventListeners.add(listener)
-    return () => this.eventListeners.delete(listener)
+  addGuard(guard: MonotonicGuard, options?: AddGuardOptions): () => void {
+    const phase = options?.phase ?? guard.phase ?? 'pre-lookup'
+    const inPre = phase === 'pre-lookup' || phase === 'both'
+    const inPost = phase === 'post-lookup' || phase === 'both'
+    if (inPre) this.preLookupGuards.push(guard)
+    if (inPost) this.postLookupGuards.push(guard)
+    return () => {
+      if (inPre) {
+        const idx = this.preLookupGuards.indexOf(guard)
+        if (idx !== -1) this.preLookupGuards.splice(idx, 1)
+      }
+      if (inPost) {
+        const idx = this.postLookupGuards.indexOf(guard)
+        if (idx !== -1) this.postLookupGuards.splice(idx, 1)
+      }
+    }
   }
 
-  onStream(listener: (frame: StreamDataFrame, sourceNodeId: string) => void): () => void {
-    this.streamListeners.add(listener)
-    return () => this.streamListeners.delete(listener)
-  }
-
+  addPostLookupGuard(guard: MonotonicGuard): () => void { return this.addGuard(guard, { phase: 'post-lookup' }) }
+  onState(listener: (record: StateRecord) => void, filter?: TenantListenerFilter): () => void { return this.store.onState(listener, filter) }
+  onEvent(listener: (env: SyncEventEnvelope) => void, filter?: TenantListenerFilter): () => void { return this.store.onEvent(listener, filter) }
+  onStream(listener: (frame: StreamDataFrame, sourceNodeId: string) => void, filter?: TenantListenerFilter): () => void { return this.store.onStream(listener, filter) }
   onNodeChange(listener: () => void): () => void {
     this.nodeListeners.add(listener)
     return () => this.nodeListeners.delete(listener)
@@ -147,7 +136,7 @@ export class DeviceCapabilityBus {
     for (const entry of this.nodes.values()) {
       if (filterTenant !== undefined && entry.tenantId !== filterTenant) continue
       out.push({
-        manifest: entry.manifest,
+        manifest: cloneReadonlyManifest(entry.manifest),
         tenantId: entry.tenantId,
         peerEndpointId: entry.principal.peerEndpointId,
         connectedAt: entry.connectedAt,
@@ -157,47 +146,44 @@ export class DeviceCapabilityBus {
     return out
   }
 
-  getNodeManifest(nodeId: string, tenantId: string = DEFAULT_TENANT_ID): NodeManifest | undefined {
-    return this.nodes.get(makeScopedNodeKey(tenantId, nodeId))?.manifest
+  getNodeManifest(nodeId: string, tenantId: string = DEFAULT_TENANT_ID): Readonly<NodeManifest> | undefined {
+    const manifest = this.nodes.get(makeScopedNodeKey(tenantId, nodeId))?.manifest
+    return manifest ? cloneReadonlyManifest(manifest) : undefined
   }
 
   findCapability(
     capId: string,
     tenantId?: string,
-  ): Array<{ tenantId: string; nodeId: string; capability: CapabilityDescriptor }> {
+  ): Array<{ tenantId: string; nodeId: string; capability: Readonly<CapabilityDescriptor> }> {
     const filterTenant = tenantId !== undefined ? normalizeTenantId(tenantId) : undefined
-    const out: Array<{ tenantId: string; nodeId: string; capability: CapabilityDescriptor }> = []
+    const out: Array<{ tenantId: string; nodeId: string; capability: Readonly<CapabilityDescriptor> }> = []
     for (const entry of this.nodes.values()) {
       if (filterTenant !== undefined && entry.tenantId !== filterTenant) continue
-      for (const cap of entry.manifest.provides) {
-        if (cap.id === capId) {
-          out.push({ tenantId: entry.tenantId, nodeId: entry.manifest.nodeId, capability: cap })
-        }
+      const cap =
+        entry.commandCaps.get(capId) ??
+        entry.stateCaps.get(capId) ??
+        entry.eventCaps.get(capId) ??
+        entry.streamCaps.get(capId)
+      if (cap) {
+        out.push({ tenantId: entry.tenantId, nodeId: entry.manifest.nodeId, capability: cloneReadonlyCapability(cap) })
       }
     }
     return out
   }
 
-  getState(
-    nodeId: string,
-    key: string,
-    tenantId: string = DEFAULT_TENANT_ID,
-  ): StateRecord | undefined {
-    return this.states.get(makeScopedStateKey(tenantId, nodeId, key))
+  getState(nodeId: string, key: string, tenantId: string = DEFAULT_TENANT_ID): StateRecord | undefined {
+    return this.store.getState(nodeId, key, tenantId)
   }
 
   getChannelEvents(
     channelId: string,
     afterSeq = 0,
     tenantId: string = DEFAULT_TENANT_ID,
+    limit?: number,
   ): SyncEventEnvelope[] {
-    const log = this.channelLogs.get(makeScopedChannelKey(tenantId, channelId)) ?? []
-    return log.filter((env) => env.seq > afterSeq)
+    return this.store.getChannelEvents(channelId, afterSeq, tenantId, limit)
   }
 
-  /**
-   * Registers an explicit owner-trusted in-process atomic capability node.
-   */
   registerLocalNode(
     manifest: NodeManifest,
     handlers: Record<string, LocalCommandHandler> = {},
@@ -207,476 +193,145 @@ export class DeviceCapabilityBus {
       throw new Error('registerLocalNode requires trustTier === "owner-inproc"')
     }
     const validation = validateNodeManifest(manifest)
-    if (!validation.ok) {
-      throw new Error(`Invalid local node manifest: ${validation.error}`)
-    }
+    if (!validation.ok) throw new Error(`Invalid local node manifest: ${validation.error}`)
     const tenantId = normalizeTenantId(options?.tenantId)
     const nodeKey = makeScopedNodeKey(tenantId, manifest.nodeId)
-    if (this.nodes.has(nodeKey)) {
-      throw new Error(`Duplicate nodeId: ${manifest.nodeId} (tenant: ${tenantId})`)
-    }
+    if (this.nodes.has(nodeKey)) throw new Error(`Duplicate nodeId: ${manifest.nodeId} (tenant: ${tenantId})`)
 
+    const storedManifest = structuredClone(manifest)
     const entry: ConnectedNodeEntry = {
       tenantId,
-      manifest,
-      principal: { nodeId: manifest.nodeId, trustTier: 'owner-inproc', tenantId: options?.tenantId },
+      manifest: storedManifest,
+      principal: { nodeId: storedManifest.nodeId, trustTier: 'owner-inproc', tenantId: options?.tenantId },
       localHandlers: new Map(Object.entries(handlers)),
+      ...indexManifestCapabilities(storedManifest),
       connectedAt: Date.now(),
       subscriptions: new Set(),
     }
     this.nodes.set(nodeKey, entry)
-    this.emitNodeChange()
-
+    this.bumpAndEmitNodeChange()
     return () => {
       if (this.nodes.get(nodeKey) === entry) {
         this.nodes.delete(nodeKey)
-        this.emitNodeChange()
+        this.bumpAndEmitNodeChange()
       }
     }
   }
 
-  /**
-   * Attaches a remote or isolated-proc TransportChannel, awaiting its hello handshake.
-   */
-  attachTransport(
-    transport: TransportChannel,
-    options: AttachTransportOptions,
-  ): Promise<NodeManifest> {
-    const timeoutMs = options.handshakeTimeoutMs ?? 10_000
-    const tenantId = normalizeTenantId(options.tenantId)
-
-    return new Promise<NodeManifest>((resolve, reject) => {
-      let settled = false
-      let attachedEntry: ConnectedNodeEntry | undefined
-      let attachedNodeKey = ''
-
-      const timer = setTimeout(() => {
-        if (!settled) {
-          settled = true
-          unsubFrame()
-          unsubClose()
-          void transport.close()
-          reject(new Error('Handshake timed out waiting for hello frame'))
+  attachTransport(transport: TransportChannel, options: AttachTransportOptions): Promise<NodeManifest> {
+    return attachTransportWithHandshake(transport, options, {
+      hasNode: (nodeKey) => this.nodes.has(nodeKey),
+      registerAttachedNode: (nodeKey, entry) => {
+        this.nodes.set(nodeKey, entry)
+        this.bumpAndEmitNodeChange()
+      },
+      removeAttachedNode: (nodeKey, entry, reason) => {
+        if (this.nodes.get(nodeKey) === entry) {
+          this.nodes.delete(nodeKey)
+          this.rejectNodePendingRpcs(entry.tenantId, entry.manifest.nodeId, reason)
+          this.bumpAndEmitNodeChange()
         }
-      }, timeoutMs)
-
-      const unsubClose = transport.onClose((reason) => {
-        clearTimeout(timer)
-        if (!settled) {
-          settled = true
-          unsubFrame()
-          reject(new Error(`Transport closed before handshake: ${reason ?? 'unknown'}`))
-          return
-        }
-        if (attachedEntry && this.nodes.get(attachedNodeKey) === attachedEntry) {
-          this.nodes.delete(attachedNodeKey)
-          this.emitNodeChange()
-        }
-      })
-
-      const unsubFrame = transport.onFrame((frame) => {
-        if (!settled) {
-          if (frame.type !== 'hello') {
-            settled = true
-            clearTimeout(timer)
-            void this.rejectHello(transport, 'PROTOCOL_ERROR', 'First frame must be hello')
-            reject(new Error('First frame must be hello'))
-            return
-          }
-
-          const check = validateNodeManifest(frame.manifest)
-          if (!check.ok || !check.value) {
-            settled = true
-            clearTimeout(timer)
-            void this.rejectHello(transport, 'INVALID_MANIFEST', check.error ?? 'Invalid manifest')
-            reject(new Error(check.error ?? 'Invalid manifest'))
-            return
-          }
-
-          const manifest = check.value
-          if (manifest.trustTier !== options.expectedTrustTier) {
-            settled = true
-            clearTimeout(timer)
-            void this.rejectHello(
-              transport,
-              'TRUST_TIER_FORBIDDEN',
-              `Transport "${transport.kind}" requires trustTier="${options.expectedTrustTier}", got "${manifest.trustTier}"`,
-            )
-            reject(new Error(`TRUST_TIER_FORBIDDEN: ${manifest.trustTier}`))
-            return
-          }
-
-          if (!isNodeIdAllowedForPeer(manifest.nodeId, options.allowedNodeIds)) {
-            settled = true
-            clearTimeout(timer)
-            void this.rejectHello(
-              transport,
-              'NODE_ID_FORBIDDEN',
-              `Node "${manifest.nodeId}" is not allowed for this peer`,
-            )
-            reject(new Error(`NODE_ID_FORBIDDEN: ${manifest.nodeId}`))
-            return
-          }
-
-          const nodeKey = makeScopedNodeKey(tenantId, manifest.nodeId)
-          if (this.nodes.has(nodeKey)) {
-            settled = true
-            clearTimeout(timer)
-            void this.rejectHello(
-              transport,
-              'DUPLICATE_NODE_ID',
-              `Node "${manifest.nodeId}" is already connected`,
-            )
-            reject(new Error(`DUPLICATE_NODE_ID: ${manifest.nodeId}`))
-            return
-          }
-
-          settled = true
-          clearTimeout(timer)
-          attachedNodeKey = nodeKey
-
-          attachedEntry = {
-            tenantId,
-            manifest,
-            principal: {
-              nodeId: manifest.nodeId,
-              trustTier: manifest.trustTier,
-              tenantId,
-              peerEndpointId: options.peerEndpointId,
-            },
-            transport,
-            connectedAt: Date.now(),
-            unsubFrame,
-            unsubClose,
-            subscriptions: new Set(),
-          }
-          this.nodes.set(nodeKey, attachedEntry)
-          this.emitNodeChange()
-
-          void transport
-            .send({
-              type: 'hello:ack',
-              ok: true,
-              protocolVersion: PROTOCOL_VERSION,
-              grantedCapabilities: manifest.provides.map((c) => c.id),
-            })
-            .then(() => resolve(manifest))
-            .catch((err) => {
-              if (this.nodes.get(nodeKey) === attachedEntry) {
-                this.nodes.delete(nodeKey)
-                this.emitNodeChange()
-              }
-              reject(err instanceof Error ? err : new Error(String(err)))
-            })
-          return
-        }
-
-        if (attachedEntry) {
-          void this.handleNodeFrame(attachedEntry, frame)
-        }
-      })
+      },
+      handleNodeFrame: (entry, frame) => this.handleNodeFrame(entry, frame),
     })
   }
 
-  private async rejectHello(
-    transport: TransportChannel,
-    code: string,
-    message: string,
-  ): Promise<void> {
-    try {
-      await transport.send({
-        type: 'hello:ack',
-        ok: false,
-        protocolVersion: PROTOCOL_VERSION,
-        error: { code, message },
-      })
-    } catch {
-      // Ignore send errors on failed handshake
-    } finally {
-      await transport.close().catch(() => {})
+  async disconnectNodesByPeer(peerEndpointId: string): Promise<number> {
+    const norm = peerEndpointId.trim().toLowerCase()
+    if (!norm) return 0
+    const evicted: ConnectedNodeEntry[] = []
+    for (const [key, entry] of this.nodes) {
+      if (entry.principal.peerEndpointId?.toLowerCase() === norm) {
+        this.nodes.delete(key)
+        entry.unsubFrame?.()
+        entry.unsubClose?.()
+        this.rejectNodePendingRpcs(entry.tenantId, entry.manifest.nodeId, 'PEER_REVOKED')
+        evicted.push(entry)
+      }
     }
+    if (evicted.length > 0) {
+      this.bumpAndEmitNodeChange()
+      await Promise.all(evicted.map((e) => e.transport?.close().catch(() => {})))
+    }
+    return evicted.length
   }
 
-  private async checkAuthorization(
+  private async checkPreLookupAuth(
     principal: AccessPrincipal,
     action: AccessAction,
     targetNodeId?: string,
     params?: unknown,
     targetTenantId?: string,
   ): Promise<{ ok: true } | { ok: false; reason: string }> {
-    const staticDecision = evaluateAccess(this.policy, principal, action)
-    if (staticDecision.kind === 'deny') {
-      return { ok: false, reason: staticDecision.reason }
-    }
-    const guardDecision = await runMonotonicGuards(
-      [this.tenantGuard, ...this.guards],
-      {
-        principal,
-        action,
-        targetNodeId,
-        targetTenantId,
-        params,
-      },
-    )
-    if (guardDecision.kind === 'deny') {
-      return { ok: false, reason: guardDecision.reason }
-    }
-    return { ok: true }
+    const staticDecision = evaluateAccess(this.compiledPolicy, principal, action, targetNodeId)
+    if (staticDecision.kind === 'deny') return { ok: false, reason: staticDecision.reason }
+    const guardDecision = await runMonotonicGuards(this.preLookupGuards, {
+      phase: 'pre-lookup', principal, action, targetNodeId, targetTenantId, params,
+    })
+    return guardDecision.kind === 'deny' ? { ok: false, reason: guardDecision.reason } : { ok: true }
+  }
+
+  private async checkPostLookupGuards(
+    principal: AccessPrincipal,
+    action: AccessAction,
+    targetNodeId: string,
+    targetTenantId: string,
+    capability: CapabilityDescriptor,
+    params?: unknown,
+  ): Promise<{ ok: true } | { ok: false; reason: string }> {
+    const guardDecision = await runMonotonicGuards(this.postLookupGuards, {
+      phase: 'post-lookup',
+      principal,
+      action,
+      targetNodeId,
+      targetTenantId,
+      sideEffects: capability.sideEffects ?? 'unknown',
+      capability: cloneReadonlyCapability(capability),
+      params,
+    })
+    return guardDecision.kind === 'deny' ? { ok: false, reason: guardDecision.reason } : { ok: true }
   }
 
   private async handleNodeFrame(entry: ConnectedNodeEntry, frame: WireFrame): Promise<void> {
     const transport = entry.transport
     if (!transport) return
+    const sendErr = (id: string, code: string, message: string) =>
+      transport.send({ type: 'rpc:res', id, ok: false, error: { code, message } }, { priority: 'control' })
 
-    switch (frame.type) {
-      case 'ping': {
-        await transport.send({ type: 'pong', ts: frame.ts }).catch(() => {})
-        break
-      }
-      case 'rpc:res': {
-        const pending = this.pendingRpcs.get(frame.id)
-        if (!pending) return
-        if (pending.targetTenantId !== entry.tenantId || pending.targetNodeId !== entry.manifest.nodeId) {
-          return
-        }
-        this.pendingRpcs.delete(frame.id)
-        clearTimeout(pending.timer)
-        if (frame.ok) pending.resolve(frame.data)
-        else {
-          pending.reject(
-            new Error(`${frame.error?.code ?? 'RPC_ERROR'}: ${frame.error?.message ?? 'failed'}`),
-          )
-        }
-        break
-      }
-      case 'rpc:req': {
-        if (!frame.targetNodeId) {
-          await transport.send({
-            type: 'rpc:res',
-            id: frame.id,
-            ok: false,
-            error: {
-              code: 'INVALID_TARGET',
-              message: 'rpc:req requires explicit targetNodeId',
-            },
-          })
-          return
-        }
-        const targetId = frame.targetNodeId
-        const auth = await this.checkAuthorization(
-          entry.principal,
-          `rpc:${frame.method}`,
-          targetId,
-          frame.params,
-          entry.tenantId,
-        )
-        if (!auth.ok) {
-          await transport.send({
-            type: 'rpc:res',
-            id: frame.id,
-            ok: false,
-            error: { code: 'ACCESS_DENIED', message: auth.reason },
-          })
-          return
-        }
-        const target = this.nodes.get(makeScopedNodeKey(entry.tenantId, targetId))
-        if (!target) {
-          await transport.send({
-            type: 'rpc:res',
-            id: frame.id,
-            ok: false,
-            error: { code: 'TARGET_NOT_FOUND', message: `Node "${targetId}" is not connected` },
-          })
-          return
-        }
-        const declared = target.manifest.provides.some(
-          (c) => c.kind === 'command' && c.id === frame.method,
-        )
-        if (!declared) {
-          await transport.send({
-            type: 'rpc:res',
-            id: frame.id,
-            ok: false,
-            error: {
-              code: 'METHOD_NOT_FOUND',
-              message: `Node "${targetId}" does not declare command "${frame.method}"`,
-            },
-          })
-          return
-        }
-        try {
-          const data = await this.dispatchInvoke(
-            targetId,
-            frame.method,
-            frame.params,
-            15_000,
-            entry.tenantId,
-          )
-          await transport.send({ type: 'rpc:res', id: frame.id, ok: true, data })
-        } catch (err) {
-          await transport.send({
-            type: 'rpc:res',
-            id: frame.id,
-            ok: false,
-            error: {
-              code: 'EXECUTION_ERROR',
-              message: err instanceof Error ? err.message : String(err),
-            },
-          })
-        }
-        break
-      }
-      case 'state:sub': {
-        const auth = await this.checkAuthorization(
-          entry.principal,
-          `state:${frame.key}`,
-          frame.nodeId,
-          undefined,
-          entry.tenantId,
-        )
-        if (!auth.ok) return
-        const subKey = makeScopedStateKey(entry.tenantId, frame.nodeId, frame.key)
-        entry.subscriptions.add(subKey)
-        const existing = this.states.get(subKey)
-        if (existing) {
-          await transport.send({
-            type: 'state:snapshot',
-            nodeId: existing.nodeId,
-            key: existing.key,
-            version: existing.version,
-            data: existing.data,
-          })
-        }
-        break
-      }
-      case 'state:unsub': {
-        entry.subscriptions.delete(makeScopedStateKey(entry.tenantId, frame.nodeId, frame.key))
-        break
-      }
-      case 'state:snapshot':
-      case 'state:patch': {
-        if (frame.nodeId !== entry.manifest.nodeId) return
-        const declared = entry.manifest.provides.some(
-          (c) => c.kind === 'state' && c.id === frame.key,
-        )
-        if (!declared) return
-        const guardRes = await runMonotonicGuards([this.tenantGuard, ...this.guards], {
-          principal: entry.principal,
-          action: `state:${frame.key}`,
-          targetNodeId: entry.manifest.nodeId,
-          targetTenantId: entry.tenantId,
-          params: frame.data,
-        })
-        if (guardRes.kind === 'deny') return
-
-        const subKey = makeScopedStateKey(entry.tenantId, frame.nodeId, frame.key)
-        const record: StateRecord = {
-          tenantId: entry.tenantId,
-          nodeId: frame.nodeId,
-          key: frame.key,
-          version: frame.version,
-          data: frame.data,
-          updatedAt: Date.now(),
-        }
-        this.states.set(subKey, record)
-        for (const listener of this.stateListeners) {
-          listener(record)
-        }
-        for (const subscriber of this.nodes.values()) {
-          if (
-            subscriber !== entry &&
-            subscriber.tenantId === entry.tenantId &&
-            subscriber.transport &&
-            subscriber.subscriptions.has(subKey)
-          ) {
-            await subscriber.transport.send(frame).catch(() => {})
-          }
-        }
-        break
-      }
-      case 'event:pub': {
-        const env = frame.envelope
-        if (env.sourceNodeId !== entry.manifest.nodeId) return
-        const auth = await this.checkAuthorization(
-          entry.principal,
-          `event:${env.topic}`,
-          undefined,
-          env.payload,
-          entry.tenantId,
-        )
-        if (!auth.ok) return
-
-        const channelKey = makeScopedChannelKey(entry.tenantId, env.channelId)
-        const seen = this.channelIdempotency.get(channelKey) ?? new Set<string>()
-        if (seen.has(env.idempotencyKey)) {
-          await transport.send({
-            type: 'event:ack',
-            channelId: env.channelId,
-            seq: env.seq,
-            duplicate: true,
-          })
-          return
-        }
-        seen.add(env.idempotencyKey)
-        this.channelIdempotency.set(channelKey, seen)
-
-        const log = this.channelLogs.get(channelKey) ?? []
-        const assignedSeq = log.length + 1
-        const stored: SyncEventEnvelope = { ...env, seq: assignedSeq }
-        log.push(stored)
-        this.channelLogs.set(channelKey, log)
-
-        await transport.send({
-          type: 'event:ack',
-          channelId: env.channelId,
-          seq: assignedSeq,
-          duplicate: false,
-        })
-        for (const listener of this.eventListeners) {
-          listener(stored)
-        }
-        break
-      }
-      case 'event:resume': {
-        const auth = await this.checkAuthorization(
-          entry.principal,
-          `event:${frame.channelId}`,
-          undefined,
-          undefined,
-          entry.tenantId,
-        )
-        if (!auth.ok) return
-        const events = this.getChannelEvents(frame.channelId, frame.afterSeq, entry.tenantId)
-        for (const env of events) {
-          await transport.send({ type: 'event:pub', envelope: env })
-        }
-        break
-      }
-      case 'stream:data': {
-        const declared = entry.manifest.provides.some(
-          (c) => c.kind === 'stream' && c.id === frame.streamId,
-        )
-        if (!declared) return
-        const guardRes = await runMonotonicGuards([this.tenantGuard, ...this.guards], {
-          principal: entry.principal,
-          action: `stream:${frame.streamId}`,
-          targetNodeId: entry.manifest.nodeId,
-          targetTenantId: entry.tenantId,
-        })
-        if (guardRes.kind === 'deny') return
-        for (const listener of this.streamListeners) {
-          listener(frame, entry.manifest.nodeId)
-        }
-        break
-      }
-      default:
-        break
+    if (frame.type === 'ping') {
+      await transport.send({ type: 'pong', ts: frame.ts }, { priority: 'control' }).catch(() => {})
+      return
     }
+    if (frame.type === 'rpc:res') {
+      const pending = this.pendingRpcs.get(frame.id)
+      if (!pending || pending.targetTenantId !== entry.tenantId || pending.targetNodeId !== entry.manifest.nodeId) return
+      this.pendingRpcs.delete(frame.id)
+      if (frame.ok) pending.resolve(frame.data)
+      else pending.reject(new Error(`${frame.error?.code ?? 'RPC_ERROR'}: ${frame.error?.message ?? 'failed'}`))
+      return
+    }
+    if (frame.type === 'rpc:req') {
+      if (!frame.targetNodeId) return void (await sendErr(frame.id, 'INVALID_TARGET', 'rpc:req requires explicit targetNodeId'))
+      const targetId = frame.targetNodeId
+      const pre = await this.checkPreLookupAuth(entry.principal, `rpc:${frame.method}`, targetId, frame.params, entry.tenantId)
+      if (!pre.ok) return void (await sendErr(frame.id, 'ACCESS_DENIED', pre.reason))
+      const target = this.nodes.get(makeScopedNodeKey(entry.tenantId, targetId))
+      if (!target) return void (await sendErr(frame.id, 'TARGET_NOT_FOUND', `Node "${targetId}" is not connected`))
+      const cap = target.commandCaps.get(frame.method)
+      if (!cap) return void (await sendErr(frame.id, 'METHOD_NOT_FOUND', `Node "${targetId}" does not declare command "${frame.method}"`))
+      const post = await this.checkPostLookupGuards(entry.principal, `rpc:${frame.method}`, targetId, entry.tenantId, cap, frame.params)
+      if (!post.ok) return void (await sendErr(frame.id, 'ACCESS_DENIED', post.reason))
+      try {
+        const data = await this.dispatchInvoke(target, frame.method, frame.params, 15_000)
+        await transport.send({ type: 'rpc:res', id: frame.id, ok: true, data }, { priority: 'control' })
+      } catch (err) {
+        await sendErr(frame.id, 'EXECUTION_ERROR', err instanceof Error ? err.message : String(err))
+      }
+      return
+    }
+    await this.store.handleChannelFrame(entry, frame, this.routerDeps)
   }
 
-  /**
-   * Invokes a command on a connected or local node, enforcing access policy and monotonic guards.
-   */
   async invoke(
     targetNodeId: string,
     method: string,
@@ -684,72 +339,122 @@ export class DeviceCapabilityBus {
     callerPrincipal: AccessPrincipal = OWNER_PRINCIPAL,
     timeoutMs = 15_000,
     targetTenantId?: string,
+    options?: InvokeOptions,
   ): Promise<unknown> {
     const resolvedTargetTenant = normalizeTenantId(targetTenantId ?? callerPrincipal.tenantId)
-    const auth = await this.checkAuthorization(
-      callerPrincipal,
-      `rpc:${method}`,
-      targetNodeId,
-      params,
-      resolvedTargetTenant,
-    )
-    if (!auth.ok) {
-      throw new Error(`ACCESS_DENIED: ${auth.reason}`)
+    const pre = await this.checkPreLookupAuth(callerPrincipal, `rpc:${method}`, targetNodeId, params, resolvedTargetTenant)
+    if (!pre.ok) throw new Error(`ACCESS_DENIED: ${pre.reason}`)
+    const target = this.nodes.get(makeScopedNodeKey(resolvedTargetTenant, targetNodeId))
+    if (!target) throw new Error(`NODE_NOT_FOUND: ${targetNodeId}`)
+    const cap = target.commandCaps.get(method)
+    if (!cap) throw new Error(`METHOD_NOT_FOUND: ${targetNodeId}.${method}`)
+    const post = await this.checkPostLookupGuards(callerPrincipal, `rpc:${method}`, targetNodeId, resolvedTargetTenant, cap, params)
+    if (!post.ok) throw new Error(`ACCESS_DENIED: ${post.reason}`)
+    return this.dispatchInvoke(target, method, params, timeoutMs, options)
+  }
+
+  async invokeAuthorizedAgentTool(
+    targetNodeId: string,
+    method: string,
+    params: unknown,
+    agentPrincipal: AccessPrincipal,
+    options?: AgentToolInvokeOptions,
+  ): Promise<unknown> {
+    if (agentPrincipal.trustTier === 'owner-inproc') {
+      throw new Error('AGENT_TOOL_FORBIDDEN: owner-inproc principal is not allowed for agent tools')
     }
-    return this.dispatchInvoke(targetNodeId, method, params, timeoutMs, resolvedTargetTenant)
+    const resolvedTargetTenant = normalizeTenantId(options?.targetTenantId ?? agentPrincipal.tenantId)
+    const target = this.nodes.get(makeScopedNodeKey(resolvedTargetTenant, targetNodeId))
+    const cap = target?.commandCaps.get(method)
+    if (!cap || !isAgentToolAllowed(this.compiledPolicy, targetNodeId, cap, resolvedTargetTenant)) {
+      throw new Error(`AGENT_TOOL_FORBIDDEN: ${targetNodeId}.${method}`)
+    }
+    return this.invoke(targetNodeId, method, params, agentPrincipal, options?.timeoutMs, resolvedTargetTenant, {
+      signal: options?.signal,
+    })
   }
 
   private async dispatchInvoke(
-    targetNodeId: string,
+    target: ConnectedNodeEntry,
     method: string,
     params?: unknown,
     timeoutMs = 15_000,
-    targetTenantId: string = DEFAULT_TENANT_ID,
+    options?: InvokeOptions,
   ): Promise<unknown> {
-    const target = this.nodes.get(makeScopedNodeKey(targetTenantId, targetNodeId))
-    if (!target) {
-      throw new Error(`NODE_NOT_FOUND: ${targetNodeId}`)
-    }
-    const declared = target.manifest.provides.some(
-      (c) => c.kind === 'command' && c.id === method,
-    )
-    if (!declared) {
-      throw new Error(`METHOD_NOT_FOUND: ${targetNodeId}.${method}`)
-    }
-
+    const signal = options?.signal
+    const targetNodeId = target.manifest.nodeId
+    if (signal?.aborted) throw new Error(`RPC_ABORTED: ${targetNodeId}.${method}`)
     if (target.localHandlers) {
       const handler = target.localHandlers.get(method)
-      if (!handler) {
-        throw new Error(`METHOD_NOT_FOUND: ${targetNodeId}.${method}`)
-      }
+      if (!handler) throw new Error(`METHOD_NOT_FOUND: ${targetNodeId}.${method}`)
       return await handler(params)
     }
-
-    if (!target.transport) {
-      throw new Error(`NODE_UNREACHABLE: ${targetNodeId}`)
-    }
+    if (!target.transport) throw new Error(`NODE_UNREACHABLE: ${targetNodeId}`)
 
     const id = randomUUID()
+    let cancelPending!: () => void
     const promise = new Promise<unknown>((resolve, reject) => {
-      const timer = setTimeout(() => {
+      let finished = false
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const onAbort = signal
+        ? () => {
+            if (finished) return
+            cancel()
+            reject(new Error(`RPC_ABORTED: ${targetNodeId}.${method}`))
+          }
+        : undefined
+      const cancel = () => {
+        if (finished) return
+        finished = true
+        if (timer !== undefined) clearTimeout(timer)
         this.pendingRpcs.delete(id)
+        if (signal && onAbort) signal.removeEventListener('abort', onAbort)
+      }
+      cancelPending = cancel
+      timer = setTimeout(() => {
+        if (finished) return
+        cancel()
         reject(new Error(`RPC_TIMEOUT: ${targetNodeId}.${method}`))
       }, timeoutMs)
-      this.pendingRpcs.set(id, { targetTenantId, targetNodeId, resolve, reject, timer })
+      if (signal && onAbort) signal.addEventListener('abort', onAbort, { once: true })
+      this.pendingRpcs.set(id, {
+        targetTenantId: target.tenantId,
+        targetNodeId,
+        resolve: (data) => {
+          if (finished) return
+          cancel()
+          resolve(data)
+        },
+        reject: (err) => {
+          if (finished) return
+          cancel()
+          reject(err)
+        },
+      })
     })
 
-    await target.transport.send({
-      type: 'rpc:req',
-      id,
-      targetNodeId,
-      method,
-      params,
-    })
-
+    try {
+      await target.transport.send(
+        { type: 'rpc:req', id, targetNodeId, method, params },
+        { priority: 'control' },
+      )
+    } catch (err) {
+      cancelPending()
+      promise.catch(() => {})
+      throw err
+    }
     return promise
   }
 
-  private emitNodeChange(): void {
+  private rejectNodePendingRpcs(tenantId: string, nodeId: string, reason?: string): void {
+    const err = new Error(`NODE_DISCONNECTED: ${nodeId}${reason ? ` (${reason})` : ''}`)
+    for (const pending of Array.from(this.pendingRpcs.values())) {
+      if (pending.targetTenantId === tenantId && pending.targetNodeId === nodeId) pending.reject(err)
+    }
+  }
+
+  private bumpAndEmitNodeChange(): void {
+    this._registryVersion += 1
     for (const listener of this.nodeListeners) {
       try {
         listener()
@@ -760,21 +465,17 @@ export class DeviceCapabilityBus {
   }
 
   async dispose(): Promise<void> {
-    for (const [id, pending] of this.pendingRpcs) {
-      clearTimeout(pending.timer)
+    for (const pending of Array.from(this.pendingRpcs.values())) {
       pending.reject(new Error('DeviceCapabilityBus disposed'))
-      this.pendingRpcs.delete(id)
     }
-
+    this.pendingRpcs.clear()
     const entries = Array.from(this.nodes.values())
     this.nodes.clear()
     for (const entry of entries) {
       entry.unsubFrame?.()
       entry.unsubClose?.()
-      if (entry.transport) {
-        await entry.transport.close().catch(() => {})
-      }
+      if (entry.transport) await entry.transport.close().catch(() => {})
     }
-    this.emitNodeChange()
+    this.bumpAndEmitNodeChange()
   }
 }

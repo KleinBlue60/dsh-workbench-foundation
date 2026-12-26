@@ -134,6 +134,8 @@ export interface StreamControlFrame {
   channelId: string
   streamId: string
   action: StreamControlAction
+  targetNodeId?: string
+  maxHz?: number
 }
 
 /* -------------------------------------------------------------------------- */

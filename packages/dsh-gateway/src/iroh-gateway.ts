@@ -467,8 +467,9 @@ export class IrohGatewayBridge {
       )
     }
     const norm = normalizeEndpointId(endpointId)
+    let normalizedBinding: IrohPeerTenantBinding | undefined
     if (binding) {
-      const normalizedBinding: IrohPeerTenantBinding = { ...binding }
+      normalizedBinding = { ...binding }
       if (normalizedBinding.tunnelTargetPort !== undefined) {
         validateTunnelTargetPort(normalizedBinding.tunnelTargetPort)
       } else if (this.tenantWebManager) {
@@ -478,19 +479,32 @@ export class IrohGatewayBridge {
         }
       }
       this.assertNoCrossTenantPortCollisions(norm, normalizedBinding)
+    }
+
+    await this.endpoint.allowPeer(norm)
+
+    if (normalizedBinding) {
       if (normalizedBinding.tunnelTargetPort !== undefined && this.endpoint.setPeerTunnelTarget) {
-        await this.endpoint.setPeerTunnelTarget(norm, normalizedBinding.tunnelTargetPort)
+        try {
+          await this.endpoint.setPeerTunnelTarget(norm, normalizedBinding.tunnelTargetPort)
+        } catch (err) {
+          await this.endpoint.revokePeer(norm).catch(() => {})
+          throw err
+        }
       }
       this.peerTenantsMap.set(norm, normalizedBinding)
     }
-    await this.endpoint.allowPeer(norm)
   }
 
   async revokePeer(endpointId: string): Promise<void> {
     if (!this.endpoint) throw new Error('IrohGatewayBridge is not started')
     const norm = normalizeEndpointId(endpointId)
     this.peerTenantsMap.delete(norm)
-    await this.endpoint.revokePeer(norm)
+    try {
+      await this.endpoint.revokePeer(norm)
+    } finally {
+      await this.bus.disconnectNodesByPeer(norm)
+    }
   }
 
   async stop(): Promise<void> {

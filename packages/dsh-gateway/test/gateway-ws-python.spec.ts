@@ -13,6 +13,24 @@ import {
 const REPO_ROOT = resolve(fileURLToPath(import.meta.url), '..', '..', '..', '..')
 const PYTHON_NODE_SCRIPT = resolve(REPO_ROOT, 'examples', 'python-node', 'device_node.py')
 
+function resolvePythonBinary(): string {
+  const candidates = [process.env.WORKBENCH_PYTHON, 'python3', 'python'].filter(
+    (c): c is string => typeof c === 'string' && c.trim().length > 0,
+  )
+  for (const cmd of candidates) {
+    const res = spawnSync(cmd, ['--version'], {
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 3000,
+    })
+    const out = `${res.stdout ?? ''}${res.stderr ?? ''}`
+    if (res.status === 0 && /Python 3\./i.test(out)) {
+      return cmd
+    }
+  }
+  throw new Error('PYTHON3_NOT_FOUND: unable to locate Python 3 executable')
+}
+
 describe('@workbench/dsh-gateway WS + Python cross-language E2E', () => {
   const servers: WsGatewayServer[] = []
   const buses: DeviceCapabilityBus[] = []
@@ -101,17 +119,21 @@ describe('@workbench/dsh-gateway WS + Python cross-language E2E', () => {
     })
     expect(unauthHttp.status).toBe(401)
 
-    await expect(
-      new Promise<void>((resolve, reject) => {
-        const badWs = new WebSocket(gw.wsUrl, { headers: { Authorization: 'Bearer wrong' } })
-        badWs.once('open', () => reject(new Error('Should not open with bad token')))
-        badWs.once('unexpected-response', (_req, res) => {
-          expect(res.statusCode).toBe(401)
-          resolve()
-        })
-        badWs.once('error', () => resolve())
-      }),
-    ).resolves.toBeUndefined()
+    const badWsStatus = await new Promise<number>((resolve, reject) => {
+      const badWs = new WebSocket(gw.wsUrl, { headers: { Authorization: 'Bearer wrong' } })
+      badWs.once('open', () => {
+        badWs.close()
+        reject(new Error('Should not open with bad token'))
+      })
+      badWs.once('unexpected-response', (_req, res) => {
+        const statusCode = res.statusCode ?? 0
+        res.resume()
+        badWs.terminate()
+        resolve(statusCode)
+      })
+      badWs.once('error', (err) => reject(err))
+    })
+    expect(badWsStatus).toBe(401)
 
     const streamPayloads: unknown[] = []
     bus.onStream((frame) => {
@@ -119,8 +141,9 @@ describe('@workbench/dsh-gateway WS + Python cross-language E2E', () => {
     })
 
     // 2. Spawn real Python 3 WS node
+    const pythonCmd = resolvePythonBinary()
     const py = spawn(
-      'python',
+      pythonCmd,
       [PYTHON_NODE_SCRIPT, '--url', gw.wsUrl, '--token', gw.authToken, '--probe-unauthorized'],
       { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true },
     )

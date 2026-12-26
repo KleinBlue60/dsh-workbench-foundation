@@ -1,5 +1,10 @@
 import type { Readable, Writable } from 'node:stream'
-import { validateWireFrame, type TransportChannel, type WireFrame } from '@workbench/protocol'
+import {
+  validateWireFrame,
+  type TransportChannel,
+  type TransportSendOptions,
+  type WireFrame,
+} from '@workbench/protocol'
 
 export interface StdioTransportOptions {
   input?: Readable
@@ -13,6 +18,7 @@ const DEFAULT_MAX_LINE_BYTES = 4 * 1024 * 1024
 /**
  * Line-delimited JSON (NDJSON) TransportChannel over stdin/stdout (or paired streams).
  * Diagnostics are written exclusively to stderr / errorOutput so stdout remains pure protocol frames.
+ * Accumulates incoming Buffer[] slices and only concatenates on 0x0a newline (O(M) framing).
  */
 export class StdioTransport implements TransportChannel {
   readonly kind = 'stdio'
@@ -23,7 +29,9 @@ export class StdioTransport implements TransportChannel {
   private readonly maxLineBytes: number
   private readonly frameHandlers = new Set<(frame: WireFrame) => void>()
   private readonly closeHandlers = new Set<(reason?: string) => void>()
-  private buffer = Buffer.alloc(0)
+  private chunks: Buffer[] = []
+  private bufferedBytes = 0
+  private discardingOversizedLine = false
   private closed = false
 
   constructor(options: StdioTransportOptions = {}) {
@@ -35,10 +43,7 @@ export class StdioTransport implements TransportChannel {
     this.input.on('data', this.onData)
     this.input.on('end', this.onEnd)
     this.input.on('close', this.onEnd)
-    this.input.on('error', (err) => {
-      this.logError(`input error: ${err instanceof Error ? err.message : String(err)}`)
-      this.emitClose('input-error')
-    })
+    this.input.on('error', this.onError)
   }
 
   private logError(msg: string) {
@@ -49,31 +54,64 @@ export class StdioTransport implements TransportChannel {
     }
   }
 
+  private resetPendingLine() {
+    this.chunks = []
+    this.bufferedBytes = 0
+  }
+
   private onData = (chunk: Buffer | string) => {
     if (this.closed) return
     const incoming = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, 'utf8')
-    this.buffer = Buffer.concat([this.buffer, incoming])
+    if (incoming.length === 0) return
 
-    if (this.buffer.length > this.maxLineBytes && !this.buffer.includes(0x0a)) {
-      this.logError(`frame exceeds maxLineBytes (${this.maxLineBytes}); dropping buffer`)
-      this.buffer = Buffer.alloc(0)
-      return
-    }
+    let offset = 0
+    while (offset < incoming.length && !this.closed) {
+      const nlIdx = incoming.indexOf(0x0a, offset)
 
-    let nlIdx = this.buffer.indexOf(0x0a)
-    while (nlIdx !== -1) {
-      const lineBuf = this.buffer.subarray(0, nlIdx)
-      this.buffer = this.buffer.subarray(nlIdx + 1)
+      if (this.discardingOversizedLine) {
+        if (nlIdx === -1) return
+        this.discardingOversizedLine = false
+        offset = nlIdx + 1
+        continue
+      }
 
-      if (lineBuf.length > this.maxLineBytes) {
+      if (nlIdx === -1) {
+        const tail = offset === 0 ? incoming : incoming.subarray(offset)
+        if (this.bufferedBytes + tail.length > this.maxLineBytes) {
+          this.logError(`frame exceeds maxLineBytes (${this.maxLineBytes}); dropping line`)
+          this.resetPendingLine()
+          this.discardingOversizedLine = true
+          return
+        }
+        this.chunks.push(tail)
+        this.bufferedBytes += tail.length
+        return
+      }
+
+      const segment = incoming.subarray(offset, nlIdx)
+      const totalLen = this.bufferedBytes + segment.length
+
+      if (totalLen > this.maxLineBytes) {
         this.logError(`line exceeds maxLineBytes (${this.maxLineBytes}); skipped`)
+        this.resetPendingLine()
       } else {
+        let lineBuf: Buffer
+        if (this.chunks.length === 0) {
+          lineBuf = segment
+        } else {
+          if (segment.length > 0) {
+            this.chunks.push(segment)
+          }
+          lineBuf = Buffer.concat(this.chunks, totalLen)
+          this.resetPendingLine()
+        }
         const line = lineBuf.toString('utf8').trim()
         if (line.length > 0) {
           this.handleLine(line)
         }
       }
-      nlIdx = this.buffer.indexOf(0x0a)
+
+      offset = nlIdx + 1
     }
   }
 
@@ -105,12 +143,20 @@ export class StdioTransport implements TransportChannel {
     this.emitClose('eof')
   }
 
+  private onError = (err: unknown) => {
+    this.logError(`input error: ${err instanceof Error ? err.message : String(err)}`)
+    this.emitClose('input-error')
+  }
+
   private emitClose(reason?: string) {
     if (this.closed) return
     this.closed = true
+    this.resetPendingLine()
+    this.discardingOversizedLine = false
     this.input.off('data', this.onData)
     this.input.off('end', this.onEnd)
     this.input.off('close', this.onEnd)
+    this.input.off('error', this.onError)
     for (const handler of this.closeHandlers) {
       try {
         handler(reason)
@@ -120,7 +166,7 @@ export class StdioTransport implements TransportChannel {
     }
   }
 
-  async send(frame: WireFrame): Promise<void> {
+  async send(frame: WireFrame, _opts?: TransportSendOptions): Promise<void> {
     if (this.closed) {
       throw new Error('StdioTransport is closed')
     }

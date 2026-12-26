@@ -1,14 +1,5 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process'
-import {
-  existsSync,
-  lstatSync,
-  mkdirSync,
-  readdirSync,
-  readFileSync,
-  realpathSync,
-  rmSync,
-  unlinkSync,
-} from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, unlinkSync } from 'node:fs'
 import { delimiter, dirname, isAbsolute, resolve, sep } from 'node:path'
 
 export interface DshCommandSpec {
@@ -50,7 +41,19 @@ export interface TenantWebManagerOptions {
 
 const TENANT_SEGMENT_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/
 const READY_URL_RE = /https?:\/\/(?:127\.0\.0\.1|localhost):(\d{1,5})(\/[^\s"'<>]*)?/i
+const READY_URL_COMPLETE_PARTIAL_RE =
+  /(https?:\/\/(?:127\.0\.0\.1|localhost):(\d{1,5})(\/[^\s"'<>]*)?)(?=\s)/i
 const DEFAULT_STARTUP_TIMEOUT_MS = 20_000
+const MAX_STREAM_BUFFER_CHARS = 64 * 1024
+
+const MINIMAL_HOST_ENV_ALLOWLIST = new Set([
+  'PATH', 'PATHEXT', 'HOME', 'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH',
+  'TMP', 'TEMP', 'TMPDIR', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TZ',
+  'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'OS', 'PROCESSOR_ARCHITECTURE', 'NUMBER_OF_PROCESSORS',
+  'APPDATA', 'LOCALAPPDATA', 'PROGRAMDATA', 'PROGRAMFILES', 'PROGRAMFILES(X86)', 'COMMONPROGRAMFILES',
+  'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'XDG_RUNTIME_DIR',
+  'NODE_ENV', 'NO_COLOR', 'FORCE_COLOR', 'CI',
+])
 
 export function validateTenantIdSegment(tenantId: string): string {
   const trimmed = tenantId.trim()
@@ -159,7 +162,7 @@ export function resolveDshCommand(): DshCommandSpec {
 
 /**
  * Terminates a process and its entire descendant tree.
- * On Windows uses `taskkill /PID <pid> /T /F` to avoid leaking Electron/Node grandchildren.
+ * On Windows uses async `taskkill /PID <pid> /T /F` to avoid leaking Electron/Node grandchildren.
  */
 export async function killProcessTree(pid: number | undefined, child?: ChildProcess): Promise<void> {
   if (!pid || pid <= 0) return
@@ -273,8 +276,22 @@ function isSubPath(parentDir: string, candidatePath: string): boolean {
   return normChild.startsWith(withSep)
 }
 
-function buildTenantEnv(dshHome: string, spec: DshCommandSpec, extraEnv?: Record<string, string>): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env }
+/**
+ * Builds a strict minimal allowlisted environment for a tenant `dsh web` process.
+ * Never clones arbitrary host `process.env` secrets (`DSH_*`, `OPENAI_*`, API keys, etc.).
+ */
+export function buildMinimalEnvWhitelist(
+  dshHome: string,
+  spec: DshCommandSpec,
+  extraEnv?: Record<string, string>,
+  baseEnv: NodeJS.ProcessEnv = process.env,
+): Record<string, string> {
+  const env: Record<string, string> = {}
+  for (const [k, v] of Object.entries(baseEnv)) {
+    if (v === undefined) continue
+    if (!MINIMAL_HOST_ENV_ALLOWLIST.has(k.toUpperCase())) continue
+    env[k] = v
+  }
   if (extraEnv) {
     for (const [k, v] of Object.entries(extraEnv)) {
       if (k.toUpperCase() === 'DSH_HOME') continue
@@ -304,10 +321,16 @@ function toPublicStatus(status: TenantWebInstanceStatus): TenantWebPublicStatus 
   return out
 }
 
+function capTailBuffer(buf: string): string {
+  return buf.length > MAX_STREAM_BUFFER_CHARS ? buf.slice(-MAX_STREAM_BUFFER_CHARS) : buf
+}
+
 interface ManagedTenantProcess {
   status: TenantWebInstanceStatus
   child?: ChildProcess
   startPromise?: Promise<TenantWebInstanceStatus>
+  aborted: boolean
+  abortStart?: () => void
 }
 
 /**
@@ -408,6 +431,7 @@ export class TenantWebManager {
         port: requestedPort,
         state: 'starting',
       },
+      aborted: false,
     }
     this.instances.set(tenantId, entry)
 
@@ -416,15 +440,23 @@ export class TenantWebManager {
     const run = (async (): Promise<TenantWebInstanceStatus> => {
       let child: ChildProcess | undefined
       try {
+        if (entry.aborted) {
+          throw new Error(`TENANT_WEB_STOPPED: tenant "${tenantId}" was stopped before spawn`)
+        }
+
         child = spawn(spec.command, args, {
           cwd: dshHome,
-          env: buildTenantEnv(dshHome, spec, cfg.env),
+          env: buildMinimalEnvWhitelist(dshHome, spec, cfg.env),
           stdio: ['ignore', 'pipe', 'pipe'],
           windowsHide: true,
           detached: process.platform !== 'win32',
         })
         entry.child = child
         entry.status.pid = child.pid
+
+        if (entry.aborted) {
+          throw new Error(`TENANT_WEB_STOPPED: tenant "${tenantId}" was stopped during startup`)
+        }
 
         const ready = await new Promise<{ port: number; url: string; token?: string }>(
           (resolveReady, rejectReady) => {
@@ -444,11 +476,17 @@ export class TenantWebManager {
             }, startupTimeout)
             timer.unref?.()
 
-            const checkLine = (line: string) => {
+            entry.abortStart = () => {
               if (settled) return
-              const match = line.match(READY_URL_RE)
-              if (!match?.[1]) return
-              const actualPort = Number.parseInt(match[1], 10)
+              settled = true
+              clearTimeout(timer)
+              rejectReady(
+                new Error(`TENANT_WEB_STOPPED: tenant "${tenantId}" stopped during startup`),
+              )
+            }
+
+            const resolveFromMatch = (fullUrl: string, portStr: string) => {
+              const actualPort = Number.parseInt(portStr, 10)
               if (!Number.isInteger(actualPort) || actualPort < 1 || actualPort > 65535) return
               if (requestedPort > 0 && actualPort !== requestedPort) {
                 settled = true
@@ -460,7 +498,6 @@ export class TenantWebManager {
                 )
                 return
               }
-              const fullUrl = match[0]
               let token: string | undefined
               try {
                 const parsed = new URL(fullUrl)
@@ -473,21 +510,40 @@ export class TenantWebManager {
               resolveReady({ port: actualPort, url: fullUrl, token })
             }
 
+            const checkCompleteLine = (line: string) => {
+              if (settled) return
+              const match = line.match(READY_URL_RE)
+              if (match?.[0] && match[1]) {
+                resolveFromMatch(match[0], match[1])
+              }
+            }
+
+            const checkPartialLine = (partial: string) => {
+              if (settled) return
+              // Only match a partial buffer if whitespace explicitly terminates the URL,
+              // preventing truncation of ?token=... split across TCP/pipe chunks.
+              const match = partial.match(READY_URL_COMPLETE_PARTIAL_RE)
+              if (match?.[1] && match[2]) {
+                resolveFromMatch(match[1], match[2])
+              }
+            }
+
             const consumeChunk = (chunk: Buffer, isStderr: boolean) => {
+              if (settled) return
               const text = chunk.toString('utf8')
               if (isStderr) {
                 stderrTail = (stderrTail + text).slice(-1000)
-                stderrBuf += text
+                stderrBuf = capTailBuffer(stderrBuf + text)
                 const lines = stderrBuf.split(/\r?\n/)
-                stderrBuf = lines.pop() ?? ''
-                for (const line of lines) checkLine(line)
-                if (stderrBuf) checkLine(stderrBuf)
+                stderrBuf = capTailBuffer(lines.pop() ?? '')
+                for (const line of lines) checkCompleteLine(line)
+                if (stderrBuf) checkPartialLine(stderrBuf)
               } else {
-                stdoutBuf += text
+                stdoutBuf = capTailBuffer(stdoutBuf + text)
                 const lines = stdoutBuf.split(/\r?\n/)
-                stdoutBuf = lines.pop() ?? ''
-                for (const line of lines) checkLine(line)
-                if (stdoutBuf) checkLine(stdoutBuf)
+                stdoutBuf = capTailBuffer(lines.pop() ?? '')
+                for (const line of lines) checkCompleteLine(line)
+                if (stdoutBuf) checkPartialLine(stdoutBuf)
               }
             }
 
@@ -519,19 +575,25 @@ export class TenantWebManager {
           },
         )
 
+        if (entry.aborted) {
+          throw new Error(`TENANT_WEB_STOPPED: tenant "${tenantId}" stopped before ready transition`)
+        }
+
         entry.status.port = ready.port
         entry.status.url = ready.url
         entry.status.token = ready.token
         entry.status.state = 'running'
         return { ...entry.status }
       } catch (err) {
-        entry.status.state = 'error'
+        entry.status.state = entry.aborted ? 'stopped' : 'error'
         entry.status.error = err instanceof Error ? err.message : String(err)
         if (child?.pid) {
           await killProcessTree(child.pid, child)
         }
         entry.child = undefined
         throw err
+      } finally {
+        entry.abortStart = undefined
       }
     })()
 
@@ -563,15 +625,21 @@ export class TenantWebManager {
   async stopTenant(tenantId: string): Promise<void> {
     const entry = this.instances.get(tenantId)
     if (!entry) return
+    entry.aborted = true
+    entry.abortStart?.()
+    this.instances.delete(tenantId)
+    this.usedHomes.delete(entry.status.dshHome.toLowerCase())
+
     const child = entry.child
     entry.child = undefined
     if (child?.pid) {
       await killProcessTree(child.pid, child)
     }
+    if (entry.startPromise) {
+      await entry.startPromise.catch(() => {})
+    }
     entry.status.state = 'stopped'
     entry.status.token = undefined
-    this.instances.delete(tenantId)
-    this.usedHomes.delete(entry.status.dshHome.toLowerCase())
   }
 
   async stopAll(): Promise<void> {
