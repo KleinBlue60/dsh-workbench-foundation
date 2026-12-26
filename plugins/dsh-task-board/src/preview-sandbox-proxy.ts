@@ -34,6 +34,7 @@ const STRIPPED_REQUEST_HEADERS = new Set([
   'cookie',
   'authorization',
   'proxy-authorization',
+  'x-task-board-agent-token',
   'host',
   'origin',
   'referer',
@@ -44,6 +45,8 @@ const STRIPPED_REQUEST_HEADERS = new Set([
   'te',
   'accept-encoding',
 ])
+
+const UPSTREAM_PROXY_TIMEOUT_MS = 15_000
 
 const STRIPPED_RESPONSE_HEADERS = new Set([
   'set-cookie',
@@ -288,6 +291,15 @@ function serveStaticFileResponse(
   stream.pipe(res)
 }
 
+function sanitizePublicErrorMessage(err: unknown, fallback: string): string {
+  const raw = err instanceof Error ? err.message : fallback
+  // Strip any Windows drive paths (`C:\...`) or POSIX absolute paths (`/home/...`)
+  if (/[A-Za-z]:\\/.test(raw) || /(?:^|[\s"'])\/(?:Users|home|etc|var|tmp|opt|usr|root)\//.test(raw)) {
+    return fallback
+  }
+  return raw
+}
+
 function proxyToLoopbackUpstream(
   req: IncomingMessage,
   res: ServerResponse,
@@ -308,6 +320,16 @@ function proxyToLoopbackUpstream(
   }
 
   return new Promise<void>((resolve) => {
+    let settled = false
+    const ac = new AbortController()
+    const finish = () => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      req.off('close', onClientClose)
+      resolve()
+    }
+
     const upstreamReq = http.request(
       {
         hostname: '127.0.0.1',
@@ -315,6 +337,7 @@ function proxyToLoopbackUpstream(
         method: req.method ?? 'GET',
         path: `${safeSubpath}${search}`,
         headers: buildForwardRequestHeaders(req.headers, port),
+        signal: ac.signal,
       },
       (upstreamRes) => {
         const status = upstreamRes.statusCode ?? 502
@@ -329,7 +352,7 @@ function proxyToLoopbackUpstream(
               { ok: false, code: 'INVALID_PREVIEW_PATH', error: 'Unsafe upstream redirect blocked' },
               { round: preview.round, artifactHash: preview.artifactHash, requestPath: safeSubpath },
             )
-            resolve()
+            finish()
             return
           }
           const outHeaders = filterUpstreamResponseHeaders(upstreamRes.headers, {
@@ -340,7 +363,8 @@ function proxyToLoopbackUpstream(
           outHeaders.location = rewritten
           res.writeHead(status, outHeaders)
           upstreamRes.pipe(res)
-          upstreamRes.on('end', () => resolve())
+          upstreamRes.once('end', finish)
+          upstreamRes.once('error', finish)
           return
         }
 
@@ -351,9 +375,36 @@ function proxyToLoopbackUpstream(
         })
         res.writeHead(status, outHeaders)
         upstreamRes.pipe(res)
-        upstreamRes.on('end', () => resolve())
+        upstreamRes.once('end', finish)
+        upstreamRes.once('error', finish)
       },
     )
+
+    const timer = setTimeout(() => {
+      if (!settled) {
+        ac.abort()
+        upstreamReq.destroy()
+        if (!res.headersSent) {
+          sendSandboxedJson(
+            res,
+            504,
+            { ok: false, code: 'PREVIEW_UNAVAILABLE', error: 'Preview upstream timed out' },
+            { round: preview.round, artifactHash: preview.artifactHash, requestPath: safeSubpath },
+          )
+        }
+        finish()
+      }
+    }, UPSTREAM_PROXY_TIMEOUT_MS)
+    timer.unref?.()
+
+    const onClientClose = () => {
+      if (!res.writableEnded) {
+        ac.abort()
+        upstreamReq.destroy()
+        finish()
+      }
+    }
+    req.once('close', onClientClose)
 
     upstreamReq.on('error', () => {
       if (!res.headersSent) {
@@ -364,7 +415,7 @@ function proxyToLoopbackUpstream(
           { round: preview.round, artifactHash: preview.artifactHash, requestPath: safeSubpath },
         )
       }
-      resolve()
+      finish()
     })
 
     if (req.method === 'GET' || req.method === 'HEAD') {
@@ -511,7 +562,7 @@ export function createPreviewSandboxMiddleware(deps: {
         sendSandboxedJson(
           res,
           status,
-          { ok: false, code, error: err instanceof Error ? err.message : 'Preview error' },
+          { ok: false, code, error: sanitizePublicErrorMessage(err, 'Preview error') },
           { round: preview.round, artifactHash: preview.artifactHash, requestPath: safeSubpath },
         )
       }

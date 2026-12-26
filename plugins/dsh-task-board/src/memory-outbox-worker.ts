@@ -2,7 +2,16 @@ import { createHash } from 'node:crypto'
 import type { TaskBoardEventBus } from './sse-bus.js'
 import type { TaskBoardStore } from './store.js'
 import { decodeOutboxRow } from './store-decoders.js'
-import type { MemoryOutboxKind, MemoryOutboxRecord, TestBaselineCounts } from './types.js'
+import {
+  BoardDomainError,
+  type MemoryOutboxKind,
+  type MemoryOutboxRecord,
+  type TestBaselineCounts,
+} from './types.js'
+
+const MAX_MEMD_RESPONSE_BYTES = 64 * 1024
+const SENT_OUTBOX_RETENTION_MS = 7 * 24 * 60 * 60 * 1000
+const SENT_OUTBOX_MAX_ROWS = 10_000
 
 const REDACT_PATTERNS: ReadonlyArray<{ re: RegExp; replacement: string }> = [
   {
@@ -12,12 +21,28 @@ const REDACT_PATTERNS: ReadonlyArray<{ re: RegExp; replacement: string }> = [
   { re: /\bsk-[A-Za-z0-9_-]{16,}\b/g, replacement: '[REDACTED_API_KEY]' },
   { re: /\bgh[pousr]_[A-Za-z0-9]{20,}\b/g, replacement: '[REDACTED_GH_TOKEN]' },
   { re: /\bAIza[0-9A-Za-z_-]{20,}\b/g, replacement: '[REDACTED_GOOGLE_KEY]' },
+  { re: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, replacement: '[REDACTED_AWS_KEY]' },
+  {
+    re: /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g,
+    replacement: '[REDACTED_JWT]',
+  },
+  {
+    re: /\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|rediss?|amqp|mssql):\/\/[^\s:@'"]+:[^\s@'"]+@[^\s'"]+/gi,
+    replacement: '[REDACTED_DSN]',
+  },
   { re: /(Bearer\s+)[A-Za-z0-9._~+/=-]{12,}/gi, replacement: '$1[REDACTED_TOKEN]' },
   {
-    re: /\b((?:api[_-]?key|access[_-]?token|auth[_-]?token|password|secret)\s*[:=]\s*['"]?)([^\s'"&;]{6,})/gi,
+    re: /\b((?:set-cookie|cookie)\s*[:=]\s*)(?!\[REDACTED)([^\r\n;]{6,})/gi,
+    replacement: '$1[REDACTED_COOKIE]',
+  },
+  {
+    re: /\b((?:api[_-]?key|access[_-]?token|auth[_-]?token|agent[_-]?token|cap[_-]?token|x-task-board-agent-token|private[_-]?key|password|secret|token)\s*[:=]\s*['"]?)(?!\[REDACTED)([^\s'"&;]{6,})/gi,
     replacement: '$1[REDACTED]',
   },
 ]
+
+const SENSITIVE_KEY_RE =
+  /^(?:password|secret|apiKey|api_key|accessToken|access_token|authorization|token|agentToken|agent_token|capToken|cap_token|cookie|set-cookie|privateKey|private_key|refreshToken|refresh_token|clientSecret|client_secret|dsn|databaseUrl|database_url|x-task-board-agent-token)$/i
 
 export function redactSensitiveText(input: string): string {
   let out = input
@@ -37,7 +62,7 @@ export function redactPayload<T>(value: T): T {
   if (value !== null && typeof value === 'object') {
     const out: Record<string, unknown> = {}
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      if (/^(?:password|secret|apiKey|api_key|accessToken|access_token|authorization)$/i.test(k)) {
+      if (SENSITIVE_KEY_RE.test(k)) {
         out[k] = '[REDACTED]'
       } else {
         out[k] = redactPayload(v)
@@ -103,16 +128,64 @@ export function sanitizeMemdSegment(raw: string, fallback: string, maxLen = 64):
   return (safeFallback || 'tb_id').slice(0, limit)
 }
 
+function validateLoopbackMemoryEndpoint(rawBase: string, rawPath: string): string {
+  let parsed: URL
+  try {
+    parsed = new URL(rawBase)
+  } catch {
+    throw new BoardDomainError('INVALID_INPUT', `Invalid memoryEndpoint URL: "${rawBase}"`, 400)
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new BoardDomainError(
+      'INVALID_INPUT',
+      `memoryEndpoint must use http: or https: protocol, got "${parsed.protocol}"`,
+      400,
+    )
+  }
+  const host = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase()
+  if (host !== '127.0.0.1' && host !== '::1' && host !== 'localhost') {
+    throw new BoardDomainError(
+      'INVALID_INPUT',
+      `memoryEndpoint must target a loopback host (127.0.0.1 / ::1 / localhost), got "${host}"`,
+      400,
+    )
+  }
+  const base = rawBase.replace(/\/+$/, '')
+  const path = rawPath.startsWith('/') ? rawPath : `/${rawPath}`
+  return `${base}${path}`
+}
+
+async function readBoundedResponseText(res: Response, maxBytes: number): Promise<string> {
+  const reader = res.body?.getReader()
+  if (!reader) return ''
+  const chunks: Uint8Array[] = []
+  let total = 0
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (!value) continue
+      total += value.byteLength
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {})
+        throw new Error(`memd response exceeded ${maxBytes} byte limit`)
+      }
+      chunks.push(value)
+    }
+  } finally {
+    reader.releaseLock()
+  }
+  return Buffer.concat(chunks).toString('utf8')
+}
+
 export class HttpMemoryArchiveTransport implements MemoryArchiveTransport {
   private readonly endpointUrl: string
   private readonly timeoutMs: number
 
   constructor(options: { endpoint?: string; path?: string; timeoutMs?: number } = {}) {
-    const base = (options.endpoint ?? 'http://127.0.0.1:7799').replace(/\/+$/, '')
-    const path = (options.path ?? '/local/capture').startsWith('/')
-      ? (options.path ?? '/local/capture')
-      : `/${options.path}`
-    this.endpointUrl = `${base}${path}`
+    const rawBase = (options.endpoint ?? 'http://127.0.0.1:7799').trim()
+    const rawPath = (options.path ?? '/local/capture').trim()
+    this.endpointUrl = validateLoopbackMemoryEndpoint(rawBase, rawPath)
     this.timeoutMs = Math.max(500, options.timeoutMs ?? 5000)
   }
 
@@ -179,7 +252,8 @@ export class HttpMemoryArchiveTransport implements MemoryArchiveTransport {
       }
       let archiveRef: string | undefined
       try {
-        const json = (await res.json()) as Record<string, unknown>
+        const rawText = await readBoundedResponseText(res, MAX_MEMD_RESPONSE_BYTES)
+        const json = rawText ? (JSON.parse(rawText) as Record<string, unknown>) : {}
         if (typeof json.archiveRef === 'string') archiveRef = json.archiveRef
         else if (typeof json.ref === 'string') archiveRef = json.ref
         else if (typeof json.idempotencyKey === 'string') {
@@ -187,7 +261,10 @@ export class HttpMemoryArchiveTransport implements MemoryArchiveTransport {
         } else if (typeof json.eventId === 'string') {
           archiveRef = `memd://raw/${sessionId}/${json.eventId}`
         }
-      } catch {
+      } catch (parseErr) {
+        if (parseErr instanceof Error && parseErr.message.includes('byte limit')) {
+          return { ok: false, error: parseErr.message }
+        }
         // Non-JSON 2xx response is acceptable
       }
       return { ok: true, archiveRef }
@@ -272,8 +349,8 @@ export class MemoryOutboxWorker {
       const ts = now()
       const res = db
         .prepare(
-          `INSERT INTO memory_outbox (task_id, spec_version, kind, payload_json, status, attempts, created_at)
-           VALUES (?, ?, ?, ?, 'pending', 0, ?);`,
+          `INSERT INTO memory_outbox (task_id, spec_version, kind, payload_json, status, attempts, next_retry_at, created_at)
+           VALUES (?, ?, ?, ?, 'pending', 0, 0, ?);`,
         )
         .run(input.taskId, input.specVersion, input.kind, JSON.stringify(cleanPayload), ts)
       const row = db
@@ -348,15 +425,57 @@ export class MemoryOutboxWorker {
         id !== undefined
           ? db
               .prepare(
-                "UPDATE memory_outbox SET status = 'pending', attempts = 0, last_error = NULL, next_retry_at = NULL WHERE id = ? AND status = 'failed';",
+                "UPDATE memory_outbox SET status = 'pending', attempts = 0, last_error = NULL, next_retry_at = 0 WHERE id = ? AND status = 'failed';",
               )
               .run(id)
           : db
               .prepare(
-                "UPDATE memory_outbox SET status = 'pending', attempts = 0, last_error = NULL, next_retry_at = NULL WHERE status = 'failed';",
+                "UPDATE memory_outbox SET status = 'pending', attempts = 0, last_error = NULL, next_retry_at = 0 WHERE status = 'failed';",
               )
               .run()
       return Number(res.changes ?? 0)
+    })
+  }
+
+  pruneSentOutbox(
+    retentionMs = SENT_OUTBOX_RETENTION_MS,
+    maxRows = SENT_OUTBOX_MAX_ROWS,
+  ): number {
+    return this.store.writeControlTx((db) => {
+      const cutoff = this.nowFn() - Math.max(0, retentionMs)
+      let deleted = 0
+      const expired = db
+        .prepare(
+          `DELETE FROM memory_outbox
+           WHERE id IN (
+             SELECT id FROM memory_outbox
+             WHERE status = 'sent' AND sent_at < ?
+             ORDER BY sent_at ASC, id ASC
+             LIMIT 1000
+           );`,
+        )
+        .run(cutoff)
+      deleted += Number(expired.changes ?? 0)
+
+      const countRow = db
+        .prepare("SELECT COUNT(*) AS cnt FROM memory_outbox WHERE status = 'sent';")
+        .get() as Record<string, unknown> | undefined
+      const totalSent = Number(countRow?.cnt ?? 0)
+      if (totalSent > maxRows) {
+        const overflow = db
+          .prepare(
+            `DELETE FROM memory_outbox
+             WHERE id IN (
+               SELECT id FROM memory_outbox
+               WHERE status = 'sent'
+               ORDER BY sent_at ASC, id ASC
+               LIMIT ?
+             );`,
+          )
+          .run(totalSent - maxRows)
+        deleted += Number(overflow.changes ?? 0)
+      }
+      return deleted
     })
   }
 
@@ -380,8 +499,8 @@ export class MemoryOutboxWorker {
         const rows = db
           .prepare(
             `SELECT * FROM memory_outbox
-             WHERE status = 'pending' AND (next_retry_at IS NULL OR next_retry_at <= ?)
-             ORDER BY id ASC LIMIT ?;`,
+             WHERE status = 'pending' AND next_retry_at <= ?
+             ORDER BY next_retry_at ASC, id ASC LIMIT ?;`,
           )
           .all(nowMs, this.batchSize) as Record<string, unknown>[]
         return rows.map(decodeOutboxRow)
@@ -407,7 +526,7 @@ export class MemoryOutboxWorker {
             const ts = now()
             db.prepare(
               `UPDATE memory_outbox
-               SET status = 'sent', sent_at = ?, last_error = NULL, next_retry_at = NULL, archive_ref = ?
+               SET status = 'sent', sent_at = ?, last_error = NULL, next_retry_at = 0, archive_ref = ?
                WHERE id = ?;`,
             ).run(ts, res.archiveRef ?? null, item.id)
             emit({
@@ -425,7 +544,7 @@ export class MemoryOutboxWorker {
             this.maxBackoffMs,
             this.baseBackoffMs * Math.pow(2, Math.max(0, nextAttempts - 1)),
           )
-          const nextRetryAt = exhausted ? null : this.nowFn() + backoff
+          const nextRetryAt = exhausted ? 0 : this.nowFn() + backoff
           this.store.writeControlTx((db, emit) => {
             db.prepare(
               `UPDATE memory_outbox
@@ -450,6 +569,13 @@ export class MemoryOutboxWorker {
       }
     }
 
-    return report
+      if (report.sent > 0 && !this.stopped) {
+        try {
+          this.pruneSentOutbox()
+        } catch {
+          // Best-effort outbox housekeeping
+        }
+      }
+      return report
   }
 }

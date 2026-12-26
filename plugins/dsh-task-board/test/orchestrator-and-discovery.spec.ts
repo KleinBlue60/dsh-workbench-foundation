@@ -322,8 +322,26 @@ describe('DshSessionOrchestrator & Preview Access / Auto-Resolving Finalize', ()
         }
         return { accepted: true }
       },
-      async wait(req) {
+      async wait(req, signal) {
         const title = sessionMeta.get(req.sessionId)?.title ?? ''
+        if (title.startsWith('[开发]') && title.includes('Slow task')) {
+          await new Promise<void>((resolve) => {
+            if (signal?.aborted) {
+              resolve()
+              return
+            }
+            const timer = setTimeout(resolve, 4_000)
+            signal?.addEventListener(
+              'abort',
+              () => {
+                clearTimeout(timer)
+                resolve()
+              },
+              { once: true },
+            )
+          })
+          return { reason: 'cancelled', state: { cursor: 1, running: false } }
+        }
         const text = title.startsWith('[摸底]')
           ? '现状：src/math.ts 只有 add。方案 1（推荐）：新增 clamp 并补单测。'
           : title.startsWith('[开发]')
@@ -467,12 +485,24 @@ describe('DshSessionOrchestrator & Preview Access / Auto-Resolving Finalize', ()
     const t2 = store.createTask({ projectId: proj.id, title: 'Slow task' })
     await waitForCondition(() => store.listMessages(t2.id).some((m) => m.senderKind === 'ai'))
     store.lockSpec({ taskId: t2.id, specText: 'v1', autoQueue: true })
-    await waitForCondition(() => orchestrator.getStatus().activeTurnCount === 0 && store.getTask(t2.id)?.stage === 'testing', 8000)
+    await waitForCondition(
+      () =>
+        orchestrator
+          .getStatus()
+          .activeTurns.some((turn) => turn.taskId === t2.id && turn.role === 'implement' && turn.sessionId.length > 0),
+      8000,
+    )
+    store.bumpSpecVersion({ taskId: t2.id, reason: 'mid-flight requirement change', returnToConfirm: true })
+    await waitForCondition(
+      () => cancelledSessions.length >= 1 && orchestrator.getStatus().activeTurnCount === 0,
+      8000,
+    )
+    expect(cancelledSessions.length).toBeGreaterThanOrEqual(1)
+    expect(store.getTask(t2.id)?.stage).toBe('confirm')
     const wt2 = getTaskWorktree(store, t2.id)
     if (wt2 && existsSync(wt2.worktreePath)) {
       removeTaskWorktree({ projectRoot: repoDir, worktreePath: wt2.worktreePath, dshHome, force: true })
     }
-    expect(cancelledSessions.length).toBeGreaterThanOrEqual(0)
   })
 
   it('revives offline dsh_local nodes, skips external_agent reviewers, fails on timeout, and fails closed on empty review', async () => {

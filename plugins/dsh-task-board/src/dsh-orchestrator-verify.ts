@@ -10,6 +10,7 @@ import { runGit } from './project-binder.js'
 import type { TaskBoardStore } from './store.js'
 import {
   getTaskWorktree,
+  listSubsteps,
   recordTaskFailureAttempt,
   resetTaskCircuitBreaker,
   updateTaskWorktreeHash,
@@ -60,10 +61,18 @@ export async function executeVerifyAndReview(
 
   const wt = project.isGitRepo ? getTaskWorktree(store, task.id) : null
   const wtPath = wt && existsSync(wt.worktreePath) ? wt.worktreePath : undefined
+  const activeSubsteps = listSubsteps(store, task.id).filter(
+    (s) => s.kind === 'write_code' && s.allowedPaths.length > 0,
+  )
+  const allowedPaths =
+    activeSubsteps.length > 0
+      ? Array.from(new Set(activeSubsteps.flatMap((s) => s.allowedPaths)))
+      : undefined
 
   const gate = runMechanicalGate({
     worktreePath: wtPath,
     baseRef: wt?.baseHeadSha ?? undefined,
+    allowedPaths,
   })
   if (gate.artifactHash && wt) {
     updateTaskWorktreeHash(store, task.id, gate.artifactHash)

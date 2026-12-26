@@ -103,6 +103,9 @@ export interface TestingFeedbackPayload {
   viewport?: string
   round?: number
   artifactHash?: string | null
+  bundleRootSha256?: string | null
+  actor?: string
+  dshHome?: string
 }
 
 export interface TestingVerdictResult {
@@ -112,6 +115,7 @@ export interface TestingVerdictResult {
   specVersion: number
   mustPreserveItemIds: string[]
   messageId: string | null
+  signoffId?: number | null
 }
 
 export type PreflightBaselineChoice = 'origin_base' | 'local_head'
@@ -194,4 +198,90 @@ export interface FinalizeTaskResult {
   worktreeCleanupStatus: 'removed' | 'cleanup_pending' | 'already_absent' | 'retained_for_pr' | 'skipped'
   pendingCleanupId: string | null
   cleanupStepsExecuted: string[]
+}
+
+export interface HealthMetricsSnapshot {
+  nodes: number
+  projects: number
+  tasks: number
+  latestEventId: number
+  pendingCleanups: number
+  outbox: {
+    pending: number
+    failed: number
+    sent: number
+  }
+}
+
+export type MergeQueueState = 'queued' | 'running' | 'merged' | 'failed' | 'cancelled'
+
+export interface MergeQueueItem {
+  id: number
+  repoKey: string
+  taskId: string
+  branchName: string
+  baseBranch: string
+  priority: number
+  state: MergeQueueState
+  attempts: number
+  lastError: string | null
+  createdAt: number
+  updatedAt: number
+}
+
+export type DeliverySignoffVerdict = 'approved' | 'rejected'
+
+export interface DeliverySignoffRecord {
+  id: number
+  taskId: string
+  specVersion: number
+  bundleRootSha256: string
+  verdict: DeliverySignoffVerdict
+  actor: string
+  device: string | null
+  viewport: string | null
+  notes: string | null
+  signedAt: number
+}
+
+export interface ShadowMergeCommandResult {
+  name: string
+  command: string
+  args: string[]
+  exitCode: number | null
+  timedOut: boolean
+  durationMs: number
+  stdout: string
+  stderr: string
+}
+
+export interface ShadowMergeRehearsalResult {
+  ok: boolean
+  mergedCleanly: boolean
+  baseHeadSha: string | null
+  branchHeadSha: string | null
+  conflictOutput: string | null
+  commandResults: ShadowMergeCommandResult[]
+  durationMs: number
+  shadowCleanedUp: boolean
+}
+
+export interface EvidenceBundleFileEntry {
+  path: string
+  sizeBytes: number
+  sha256: string
+}
+
+export interface EvidenceBundleManifest {
+  schemaVersion: 1
+  taskId: string
+  projectId: string
+  specVersion: number
+  baseHeadSha: string | null
+  branchHeadSha: string | null
+  frozenContractsHash: string
+  frozenContractsFiles: Array<{ path: string; sha256: string }>
+  files: EvidenceBundleFileEntry[]
+  rootSha256: string
+  generatedAt: number
 }

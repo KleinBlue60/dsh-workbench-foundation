@@ -4,6 +4,7 @@ import {
   TERMINAL_TASK_STAGES,
   type TaskRecord,
   type TaskStage,
+  type TaskSubstepRecord,
 } from './types.js'
 
 /**
@@ -168,6 +169,43 @@ export function normalizeTextHash(text: string): string {
 
 const PAUSE_NEGATION_RE = /(?:先别|不要|别|不用|不必|切勿|千万别|do\s+not|don't|dont)\s*(?:暂停|停下|停止|pause|stop)/i
 const PAUSE_POSITIVE_RE = /(?:^|[\s，,。!！?？;；])(?:暂停|先暂停|停一下|停下来|先停下|pause|hold\s+on)(?:$|[\s，,。!！?？;；]|吧|一下|任务|当前)/i
+
+export function assertSubstepsJoinBarrier(
+  taskId: string,
+  toStage: TaskStage,
+  substeps: ReadonlyArray<Pick<TaskSubstepRecord, 'id' | 'title' | 'status' | 'stale'>>,
+): void {
+  if (toStage !== 'verifying' && toStage !== 'done') return
+  const blocking = substeps.filter(
+    (s) => s.stale || (s.status !== 'passed' && s.status !== 'integrated'),
+  )
+  if (blocking.length > 0) {
+    throw new BoardDomainError(
+      'INVALID_STAGE_TRANSITION',
+      `Cannot transition task "${taskId}" to "${toStage}" while ${blocking.length} unfinished or stale substep(s) remain`,
+      409,
+      {
+        taskId,
+        toStage,
+        blockingSubstepIds: blocking.map((b) => b.id),
+      },
+    )
+  }
+}
+
+export function assertSubstepWriteAllowed(
+  task: Pick<TaskRecord, 'id' | 'specVersion'>,
+  kind: string,
+): void {
+  if (kind === 'write_code' && task.specVersion < 1) {
+    throw new BoardDomainError(
+      'INVALID_STAGE_TRANSITION',
+      `Cannot create write_code substep for task "${task.id}" before locking spec (specVersion >= 1)`,
+      409,
+      { taskId: task.id, specVersion: task.specVersion },
+    )
+  }
+}
 
 /**
  * §5.4 Rule 2 helper: detects explicit user pause intent while rejecting negated phrases

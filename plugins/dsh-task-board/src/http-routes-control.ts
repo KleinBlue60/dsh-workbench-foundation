@@ -5,10 +5,11 @@ import {
   buildTestFingerprintPayload,
   type MemoryOutboxWorker,
 } from './memory-outbox-worker.js'
-import { bindProjectDirectory, probeProjectDirectory } from './project-binder.js'
+import { bindProjectDirectory, probeProjectDirectory, resolveCanonicalPath } from './project-binder.js'
 import type { TaskBoardStore } from './store.js'
 import {
   createSubstep,
+  getTaskWorktree,
   listSubsteps,
   markSubstepIntegrated,
   recordTaskFailureAttempt,
@@ -37,9 +38,42 @@ export interface ControlRouteDeps {
   harnessPool: HarnessPool
   outboxWorker: MemoryOutboxWorker
   dshHome?: string
+  allowedWorkspaceRoots?: readonly string[]
   getOrchestrator?: () => { getStatus: () => unknown; retryTask: (taskId: string) => { scheduled: boolean; reason: string } } | null
+  safeDecodeParam: (raw: string) => string
   sendJson: (res: ServerResponse, status: number, body: unknown) => void
   readJsonBody: (req: IncomingMessage) => Promise<Record<string, unknown>>
+}
+
+function normPathCmp(p: string): string {
+  const c = resolveCanonicalPath(p)
+  return process.platform === 'win32' ? c.toLowerCase() : c
+}
+
+function resolveDbBoundWorktreePath(
+  store: TaskBoardStore,
+  taskId: string,
+  requestedPath: unknown,
+): string | undefined {
+  const savedWt = getTaskWorktree(store, taskId)
+  if (typeof requestedPath === 'string' && requestedPath.trim()) {
+    if (!savedWt) {
+      throw new BoardDomainError(
+        'WORKTREE_BOUNDARY_VIOLATION',
+        `Task "${taskId}" has no registered worktree; arbitrary worktreePath is forbidden`,
+        403,
+      )
+    }
+    if (normPathCmp(requestedPath) !== normPathCmp(savedWt.worktreePath)) {
+      throw new BoardDomainError(
+        'WORKTREE_BOUNDARY_VIOLATION',
+        `Requested worktreePath does not match registered worktree for task "${taskId}"`,
+        403,
+      )
+    }
+    return savedWt.worktreePath
+  }
+  return savedWt?.worktreePath
 }
 
 /**
@@ -55,7 +89,7 @@ export async function handleControlPlaneRoute(
   req: IncomingMessage,
   res: ServerResponse,
 ): Promise<boolean> {
-  const { store, harnessPool, outboxWorker, sendJson, readJsonBody } = deps
+  const { store, harnessPool, outboxWorker, safeDecodeParam, sendJson, readJsonBody } = deps
 
   // ── Orchestrator Status & Retry ───────────────────────────────────────────
   if (method === 'GET' && subPath === '/orchestrator/status') {
@@ -69,7 +103,7 @@ export async function handleControlPlaneRoute(
 
   const orchRetryMatch = /^\/tasks\/([^/]+)\/orchestrate\/retry$/.exec(subPath)
   if (method === 'POST' && orchRetryMatch?.[1]) {
-    const taskId = decodeURIComponent(orchRetryMatch[1])
+    const taskId = safeDecodeParam(orchRetryMatch[1])
     const orch = deps.getOrchestrator?.() ?? null
     if (!orch) {
       sendJson(res, 503, { ok: false, error: 'Native DSH orchestrator is not attached' })
@@ -98,7 +132,7 @@ export async function handleControlPlaneRoute(
 
   const nodeHeartbeatMatch = /^\/nodes\/([^/]+)\/heartbeat$/.exec(subPath)
   if (method === 'POST' && nodeHeartbeatMatch?.[1]) {
-    const nodeId = decodeURIComponent(nodeHeartbeatMatch[1])
+    const nodeId = safeDecodeParam(nodeHeartbeatMatch[1])
     const body = await readJsonBody(req)
     const result = harnessPool.recordHeartbeat(nodeId, {
       connState: typeof body.connState === 'string' ? (body.connState as NodeConnState) : undefined,
@@ -120,7 +154,7 @@ export async function handleControlPlaneRoute(
 
   const nodeProbeMatch = /^\/nodes\/([^/]+)\/probe$/.exec(subPath)
   if (method === 'POST' && nodeProbeMatch?.[1]) {
-    const nodeId = decodeURIComponent(nodeProbeMatch[1])
+    const nodeId = safeDecodeParam(nodeProbeMatch[1])
     const result = await harnessPool.probeNode(nodeId)
     sendJson(res, 200, { ok: true, ...result })
     return true
@@ -131,6 +165,8 @@ export async function handleControlPlaneRoute(
     const body = await readJsonBody(req)
     const probe = probeProjectDirectory(String(body.rootPath ?? ''), {
       createIfMissing: body.createIfMissing === true,
+      allowedWorkspaceRoots: deps.allowedWorkspaceRoots,
+      dshHome: deps.dshHome,
     })
     sendJson(res, 200, { ok: true, probe })
     return true
@@ -143,6 +179,8 @@ export async function handleControlPlaneRoute(
       name: String(body.name ?? ''),
       rootPath: String(body.rootPath ?? ''),
       createIfMissing: body.createIfMissing === true,
+      allowedWorkspaceRoots: deps.allowedWorkspaceRoots,
+      dshHome: deps.dshHome,
     })
     sendJson(res, 201, { ok: true, ...bound })
     return true
@@ -151,7 +189,7 @@ export async function handleControlPlaneRoute(
   // ── Task Dispatch / Reassign / Substeps / Gate ─────────────────────────────
   const taskSubstepsMatch = /^\/tasks\/([^/]+)\/substeps$/.exec(subPath)
   if (taskSubstepsMatch?.[1]) {
-    const taskId = decodeURIComponent(taskSubstepsMatch[1])
+    const taskId = safeDecodeParam(taskSubstepsMatch[1])
     if (method === 'GET') {
       sendJson(res, 200, { ok: true, substeps: listSubsteps(store, taskId) })
       return true
@@ -167,6 +205,9 @@ export async function handleControlPlaneRoute(
         mode: (body.mode === 'parallel' ? 'parallel' : 'serial') as TaskSubstepMode,
         kind: (typeof body.kind === 'string' ? body.kind : 'write_code') as TaskSubstepKind,
         allowedPaths: Array.isArray(body.allowedPaths) ? (body.allowedPaths as string[]) : undefined,
+        dependsOnSubstepIds: Array.isArray(body.dependsOnSubstepIds)
+          ? (body.dependsOnSubstepIds as string[])
+          : undefined,
         worktreePath: typeof body.worktreePath === 'string' ? body.worktreePath : undefined,
         branchName: typeof body.branchName === 'string' ? body.branchName : undefined,
         baseHeadSha: typeof body.baseHeadSha === 'string' ? body.baseHeadSha : undefined,
@@ -178,7 +219,7 @@ export async function handleControlPlaneRoute(
 
   const integrateMatch = /^\/tasks\/([^/]+)\/substeps\/([^/]+)\/integrate$/.exec(subPath)
   if (method === 'POST' && integrateMatch?.[2]) {
-    const substepId = decodeURIComponent(integrateMatch[2])
+    const substepId = safeDecodeParam(integrateMatch[2])
     const body = await readJsonBody(req)
     const result = markSubstepIntegrated(
       store,
@@ -191,7 +232,7 @@ export async function handleControlPlaneRoute(
 
   const dispatchMatch = /^\/tasks\/([^/]+)\/dispatch$/.exec(subPath)
   if (method === 'POST' && dispatchMatch?.[1]) {
-    const taskId = decodeURIComponent(dispatchMatch[1])
+    const taskId = safeDecodeParam(dispatchMatch[1])
     const body = await readJsonBody(req)
     const task = harnessPool.dispatchOrClaimTask({
       taskId,
@@ -207,7 +248,7 @@ export async function handleControlPlaneRoute(
 
   const stopOfflineMatch = /^\/tasks\/([^/]+)\/stop-offline$/.exec(subPath)
   if (method === 'POST' && stopOfflineMatch?.[1]) {
-    const taskId = decodeURIComponent(stopOfflineMatch[1])
+    const taskId = safeDecodeParam(stopOfflineMatch[1])
     const body = await readJsonBody(req)
     const task = store.markStoppedOffline(
       taskId,
@@ -220,7 +261,7 @@ export async function handleControlPlaneRoute(
 
   const reassignMatch = /^\/tasks\/([^/]+)\/reassign$/.exec(subPath)
   if (method === 'POST' && reassignMatch?.[1]) {
-    const taskId = decodeURIComponent(reassignMatch[1])
+    const taskId = safeDecodeParam(reassignMatch[1])
     const body = await readJsonBody(req)
     const result = harnessPool.reassignTask({
       taskId,
@@ -238,13 +279,13 @@ export async function handleControlPlaneRoute(
 
   const worktreeMatch = /^\/tasks\/([^/]+)\/worktree$/.exec(subPath)
   if (method === 'POST' && worktreeMatch?.[1]) {
-    const taskId = decodeURIComponent(worktreeMatch[1])
+    const taskId = safeDecodeParam(worktreeMatch[1])
     const task = store.getTask(taskId)
     if (!task) {
       sendJson(res, 404, { ok: false, code: 'NOT_FOUND', error: `Task "${taskId}" not found` })
       return true
     }
-    const project = store.listProjects().find((p) => p.id === task.projectId)
+    const project = store.getProject(task.projectId)
     if (!project) {
       sendJson(res, 404, {
         ok: false,
@@ -292,7 +333,7 @@ export async function handleControlPlaneRoute(
 
   const runsMatch = /^\/tasks\/([^/]+)\/runs$/.exec(subPath)
   if (method === 'POST' && runsMatch?.[1]) {
-    const taskId = decodeURIComponent(runsMatch[1])
+    const taskId = safeDecodeParam(runsMatch[1])
     const task = store.getTask(taskId)
     if (!task) {
       sendJson(res, 404, { ok: false, code: 'NOT_FOUND', error: `Task "${taskId}" not found` })
@@ -323,9 +364,10 @@ export async function handleControlPlaneRoute(
 
   const runCompleteMatch = /^\/tasks\/([^/]+)\/runs\/([^/]+)\/complete$/.exec(subPath)
   if (method === 'POST' && runCompleteMatch?.[1] && runCompleteMatch?.[2]) {
-    const taskId = decodeURIComponent(runCompleteMatch[1])
-    const runId = decodeURIComponent(runCompleteMatch[2])
-    if (!store.listRuns(taskId).some((r) => r.id === runId)) {
+    const taskId = safeDecodeParam(runCompleteMatch[1])
+    const runId = safeDecodeParam(runCompleteMatch[2])
+    const existingRun = store.getRun(runId)
+    if (!existingRun || existingRun.taskId !== taskId) {
       sendJson(res, 404, {
         ok: false,
         code: 'NOT_FOUND',
@@ -358,17 +400,20 @@ export async function handleControlPlaneRoute(
 
   const gateMatch = /^\/tasks\/([^/]+)\/gate\/evaluate$/.exec(subPath)
   if (method === 'POST' && gateMatch?.[1]) {
-    const taskId = decodeURIComponent(gateMatch[1])
+    const taskId = safeDecodeParam(gateMatch[1])
     const task = store.getTask(taskId)
     if (!task) {
       sendJson(res, 404, { ok: false, code: 'NOT_FOUND', error: `Task "${taskId}" not found` })
       return true
     }
     const body = await readJsonBody(req)
+    const dbWorktreePath = resolveDbBoundWorktreePath(store, taskId, body.worktreePath)
     const gate = runMechanicalGate({
-      worktreePath: typeof body.worktreePath === 'string' ? body.worktreePath : undefined,
+      worktreePath: dbWorktreePath,
       baseRef: typeof body.baseRef === 'string' ? body.baseRef : undefined,
+      targetBaseRef: typeof body.targetBaseRef === 'string' ? body.targetBaseRef : undefined,
       changedPaths: Array.isArray(body.changedPaths) ? (body.changedPaths as string[]) : undefined,
+      allowedPaths: Array.isArray(body.allowedPaths) ? (body.allowedPaths as string[]) : undefined,
       artifactPaths: Array.isArray(body.artifactPaths) ? (body.artifactPaths as string[]) : undefined,
       baseline: body.baseline as TestBaselineCounts | undefined,
       currentTests: body.currentTests as TestBaselineCounts | undefined,

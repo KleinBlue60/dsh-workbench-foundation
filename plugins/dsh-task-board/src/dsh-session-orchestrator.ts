@@ -302,7 +302,7 @@ export class DshSessionOrchestrator {
   }
 
   private resolveProject(projectId: string) {
-    return this.store.listProjects().find((p) => p.id === projectId) ?? null
+    return this.store.getProject(projectId)
   }
 
   private resolveDiscovery(): DshModelDiscovery | null {
@@ -313,7 +313,7 @@ export class DshSessionOrchestrator {
     const discovery = this.resolveDiscovery()
     if (role === 'review') {
       if (task.reviewerNodeId && task.reviewerNodeId !== forbidNodeId) {
-        const node = this.store.listNodes().find((n) => n.id === task.reviewerNodeId)
+        const node = this.store.getNode(task.reviewerNodeId)
         if (node && node.connState === 'active_online') return node.id
       }
       if (discovery) {
@@ -321,7 +321,7 @@ export class DshSessionOrchestrator {
       }
     }
     if (task.assignedNodeId && task.assignedNodeId !== forbidNodeId) {
-      const assigned = this.store.listNodes().find((n) => n.id === task.assignedNodeId)
+      const assigned = this.store.getNode(task.assignedNodeId)
       if (assigned && assigned.connState === 'active_online') return assigned.id
     }
     if (discovery) {

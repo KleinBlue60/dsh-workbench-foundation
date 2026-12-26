@@ -2,6 +2,7 @@ import http from 'node:http'
 import { createInterface } from 'node:readline'
 import {
   AGENT_TOKEN_HEADER,
+  assertLoopbackUrl,
   readRuntimeInfo,
   resolveBaseUrlFromRuntime,
 } from './agent-bridge-auth.js'
@@ -18,6 +19,7 @@ const DEFAULT_CAPS = ['code_edit', 'explore', 'test_run', 'cross_model_review', 
 const DEFAULT_MAX_CONCURRENCY = Math.max(1, Number.parseInt(process.env.TASK_BOARD_MAX_CONCURRENCY || '2', 10) || 2)
 const HEARTBEAT_INTERVAL_MS = 15_000
 const RETRY_REGISTER_MS = 5_000
+const MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 
 interface EndpointConfig {
   baseUrl: string
@@ -28,13 +30,22 @@ function resolveEndpoint(): EndpointConfig | null {
   const envUrl = (process.env.TASK_BOARD_URL || '').trim().replace(/\/+$/, '')
   const envToken = (process.env.TASK_BOARD_AGENT_TOKEN || '').trim()
   if (envUrl && envToken) {
+    try {
+      assertLoopbackUrl(envUrl, 'TASK_BOARD_URL')
+    } catch {
+      return null
+    }
     return { baseUrl: envUrl, token: envToken }
   }
   const info = readRuntimeInfo(process.env.DSH_HOME)
   if (!info) return null
-  return {
-    baseUrl: resolveBaseUrlFromRuntime(info),
-    token: info.agentToken,
+  try {
+    return {
+      baseUrl: resolveBaseUrlFromRuntime(info),
+      token: info.agentToken,
+    }
+  } catch {
+    return null
   }
 }
 
@@ -46,7 +57,13 @@ function requestJson(
   timeoutMs = 15_000,
 ): Promise<{ status: number; data: Record<string, unknown> }> {
   return new Promise((resolve, reject) => {
-    const fullUrl = new URL(`${endpoint.baseUrl}${subPath}`)
+    let fullUrl: URL
+    try {
+      fullUrl = assertLoopbackUrl(`${endpoint.baseUrl}${subPath}`, 'TASK_BOARD_URL')
+    } catch (err) {
+      reject(err)
+      return
+    }
     const payload = body !== undefined ? JSON.stringify(body) : undefined
     const req = http.request(
       {
@@ -67,8 +84,20 @@ function requestJson(
       },
       (res) => {
         const chunks: Buffer[] = []
-        res.on('data', (c: Buffer) => chunks.push(c))
+        let totalBytes = 0
+        let overflowed = false
+        res.on('data', (c: Buffer) => {
+          totalBytes += c.byteLength
+          if (totalBytes > MAX_RESPONSE_BYTES) {
+            overflowed = true
+            res.destroy()
+            req.destroy(new Error(`Task board response exceeded ${MAX_RESPONSE_BYTES} bytes`))
+            return
+          }
+          chunks.push(c)
+        })
         res.on('end', () => {
+          if (overflowed) return
           const text = Buffer.concat(chunks).toString('utf8')
           try {
             const data = text ? (JSON.parse(text) as Record<string, unknown>) : {}

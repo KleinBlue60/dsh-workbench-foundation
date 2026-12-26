@@ -186,16 +186,16 @@ export class HarnessPool {
     const timedOutNodeIds: string[] = []
     const stoppedTaskIds: string[] = []
 
+    const cutoff = nowMs - this.heartbeatTimeoutMs
     const staleNodes = this.store.readControl((db) => {
-      const rows = db.prepare('SELECT * FROM harness_nodes;').all() as Record<string, unknown>[]
-      return rows
-        .map(decodeNodeRow)
-        .filter(
-          (n) =>
-            HEARTBEAT_MONITORED_STATES.has(n.connState) &&
-            n.lastHeartbeatAt !== null &&
-            nowMs - n.lastHeartbeatAt > this.heartbeatTimeoutMs,
+      const rows = db
+        .prepare(
+          `SELECT * FROM harness_nodes
+           WHERE conn_state IN ('active_online', 'standby_wakeable')
+             AND last_heartbeat_at < ?;`,
         )
+        .all(cutoff) as Record<string, unknown>[]
+      return rows.map(decodeNodeRow)
     })
 
     for (const node of staleNodes) {

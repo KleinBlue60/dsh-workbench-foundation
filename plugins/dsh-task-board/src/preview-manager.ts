@@ -1,17 +1,26 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { existsSync, rmSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join, resolve } from 'node:path'
 import {
   resolvePreviewAccessUrl,
   resolvePreviewHomesRoot,
+  validateCliPreviewCommand,
 } from './preview-deliverables.js'
 import {
   defaultProcessControlAdapter,
   isSameProcess,
   type ProcessControlAdapter,
 } from './process-manager.js'
+import { resolveCanonicalPath } from './project-binder.js'
 import type { TaskBoardStore } from './store.js'
-import { decodePreviewDetailRow, decodeTaskRow } from './store-decoders.js'
-import { assertInsideRoot, detachNtfsJunctions } from './worktree-manager.js'
+import { decodePreviewDetailRow, decodeProjectRow, decodeTaskRow } from './store-decoders.js'
+import {
+  assertInsideOrEqualRoot,
+  assertInsideRoot,
+  detachNtfsJunctions,
+  resolveWorktreesRoot,
+} from './worktree-manager.js'
 import {
   BoardDomainError,
   type DeviceTestTarget,
@@ -23,6 +32,7 @@ import {
 
 export const DEFAULT_MAX_ACTIVE_PREVIEWS = 3
 export const DEFAULT_IDLE_TIMEOUT_MS = 30 * 60 * 1000
+const ACCESS_TOUCH_DEBOUNCE_MS = 30_000
 
 export function hashCapToken(capToken: string): string {
   return createHash('sha256').update(capToken, 'utf8').digest('hex')
@@ -70,6 +80,7 @@ export interface PreviewManagerOptions {
   apiPrefix?: string
   publicUrl?: string
   enableDesktopSubdomain?: boolean
+  allowedPreviewRoots?: readonly string[]
   now?: () => number
   processControl?: ProcessControlAdapter
 }
@@ -78,6 +89,40 @@ export interface OrphanReclaimReport {
   scanned: number
   reclaimedIds: string[]
   skippedRecycledPidIds: string[]
+}
+
+interface TokenCacheEntry {
+  preview: PreviewRegistrationDetail
+  lastTouchDbMs: number
+}
+
+function resolveDshTaskBoardDir(dshHome?: string): string {
+  const baseHome = dshHome?.trim() || process.env.DSH_HOME?.trim() || join(homedir(), '.dsh')
+  return resolve(baseHome, 'task-board')
+}
+
+function assertInAnyRoot(
+  candidate: string,
+  roots: readonly string[],
+  label: string,
+  strictlyInside = false,
+): string {
+  for (const root of roots) {
+    if (!root) continue
+    try {
+      return strictlyInside
+        ? assertInsideRoot(candidate, root, label)
+        : assertInsideOrEqualRoot(candidate, root, label)
+    } catch {
+      // Try next allowed root
+    }
+  }
+  throw new BoardDomainError(
+    'INVALID_PREVIEW_PATH',
+    `${label} is outside registered project/worktree boundaries`,
+    403,
+    { label },
+  )
 }
 
 export class PreviewManager {
@@ -89,10 +134,13 @@ export class PreviewManager {
   private readonly apiPrefix: string
   private readonly publicUrl?: string
   private readonly enableDesktopSubdomain: boolean
+  private readonly allowedPreviewRoots: readonly string[]
   private readonly nowFn: () => number
   private readonly processControl: ProcessControlAdapter
   private readonly liveManagedIds = new Set<string>()
   private readonly liveCapTokens = new Map<string, string>()
+  private readonly tokenCacheByHash = new Map<string, TokenCacheEntry>()
+  private readonly hashByPreviewId = new Map<string, string>()
   private timer: ReturnType<typeof setInterval> | null = null
   private stopped = false
 
@@ -105,8 +153,55 @@ export class PreviewManager {
     this.apiPrefix = options.apiPrefix ?? '/api/task-board'
     this.publicUrl = options.publicUrl
     this.enableDesktopSubdomain = options.enableDesktopSubdomain !== false
+    this.allowedPreviewRoots = options.allowedPreviewRoots ?? []
     this.nowFn = options.now ?? (() => Date.now())
     this.processControl = options.processControl ?? defaultProcessControlAdapter
+  }
+
+  private invalidateCacheForPreview(previewId: string): void {
+    const hash = this.hashByPreviewId.get(previewId)
+    if (hash) {
+      this.tokenCacheByHash.delete(hash)
+      this.hashByPreviewId.delete(previewId)
+    }
+  }
+
+  private getEffectiveLastAccessed(preview: PreviewRegistrationDetail): number {
+    const hash = this.hashByPreviewId.get(preview.id)
+    const cached = hash ? this.tokenCacheByHash.get(hash) : undefined
+    return Math.max(preview.lastAccessedAt, cached?.preview.lastAccessedAt ?? 0)
+  }
+
+  getAllowedRootsForTask(taskId: string): {
+    projectAndWorktreeRoots: string[]
+    docRoots: string[]
+    worktreesRoot: string
+    homesRoot: string
+  } {
+    const tbDir = resolveDshTaskBoardDir(this.dshHome)
+    const worktreesRoot = resolveWorktreesRoot(this.dshHome)
+    const previewDocsRoot = resolve(tbDir, 'preview-docs')
+    const evidenceRoot = resolve(tbDir, 'evidence')
+    const homesRoot = resolvePreviewHomesRoot(this.dshHome)
+
+    const projectRoot = this.store.readControl((db) => {
+      const tRow = db.prepare('SELECT project_id FROM tasks WHERE id = ?;').get(taskId) as
+        | Record<string, unknown>
+        | undefined
+      if (!tRow) return null
+      const pRow = db.prepare('SELECT * FROM projects WHERE id = ?;').get(String(tRow.project_id)) as
+        | Record<string, unknown>
+        | undefined
+      return pRow ? decodeProjectRow(pRow).rootPath : null
+    })
+
+    const projectAndWorktreeRoots = [
+      ...(projectRoot ? [projectRoot] : []),
+      worktreesRoot,
+      ...this.allowedPreviewRoots,
+    ]
+    const docRoots = [...projectAndWorktreeRoots, previewDocsRoot, evidenceRoot]
+    return { projectAndWorktreeRoots, docRoots, worktreesRoot, homesRoot }
   }
 
   start(): void {
@@ -131,6 +226,8 @@ export class PreviewManager {
         // Best-effort cleanup on shutdown
       }
     }
+    this.tokenCacheByHash.clear()
+    this.hashByPreviewId.clear()
   }
 
   async registerPreview(input: RegisterPreviewInput): Promise<{
@@ -139,6 +236,56 @@ export class PreviewManager {
     access: PreviewAccessInfo
     evictedPreviewIds: string[]
   }> {
+    if (input.port !== null && input.port !== undefined) {
+      if (!Number.isInteger(input.port) || input.port < 1024 || input.port > 65535) {
+        throw new BoardDomainError(
+          'INVALID_INPUT',
+          `Preview port must be an unprivileged integer in [1024, 65535], got ${String(input.port)}`,
+          400,
+        )
+      }
+    }
+    if (input.pid !== null && input.pid !== undefined) {
+      if (!Number.isInteger(input.pid) || input.pid <= 0) {
+        throw new BoardDomainError('INVALID_INPUT', 'Preview pid must be a positive integer', 400)
+      }
+    }
+
+    const roots = this.getAllowedRootsForTask(input.taskId)
+    const validatedWorktree = input.worktreePath
+      ? assertInAnyRoot(input.worktreePath, roots.projectAndWorktreeRoots, 'worktreePath')
+      : null
+    const validatedStaticDir = input.staticDir
+      ? assertInAnyRoot(input.staticDir, roots.docRoots, 'staticDir')
+      : null
+    const validatedDocRoot = input.docRoot
+      ? assertInAnyRoot(input.docRoot, roots.docRoots, 'docRoot')
+      : null
+    const validatedShadowHome = input.shadowDshHome
+      ? assertInAnyRoot(input.shadowDshHome, [roots.homesRoot], 'shadowDshHome', true)
+      : null
+
+    let cleanMetadata: Record<string, unknown> = { ...(input.metadata ?? {}) }
+    if (input.kind === 'cli_or_api' && input.metadata && typeof input.metadata.executable === 'string') {
+      const validatedCmd = validateCliPreviewCommand({
+        executable: input.metadata.executable,
+        baseArgs: Array.isArray(input.metadata.baseArgs)
+          ? input.metadata.baseArgs.map((a) => String(a))
+          : [],
+        cwd:
+          typeof input.metadata.cwd === 'string'
+            ? input.metadata.cwd
+            : validatedWorktree,
+        allowedRoots: roots.projectAndWorktreeRoots,
+      })
+      cleanMetadata = {
+        ...cleanMetadata,
+        executable: validatedCmd.executable,
+        baseArgs: validatedCmd.baseArgs,
+        cwd: validatedCmd.cwd,
+      }
+    }
+
     const capToken = randomBytes(32).toString('base64url')
     const capTokenHash = hashCapToken(capToken)
     const id = input.id?.trim() || `prev_${randomUUID().slice(0, 8)}`
@@ -157,6 +304,11 @@ export class PreviewManager {
         return rows.map(decodePreviewDetailRow)
       })
       if (activeList.length < this.maxActivePreviews) break
+      activeList.sort(
+        (a, b) =>
+          this.getEffectiveLastAccessed(a) - this.getEffectiveLastAccessed(b) ||
+          a.createdAt - b.createdAt,
+      )
       const lru = activeList[0]
       if (!lru) break
       await this.sleepPreview(lru.id, 'concurrency_cap_eviction')
@@ -195,13 +347,13 @@ export class PreviewManager {
         ts,
         ts,
         task.specVersion,
-        input.worktreePath ?? null,
-        input.staticDir ?? null,
-        input.docRoot ?? null,
-        input.shadowDshHome ?? null,
+        validatedWorktree,
+        validatedStaticDir,
+        validatedDocRoot,
+        validatedShadowHome,
         input.runnerSchema ? JSON.stringify(input.runnerSchema) : null,
         deviceTarget,
-        JSON.stringify(input.metadata ?? {}),
+        JSON.stringify(cleanMetadata),
       )
 
       const row = db
@@ -219,6 +371,7 @@ export class PreviewManager {
           round: created.round,
           artifactHash: created.artifactHash,
           evictedPreviewIds,
+          preview: created,
         },
       })
       return created
@@ -228,6 +381,8 @@ export class PreviewManager {
       this.liveManagedIds.add(preview.id)
     }
     this.liveCapTokens.set(preview.id, capToken)
+    this.tokenCacheByHash.set(capTokenHash, { preview, lastTouchDbMs: 0 })
+    this.hashByPreviewId.set(preview.id, capTokenHash)
 
     const rawAccess = resolvePreviewAccessUrl({
       previewId: preview.id,
@@ -284,30 +439,36 @@ export class PreviewManager {
       )
     }
     let capToken = this.liveCapTokens.get(id)
+    let activePreview = existing
     if (!capToken || !verifyCapTokenHash(capToken, existing.capTokenHash)) {
       capToken = randomBytes(32).toString('base64url')
       const capTokenHash = hashCapToken(capToken)
+      this.invalidateCacheForPreview(id)
       this.liveCapTokens.set(id, capToken)
+      const ts = this.nowFn()
       this.store.writeControlTx((db, _emit, now) => {
         db.prepare(
           'UPDATE preview_registrations SET cap_token_hash = ?, last_accessed_at = ? WHERE id = ?;',
-        ).run(capTokenHash, this.nowFn() || now(), id)
+        ).run(capTokenHash, ts || now(), id)
       })
+      activePreview = { ...existing, capTokenHash, lastAccessedAt: ts }
+      this.tokenCacheByHash.set(capTokenHash, { preview: activePreview, lastTouchDbMs: ts })
+      this.hashByPreviewId.set(id, capTokenHash)
     }
     const rawAccess = resolvePreviewAccessUrl({
-      previewId: existing.id,
+      previewId: activePreview.id,
       capToken,
       apiPrefix: this.apiPrefix,
-      kind: existing.kind,
-      round: existing.round,
-      artifactHash: existing.artifactHash,
-      deviceTestTarget: existing.deviceTestTarget,
+      kind: activePreview.kind,
+      round: activePreview.round,
+      artifactHash: activePreview.artifactHash,
+      deviceTestTarget: activePreview.deviceTestTarget,
       publicUrl: this.publicUrl,
       localPort: options.localPort,
       requestHost: options.requestHost,
       enableDesktopSubdomain: options.enableDesktopSubdomain ?? this.enableDesktopSubdomain,
     })
-    return { preview: existing, access: this.applyEntryFile(rawAccess, existing.metadata) }
+    return { preview: activePreview, access: this.applyEntryFile(rawAccess, activePreview.metadata) }
   }
 
   getPreview(id: string): PreviewRegistrationDetail | null {
@@ -346,21 +507,66 @@ export class PreviewManager {
     })
   }
 
+  /**
+   * Resolves an active preview by capability token using an in-memory `capTokenHash` cache
+   * and debounces `last_accessed_at` SQLite updates to at most 1 write per 30 seconds per preview.
+   */
   resolveActiveByToken(capToken: string): PreviewRegistrationDetail | null {
-    const found = this.findByTokenAnyStatus(capToken)
-    if (!found || found.status !== 'active') return null
-    const ts = this.nowFn()
-    try {
-      this.store.writeControlTx((db) => {
-        db.prepare('UPDATE preview_registrations SET last_accessed_at = ? WHERE id = ?;').run(
-          ts,
-          found.id,
-        )
-      })
-      return { ...found, lastAccessedAt: ts }
-    } catch {
-      return found
+    const candidateHash = hashCapToken(capToken)
+    let entry = this.tokenCacheByHash.get(candidateHash)
+
+    if (entry) {
+      if (entry.preview.status !== 'active' || !verifyCapTokenHash(capToken, entry.preview.capTokenHash)) {
+        this.tokenCacheByHash.delete(candidateHash)
+        return null
+      }
+    } else {
+      const found = this.findByTokenAnyStatus(capToken)
+      if (!found || found.status !== 'active') return null
+      entry = { preview: found, lastTouchDbMs: 0 }
+      this.tokenCacheByHash.set(candidateHash, entry)
+      this.hashByPreviewId.set(found.id, candidateHash)
     }
+
+    const ts = this.nowFn()
+    entry.preview = { ...entry.preview, lastAccessedAt: ts }
+
+    if (entry.lastTouchDbMs === 0 || ts - entry.lastTouchDbMs >= ACCESS_TOUCH_DEBOUNCE_MS) {
+      try {
+        this.store.writeControlTx((db) => {
+          db.prepare('UPDATE preview_registrations SET last_accessed_at = ? WHERE id = ?;').run(
+            ts,
+            entry!.preview.id,
+          )
+        })
+        entry.lastTouchDbMs = ts
+      } catch {
+        // Non-fatal if store closed
+      }
+    }
+    return entry.preview
+  }
+
+  private async killVerifiedPreviewProcess(
+    existing: PreviewRegistrationDetail,
+  ): Promise<boolean> {
+    if (!existing.pid) {
+      if (existing.port && existing.status === 'active') {
+        return this.processControl.waitForPortReleased(existing.port, 500)
+      }
+      return true
+    }
+    const startTimes = await this.processControl.queryStartTimes([existing.pid])
+    const observed = startTimes.get(existing.pid) ?? null
+    if (!isSameProcess(existing.processStartedAt, observed)) {
+      this.liveManagedIds.delete(existing.id)
+      return true
+    }
+    const killRes = await this.processControl.killTree(existing.pid, {
+      verifyPort: existing.port,
+    })
+    this.liveManagedIds.delete(existing.id)
+    return killRes.portReleased
   }
 
   async sleepPreview(
@@ -372,15 +578,9 @@ export class PreviewManager {
       throw new BoardDomainError('NOT_FOUND', `Preview "${id}" not found`, 404)
     }
 
-    let portReleased = true
-    if (existing.pid) {
-      const killRes = await this.processControl.killTree(existing.pid, {
-        verifyPort: existing.port,
-      })
-      portReleased = killRes.portReleased
-      this.liveManagedIds.delete(existing.id)
-    }
+    const portReleased = existing.pid ? await this.killVerifiedPreviewProcess(existing) : true
     this.liveCapTokens.delete(existing.id)
+    this.invalidateCacheForPreview(existing.id)
 
     const updated = this.store.writeControlTx((db, emit) => {
       db.prepare("UPDATE preview_registrations SET status = 'sleeping' WHERE id = ?;").run(id)
@@ -392,7 +592,7 @@ export class PreviewManager {
         type: 'preview.slept',
         taskId: decoded.taskId,
         specVersion: decoded.specVersion,
-        payload: { previewId: decoded.id, reason, portReleased },
+        payload: { previewId: decoded.id, reason, portReleased, preview: decoded },
       })
       return decoded
     })
@@ -412,7 +612,7 @@ export class PreviewManager {
     if (!existsSync(safeDir)) return
     try {
       detachNtfsJunctions(safeDir, homesRoot)
-      rmSync(safeDir, { recursive: true, force: true })
+      rmSync(resolveCanonicalPath(safeDir), { recursive: true, force: true })
     } catch {
       // Best-effort cleanup if Windows file lock persists
     }
@@ -427,17 +627,9 @@ export class PreviewManager {
       throw new BoardDomainError('NOT_FOUND', `Preview "${id}" not found`, 404)
     }
 
-    let portReleased = true
-    if (existing.pid) {
-      const killRes = await this.processControl.killTree(existing.pid, {
-        verifyPort: existing.port,
-      })
-      portReleased = killRes.portReleased
-      this.liveManagedIds.delete(existing.id)
-    } else if (existing.port && existing.status === 'active') {
-      portReleased = await this.processControl.waitForPortReleased(existing.port, 500)
-    }
+    const portReleased = await this.killVerifiedPreviewProcess(existing)
     this.liveCapTokens.delete(existing.id)
+    this.invalidateCacheForPreview(existing.id)
 
     this.removeShadowDshHome(existing.shadowDshHome)
 
@@ -454,7 +646,7 @@ export class PreviewManager {
         type: 'preview.stopped',
         taskId: decoded.taskId,
         specVersion: decoded.specVersion,
-        payload: { previewId: decoded.id, reason, portReleased },
+        payload: { previewId: decoded.id, reason, portReleased, preview: decoded },
       })
       return decoded
     })
@@ -479,19 +671,20 @@ export class PreviewManager {
 
   async sweepIdlePreviews(): Promise<string[]> {
     const cutoff = this.nowFn() - this.idleTimeoutMs
-    const idle = this.store.readControl((db) => {
+    const candidates = this.store.readControl((db) => {
       const rows = db
         .prepare(
           `SELECT * FROM preview_registrations
            WHERE status = 'active' AND last_accessed_at <= ?
-           ORDER BY last_accessed_at ASC;`,
+           ORDER BY last_accessed_at ASC, created_at ASC;`,
         )
         .all(cutoff) as Record<string, unknown>[]
       return rows.map(decodePreviewDetailRow)
     })
 
     const sleptIds: string[] = []
-    for (const item of idle) {
+    for (const item of candidates) {
+      if (this.getEffectiveLastAccessed(item) > cutoff) continue
       await this.sleepPreview(item.id, 'idle_timeout')
       sleptIds.push(item.id)
     }
@@ -532,12 +725,17 @@ export class PreviewManager {
         skippedRecycledPidIds.push(cand.id)
       }
 
+      this.invalidateCacheForPreview(cand.id)
       this.removeShadowDshHome(cand.shadowDshHome)
       const ts = this.nowFn()
       this.store.writeControlTx((db, emit) => {
         db.prepare(
           "UPDATE preview_registrations SET status = 'stopped', stopped_at = ? WHERE id = ?;",
         ).run(ts, cand.id)
+        const row = db
+          .prepare('SELECT * FROM preview_registrations WHERE id = ?;')
+          .get(cand.id) as Record<string, unknown> | undefined
+        const decoded = row ? decodePreviewDetailRow(row) : undefined
         emit({
           type: 'preview.orphan_reclaimed',
           taskId: cand.taskId,
@@ -548,6 +746,7 @@ export class PreviewManager {
             matchedIdentity: isMatch,
             recordedStartedAt: cand.processStartedAt,
             observedStartedAt: observedStart,
+            ...(decoded ? { preview: decoded } : {}),
           },
         })
       })

@@ -7,8 +7,9 @@ import {
   runPreflightChecks,
   submitTestingVerdict,
 } from './preflight-merge.js'
-import { executeCliRunner } from './preview-deliverables.js'
+import { executeCliRunner, validateCliPreviewCommand } from './preview-deliverables.js'
 import type { PreviewManager } from './preview-manager.js'
+import { resolveCanonicalPath } from './project-binder.js'
 import { deleteTaskWorktreeRecord, getTaskWorktree } from './store-slice2.js'
 import type { TaskBoardStore } from './store.js'
 import {
@@ -27,8 +28,43 @@ export interface Slice3RouteDeps {
   previewManager: PreviewManager
   outboxWorker: MemoryOutboxWorker
   dshHome?: string
+  safeDecodeParam: (raw: string) => string
   sendJson: (res: ServerResponse, status: number, body: unknown) => void
   readJsonBody: (req: IncomingMessage) => Promise<Record<string, unknown>>
+}
+
+function normPathCmp(p: string): string {
+  const c = resolveCanonicalPath(p)
+  return process.platform === 'win32' ? c.toLowerCase() : c
+}
+
+function resolveDbBoundSlice3Worktree(
+  store: TaskBoardStore,
+  taskId: string,
+  requestedPath: unknown,
+): { worktreePath: string | undefined; branchName: string | undefined; lastArtifactHash: string | null } {
+  const savedWt = getTaskWorktree(store, taskId)
+  if (typeof requestedPath === 'string' && requestedPath.trim()) {
+    if (!savedWt) {
+      throw new BoardDomainError(
+        'WORKTREE_BOUNDARY_VIOLATION',
+        `Task "${taskId}" has no registered worktree; arbitrary worktreePath is forbidden`,
+        403,
+      )
+    }
+    if (normPathCmp(requestedPath) !== normPathCmp(savedWt.worktreePath)) {
+      throw new BoardDomainError(
+        'WORKTREE_BOUNDARY_VIOLATION',
+        `Requested worktreePath does not match registered worktree for task "${taskId}"`,
+        403,
+      )
+    }
+  }
+  return {
+    worktreePath: savedWt?.worktreePath,
+    branchName: savedWt?.branchName,
+    lastArtifactHash: savedWt?.lastArtifactHash ?? null,
+  }
 }
 
 /**
@@ -44,7 +80,7 @@ export async function handleSlice3Route(
   req: IncomingMessage,
   res: ServerResponse,
 ): Promise<boolean> {
-  const { store, previewManager, outboxWorker, sendJson, readJsonBody } = deps
+  const { store, previewManager, outboxWorker, safeDecodeParam, sendJson, readJsonBody } = deps
 
   // ── Previews ───────────────────────────────────────────────────────────────
   if (method === 'GET' && subPath === '/previews') {
@@ -109,7 +145,7 @@ export async function handleSlice3Route(
 
   const previewAccessMatch = /^\/previews\/([^/]+)\/access$/.exec(subPath)
   if (method === 'POST' && previewAccessMatch?.[1]) {
-    const id = decodeURIComponent(previewAccessMatch[1])
+    const id = safeDecodeParam(previewAccessMatch[1])
     const body = await readJsonBody(req)
     const localPort =
       typeof body.localPort === 'number'
@@ -127,7 +163,7 @@ export async function handleSlice3Route(
 
   const previewSleepMatch = /^\/previews\/([^/]+)\/sleep$/.exec(subPath)
   if (method === 'POST' && previewSleepMatch?.[1]) {
-    const id = decodeURIComponent(previewSleepMatch[1])
+    const id = safeDecodeParam(previewSleepMatch[1])
     const body = await readJsonBody(req)
     const result = await previewManager.sleepPreview(
       id,
@@ -139,7 +175,7 @@ export async function handleSlice3Route(
 
   const previewStopMatch = /^\/previews\/([^/]+)\/stop$/.exec(subPath)
   if (method === 'POST' && previewStopMatch?.[1]) {
-    const id = decodeURIComponent(previewStopMatch[1])
+    const id = safeDecodeParam(previewStopMatch[1])
     const body = await readJsonBody(req)
     const result = await previewManager.stopPreview(
       id,
@@ -151,7 +187,7 @@ export async function handleSlice3Route(
 
   const previewRunMatch = /^\/previews\/([^/]+)\/run$/.exec(subPath)
   if (method === 'POST' && previewRunMatch?.[1]) {
-    const id = decodeURIComponent(previewRunMatch[1])
+    const id = safeDecodeParam(previewRunMatch[1])
     const preview = previewManager.getPreview(id)
     if (!preview) {
       throw new BoardDomainError('NOT_FOUND', `Preview "${id}" not found`, 404)
@@ -177,23 +213,29 @@ export async function handleSlice3Route(
       cwd?: unknown
     }
     const executable = typeof execMeta.executable === 'string' ? execMeta.executable : ''
-    const cwd =
-      typeof execMeta.cwd === 'string' ? execMeta.cwd : preview.worktreePath ?? process.cwd()
+    const rawCwd = typeof execMeta.cwd === 'string' ? execMeta.cwd : preview.worktreePath
     if (!executable) {
-      throw new BoardDomainError('INVALID_INPUT', 'cli_or_api runner requires executable', 400)
+      throw new BoardDomainError('PREVIEW_COMMAND_FORBIDDEN', 'cli_or_api runner requires executable', 403)
     }
     const baseArgs = Array.isArray(execMeta.baseArgs)
-      ? (execMeta.baseArgs.map((a) => String(a)))
-      : undefined
-    const result = await executeCliRunner({
+      ? execMeta.baseArgs.map((a) => String(a))
+      : []
+    const allowedRoots = previewManager.getAllowedRootsForTask(preview.taskId).projectAndWorktreeRoots
+    const validatedCmd = validateCliPreviewCommand({
       executable,
       baseArgs,
+      cwd: rawCwd,
+      allowedRoots,
+    })
+    const result = await executeCliRunner({
+      executable: validatedCmd.executable,
+      baseArgs: validatedCmd.baseArgs,
       schema: preview.runnerSchema,
       input:
         body.input && typeof body.input === 'object' && !Array.isArray(body.input)
           ? (body.input as Record<string, unknown>)
           : {},
-      cwd,
+      cwd: validatedCmd.cwd,
       timeoutMs: typeof body.timeoutMs === 'number' ? body.timeoutMs : undefined,
       maxOutputBytes: typeof body.maxOutputBytes === 'number' ? body.maxOutputBytes : undefined,
     })
@@ -204,7 +246,7 @@ export async function handleSlice3Route(
   // ── Testing Verdicts, Pre-flight & Finalize ────────────────────────────────
   const verdictMatch = /^\/tasks\/([^/]+)\/testing\/verdict$/.exec(subPath)
   if (method === 'POST' && verdictMatch?.[1]) {
-    const taskId = decodeURIComponent(verdictMatch[1])
+    const taskId = safeDecodeParam(verdictMatch[1])
     const body = await readJsonBody(req)
     const result = submitTestingVerdict(store, {
       taskId,
@@ -216,6 +258,9 @@ export async function handleSlice3Route(
       viewport: typeof body.viewport === 'string' ? body.viewport : undefined,
       round: typeof body.round === 'number' ? body.round : undefined,
       artifactHash: typeof body.artifactHash === 'string' ? body.artifactHash : null,
+      bundleRootSha256: typeof body.bundleRootSha256 === 'string' ? body.bundleRootSha256 : null,
+      actor: typeof body.actor === 'string' ? body.actor : undefined,
+      dshHome: deps.dshHome,
     })
     sendJson(res, 200, { ok: true, ...result })
     return true
@@ -223,9 +268,9 @@ export async function handleSlice3Route(
 
   const preflightMatch = /^\/tasks\/([^/]+)\/preflight$/.exec(subPath)
   if (method === 'POST' && preflightMatch?.[1]) {
-    const taskId = decodeURIComponent(preflightMatch[1])
+    const taskId = safeDecodeParam(preflightMatch[1])
     const body = await readJsonBody(req)
-    const savedWt = getTaskWorktree(store, taskId)
+    const bound = resolveDbBoundSlice3Worktree(store, taskId, body.worktreePath)
     if (body.mode !== undefined && body.mode !== 'local_merge' && body.mode !== 'pr_open') {
       throw new BoardDomainError(
         'INVALID_INPUT',
@@ -236,9 +281,8 @@ export async function handleSlice3Route(
     const report = runPreflightChecks(store, {
       taskId,
       mode: body.mode === 'pr_open' ? 'pr_open' : 'local_merge',
-      worktreePath:
-        typeof body.worktreePath === 'string' ? body.worktreePath : savedWt?.worktreePath,
-      branchName: typeof body.branchName === 'string' ? body.branchName : savedWt?.branchName,
+      worktreePath: bound.worktreePath,
+      branchName: typeof body.branchName === 'string' ? body.branchName : bound.branchName,
       baseBranch: typeof body.baseBranch === 'string' ? body.baseBranch : undefined,
       remoteName: typeof body.remoteName === 'string' ? body.remoteName : undefined,
       chosenBaseline:
@@ -248,8 +292,9 @@ export async function handleSlice3Route(
       expectedArtifactHash:
         typeof body.expectedArtifactHash === 'string'
           ? body.expectedArtifactHash
-          : savedWt?.lastArtifactHash ?? undefined,
+          : bound.lastArtifactHash ?? undefined,
       artifactPaths: Array.isArray(body.artifactPaths) ? (body.artifactPaths as string[]) : undefined,
+      bindTargetBaseRef: body.bindTargetBaseRef === true,
     })
     sendJson(res, 200, { ok: true, report })
     return true
@@ -257,9 +302,9 @@ export async function handleSlice3Route(
 
   const finalizeMatch = /^\/tasks\/([^/]+)\/finalize$/.exec(subPath)
   if (method === 'POST' && finalizeMatch?.[1]) {
-    const taskId = decodeURIComponent(finalizeMatch[1])
+    const taskId = safeDecodeParam(finalizeMatch[1])
     const body = await readJsonBody(req)
-    const savedWt = getTaskWorktree(store, taskId)
+    const bound = resolveDbBoundSlice3Worktree(store, taskId, body.worktreePath)
     if (
       body.mode !== undefined &&
       body.mode !== 'local_merge' &&
@@ -279,9 +324,8 @@ export async function handleSlice3Route(
       {
         taskId,
         mode,
-        worktreePath:
-          typeof body.worktreePath === 'string' ? body.worktreePath : savedWt?.worktreePath,
-        branchName: typeof body.branchName === 'string' ? body.branchName : savedWt?.branchName,
+        worktreePath: bound.worktreePath,
+        branchName: typeof body.branchName === 'string' ? body.branchName : bound.branchName,
         baseBranch: typeof body.baseBranch === 'string' ? body.baseBranch : undefined,
         remoteName: typeof body.remoteName === 'string' ? body.remoteName : undefined,
         chosenBaseline:
@@ -291,7 +335,7 @@ export async function handleSlice3Route(
         expectedArtifactHash:
           typeof body.expectedArtifactHash === 'string'
             ? body.expectedArtifactHash
-            : savedWt?.lastArtifactHash ?? undefined,
+            : bound.lastArtifactHash ?? undefined,
         artifactPaths: Array.isArray(body.artifactPaths)
           ? (body.artifactPaths as string[])
           : undefined,

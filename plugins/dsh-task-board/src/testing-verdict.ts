@@ -1,3 +1,4 @@
+import { readEvidenceBundle, recordDeliverySignoff } from './evidence-bundle.js'
 import type { TaskBoardStore } from './store.js'
 import {
   BoardDomainError,
@@ -119,6 +120,29 @@ export function submitTestingVerdict(
     })
   })
 
+  let signoffId: number | null = null
+  const diskBundle = readEvidenceBundle(task.projectId, task.id, task.specVersion, input.dshHome)
+  const signoffBundleSha =
+    input.bundleRootSha256?.trim() ||
+    diskBundle?.manifest.rootSha256 ||
+    input.artifactHash?.trim() ||
+    'unbundled'
+  const signoffVerdict =
+    input.verdict === 'approve_local_merge' || input.verdict === 'approve_pr'
+      ? 'approved'
+      : 'rejected'
+  const signoff = recordDeliverySignoff(store, {
+    taskId: task.id,
+    specVersion: task.specVersion,
+    bundleRootSha256: signoffBundleSha,
+    verdict: signoffVerdict,
+    actor: input.actor?.trim() || 'owner',
+    device: input.device ?? null,
+    viewport: input.viewport ?? null,
+    notes: input.note?.trim() || null,
+  })
+  signoffId = signoff.id
+
   if (input.verdict === 'partial_pass' || input.verdict === 'reject_impl') {
     const moved = store.transitionStage({
       taskId: task.id,
@@ -144,5 +168,6 @@ export function submitTestingVerdict(
     specVersion: finalSpecVersion,
     mustPreserveItemIds: nextPreserveIds,
     messageId,
+    signoffId,
   }
 }

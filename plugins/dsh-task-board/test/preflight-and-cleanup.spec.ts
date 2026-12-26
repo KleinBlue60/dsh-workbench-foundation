@@ -216,7 +216,8 @@ describe('Testing verdicts, 5 Pre-flight checks & strict 6-step cleanup', () => 
   it('executes strict 6-step cleanup, preserves host_probe screenshots & junction target, and recovers cleanup_pending', async () => {
     const { repoDir } = initRepoWithOrigin()
     const dshHome = makeTempDir('tb-fin-home-')
-    const shotDir = makeTempDir('tb-shots-')
+    const shotDir = join(dshHome, 'task-board', 'screenshots')
+    mkdirSync(shotDir, { recursive: true })
     const junctionTarget = makeTempDir('tb-jtarget-')
     const shotFile = join(shotDir, 'proof.png')
     writeFileSync(shotFile, 'PNG_BYTES', 'utf8')
@@ -375,6 +376,8 @@ describe('Testing verdicts, 5 Pre-flight checks & strict 6-step cleanup', () => 
 
     const projDir = makeTempDir('tb-http3-proj-')
     mkdirSync(projDir, { recursive: true })
+    const runnerScript = join(projDir, 'hello.mjs')
+    writeFileSync(runnerScript, 'console.log("hi:" + process.argv.slice(2).join("|"))\n', 'utf8')
     const pRes = await post('/api/task-board/projects', { name: 'H3', rootPath: projDir, isGitRepo: false })
     const projectId = (pRes.json.project as { id: string }).id
     const tRes = await post('/api/task-board/tasks', { projectId, title: 'CLI preview' })
@@ -386,7 +389,7 @@ describe('Testing verdicts, 5 Pre-flight checks & strict 6-step cleanup', () => 
       runnerSchema: { title: 'Hello', fields: [{ name: 'name', label: 'Name', type: 'string', required: true }] },
       metadata: {
         executable: process.execPath,
-        baseArgs: ['-e', 'console.log("hi:" + process.argv.slice(1).join("|"))', '--'],
+        baseArgs: [runnerScript],
         cwd: projDir,
       },
     })

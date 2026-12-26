@@ -252,6 +252,7 @@ describe('Project directory binding, non-Git parallel write ban & substep stalen
 
     const nonGitBound = bindProjectDirectory(store, { name: '普通目录', rootPath: nonGitDir })
     const nonGitTask = store.createTask({ projectId: nonGitBound.project.id, title: 'Serial only' })
+    store.lockSpec({ taskId: nonGitTask.id, specText: 'v1 spec' })
 
     // Parallel write_code MUST be hard-blocked on non-Git directory
     expect(() =>
@@ -289,6 +290,7 @@ describe('Project directory binding, non-Git parallel write ban & substep stalen
 
     // On Git repo: parallel write_code requires disjoint allowedPaths & marks siblings stale on integrate
     const gitTask = store.createTask({ projectId: gitBound.project.id, title: 'Parallel ok' })
+    store.lockSpec({ taskId: gitTask.id, specText: 'v1 git spec' })
     const subA = createSubstep(store, {
       taskId: gitTask.id,
       title: 'Slice A',
@@ -345,7 +347,7 @@ describe('Project directory binding, non-Git parallel write ban & substep stalen
 
     const store = new TaskBoardStore({ dbPath })
     try {
-      expect(CURRENT_SCHEMA_VERSION).toBe(4)
+      expect(CURRENT_SCHEMA_VERSION).toBe(5)
       expect(store.getProject('p1')?.name).toBe('Legacy')
       const t = store.createTask({ projectId: 'p1', title: 'After upgrade' })
       expect(t.fingerprintHistory).toEqual([])

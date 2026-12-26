@@ -1,19 +1,15 @@
-import { randomUUID } from 'node:crypto'
-import { DatabaseSync } from 'node:sqlite'
-import { ensureParentDir, initializeDatabase, resolveDefaultDbPath } from './schema.js'
+import { DatabaseSync, type StatementSync } from 'node:sqlite'
 import {
-  assertCanPause,
-  assertCanResume,
-  assertLegalStageTransition,
-  assertSpecVersionFence,
-  isTaskActive,
-  normalizeTextHash,
-} from './state-machine.js'
+  CURRENT_SCHEMA_VERSION,
+  ensureParentDir,
+  initializeDatabase,
+  resolveDefaultDbPath,
+} from './schema.js'
 import {
   appendMessageTx,
   completeRunTx,
   createProjectTx,
-  enqueueOutboxRow,
+  pruneBoardEventsTx,
   queryEventsAfter,
   registerPreviewTx,
   registerRunTx,
@@ -22,7 +18,6 @@ import {
   type StoreAuxDeps,
 } from './store-aux.js'
 import {
-  assertNonEmptyString,
   decodeMessageRow,
   decodeNodeRow,
   decodeOutboxRow,
@@ -34,6 +29,19 @@ import {
   type StoreEmitFn,
 } from './store-decoders.js'
 import {
+  bumpSpecVersionTx,
+  cancelTaskTx,
+  claimTaskTx,
+  createTaskTx,
+  lockSpecTx,
+  markStoppedOfflineTx,
+  pauseTaskTx,
+  reassignStoppedTaskTx,
+  resumeTaskTx,
+  transitionStageTx,
+  type StoreTaskDeps,
+} from './store-tasks.js'
+import {
   BoardDomainError,
   type AppendMessageInput,
   type BoardEventRecord,
@@ -42,6 +50,7 @@ import {
   type CreateProjectInput,
   type CreateTaskInput,
   type HarnessNodeRecord,
+  type HealthMetricsSnapshot,
   type MemoryOutboxRecord,
   type PreviewKind,
   type PreviewRegistrationRecord,
@@ -62,23 +71,47 @@ export interface TaskBoardStoreOptions {
   now?: () => number
 }
 
+const HEALTH_METRICS_SQL =
+  "SELECT (SELECT COUNT(*) FROM harness_nodes) AS nodes, (SELECT COUNT(*) FROM projects) AS projects, (SELECT COUNT(*) FROM tasks) AS tasks, (SELECT COALESCE(MAX(event_id), 0) FROM board_events) AS latest_event_id, (SELECT COUNT(*) FROM pending_cleanups) AS pending_cleanups, (SELECT COUNT(*) FROM memory_outbox WHERE status = 'pending') AS outbox_pending, (SELECT COUNT(*) FROM memory_outbox WHERE status = 'failed') AS outbox_failed, (SELECT COUNT(*) FROM memory_outbox WHERE status = 'sent') AS outbox_sent;"
+
 export class TaskBoardStore {
   readonly dbPath: string
   readonly journalMode: string
+  readonly schemaVersion: number
+  readonly lastMigrationBackupPath: string | null
   private readonly db: DatabaseSync
   private readonly nowFn: () => number
+  private readonly stmts = new Map<string, StatementSync>()
   private readonly auxDeps: StoreAuxDeps
+  private readonly taskDeps: StoreTaskDeps
   private onEvent?: (event: BoardEventRecord) => void
   private closed = false
+  private healthCountsDirty = true
+  private cachedHealth: HealthMetricsSnapshot | null = null
 
   constructor(options: TaskBoardStoreOptions = {}) {
+    if (options !== undefined && (typeof options !== 'object' || options === null || Array.isArray(options))) {
+      throw new TypeError('TaskBoardStore options must be an object')
+    }
     this.dbPath = options.dbPath ?? resolveDefaultDbPath(options.dshHome)
     this.nowFn = options.now ?? (() => Date.now())
     this.onEvent = options.onEvent
     ensureParentDir(this.dbPath)
     this.db = new DatabaseSync(this.dbPath)
-    const init = initializeDatabase(this.db, this.dbPath === ':memory:')
+    let init: { journalMode: string; schemaVersion: number; backupPath: string | null }
+    try {
+      init = initializeDatabase(this.db, this.dbPath === ':memory:', this.dbPath)
+    } catch (err) {
+      try {
+        this.db.close()
+      } catch {
+        // Ignore close failure after init error
+      }
+      throw err
+    }
     this.journalMode = init.journalMode
+    this.schemaVersion = init.schemaVersion || CURRENT_SCHEMA_VERSION
+    this.lastMigrationBackupPath = init.backupPath
     this.auxDeps = {
       db: this.db,
       nowFn: this.nowFn,
@@ -86,6 +119,23 @@ export class TaskBoardStore {
       touchTaskAndProject: (taskId, projectId, ts) =>
         this.touchTaskAndProjectInternal(taskId, projectId, ts),
     }
+    this.taskDeps = {
+      db: this.db,
+      stmt: (sql) => this.stmt(sql),
+      nowFn: this.nowFn,
+      requireProject: (id) => this.requireProjectInternal(id),
+      requireTask: (id) => this.requireTaskInternal(id),
+      touchProject: (projectId, ts) => this.touchProjectInternal(projectId, ts),
+    }
+  }
+
+  private stmt(sql: string): StatementSync {
+    let cached = this.stmts.get(sql)
+    if (!cached) {
+      cached = this.db.prepare(sql)
+      this.stmts.set(sql, cached)
+    }
+    return cached
   }
 
   setEventListener(listener: ((event: BoardEventRecord) => void) | undefined): void {
@@ -95,6 +145,12 @@ export class TaskBoardStore {
   close(): void {
     if (this.closed) return
     this.closed = true
+    try {
+      this.db.exec('PRAGMA optimize;')
+    } catch {
+      // Ignore optimize error during teardown
+    }
+    this.stmts.clear()
     this.db.close()
   }
 
@@ -118,21 +174,20 @@ export class TaskBoardStore {
   private runTransaction<T>(fn: (emit: StoreEmitFn) => T): T {
     this.assertOpen()
     const committedEvents: BoardEventRecord[] = []
+    const insertEventStmt = this.stmt(
+      `INSERT INTO board_events (type, project_id, task_id, spec_version, payload_json, created_at)
+       VALUES (?, ?, ?, ?, ?, ?);`,
+    )
     const emit: StoreEmitFn = (ev: PendingEventInput) => {
       const createdAt = this.nowFn()
-      const res = this.db
-        .prepare(
-          `INSERT INTO board_events (type, project_id, task_id, spec_version, payload_json, created_at)
-           VALUES (?, ?, ?, ?, ?, ?);`,
-        )
-        .run(
-          ev.type,
-          ev.projectId ?? null,
-          ev.taskId ?? null,
-          ev.specVersion ?? null,
-          JSON.stringify(ev.payload),
-          createdAt,
-        )
+      const res = insertEventStmt.run(
+        ev.type,
+        ev.projectId ?? null,
+        ev.taskId ?? null,
+        ev.specVersion ?? null,
+        JSON.stringify(ev.payload),
+        createdAt,
+      )
       const record: BoardEventRecord = {
         eventId: Number(res.lastInsertRowid),
         type: ev.type,
@@ -160,6 +215,7 @@ export class TaskBoardStore {
       throw err
     }
 
+    this.healthCountsDirty = true
     if (this.onEvent) {
       for (const ev of committedEvents) {
         this.onEvent(ev)
@@ -168,123 +224,93 @@ export class TaskBoardStore {
     return result
   }
 
-  // ── Harness Nodes ──────────────────────────────────────────────────────────
+  getHealthMetrics(): HealthMetricsSnapshot {
+    this.assertOpen()
+    if (!this.healthCountsDirty && this.cachedHealth) {
+      return { ...this.cachedHealth, outbox: { ...this.cachedHealth.outbox } }
+    }
+    const row = this.stmt(HEALTH_METRICS_SQL).get() as Record<string, unknown> | undefined
+    const snapshot: HealthMetricsSnapshot = {
+      nodes: Number(row?.nodes ?? 0),
+      projects: Number(row?.projects ?? 0),
+      tasks: Number(row?.tasks ?? 0),
+      latestEventId: Number(row?.latest_event_id ?? 0),
+      pendingCleanups: Number(row?.pending_cleanups ?? 0),
+      outbox: {
+        pending: Number(row?.outbox_pending ?? 0),
+        failed: Number(row?.outbox_failed ?? 0),
+        sent: Number(row?.outbox_sent ?? 0),
+      },
+    }
+    this.cachedHealth = snapshot
+    this.healthCountsDirty = false
+    return { ...snapshot, outbox: { ...snapshot.outbox } }
+  }
+
+  pruneBoardEvents(
+    retentionMs = 30 * 24 * 60 * 60 * 1000,
+    maxRows = 50_000,
+  ): { deletedCount: number; minRetainedEventId: number } {
+    return this.runTransaction(() => pruneBoardEventsTx(this.db, this.nowFn, retentionMs, maxRows))
+  }
+
+  getMinRetainedEventId(): number {
+    this.assertOpen()
+    const row = this.stmt('SELECT COALESCE(MIN(event_id), 0) AS min_id FROM board_events;').get() as
+      | Record<string, unknown>
+      | undefined
+    return Number(row?.min_id ?? 0)
+  }
 
   upsertNode(input: UpsertNodeInput): HarnessNodeRecord {
     return this.runTransaction((emit) => upsertNodeTx(this.db, this.nowFn, emit, input))
   }
-
   getNode(id: string): HarnessNodeRecord | null {
     this.assertOpen()
     return this.getNodeInternal(id)
   }
-
   listNodes(): HarnessNodeRecord[] {
     this.assertOpen()
-    const rows = this.db
-      .prepare('SELECT * FROM harness_nodes ORDER BY kind ASC, id ASC;')
-      .all() as Record<string, unknown>[]
-    return rows.map(decodeNodeRow)
+    return (this.stmt('SELECT * FROM harness_nodes ORDER BY kind ASC, id ASC;').all() as Record<string, unknown>[]).map(decodeNodeRow)
   }
-
-  // ── Projects ───────────────────────────────────────────────────────────────
 
   createProject(input: CreateProjectInput): ProjectRecord {
     return this.runTransaction((emit) => createProjectTx(this.db, this.nowFn, emit, input))
   }
-
   getProject(id: string): ProjectRecord | null {
     this.assertOpen()
     return this.getProjectInternal(id)
   }
-
   listProjects(): ProjectRecord[] {
     this.assertOpen()
-    const rows = this.db
-      .prepare('SELECT * FROM projects ORDER BY updated_at DESC, id ASC;')
-      .all() as Record<string, unknown>[]
-    return rows.map(decodeProjectRow)
+    return (this.stmt('SELECT * FROM projects ORDER BY updated_at DESC, id ASC;').all() as Record<string, unknown>[]).map(decodeProjectRow)
   }
-
   removeProject(
     projectId: string,
     options: { cascadeAction?: 'cancel_active' } = {},
   ): { project: ProjectRecord; cancelledTaskIds: string[] } {
-    return this.runTransaction((emit) =>
-      removeProjectTx(this.db, this.nowFn, emit, projectId, options),
-    )
+    return this.runTransaction((emit) => removeProjectTx(this.db, this.nowFn, emit, projectId, options))
   }
-
-  // ── Tasks & SpecVersion Fencing ────────────────────────────────────────────
 
   createTask(input: CreateTaskInput): TaskRecord {
-    const projectId = assertNonEmptyString(input.projectId, 'task.projectId')
-    const title = assertNonEmptyString(input.title, 'task.title')
-    const id = input.id?.trim() || `task_${randomUUID().slice(0, 8)}`
-
-    return this.runTransaction((emit) => {
-      const project = this.requireProjectInternal(projectId)
-      if (project.status !== 'active') {
-        throw new BoardDomainError('CONFLICT', `Project "${projectId}" is archived`, 409)
-      }
-      const ts = this.nowFn()
-      this.db
-        .prepare(
-          `INSERT INTO tasks (
-            id, project_id, title, summary, stage, spec_version,
-            assigned_node_id, reviewer_node_id, device_test_target,
-            acceptance_items_json, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, 'confirm', 0, ?, ?, ?, ?, ?, ?);`,
-        )
-        .run(
-          id,
-          projectId,
-          title,
-          (input.summary ?? '').trim(),
-          input.assignedNodeId ?? null,
-          input.reviewerNodeId ?? null,
-          input.deviceTestTarget ?? 'both',
-          JSON.stringify(input.acceptanceItems ?? []),
-          ts,
-          ts,
-        )
-      this.touchProjectInternal(projectId, ts)
-      const created = this.requireTaskInternal(id)
-      emit({
-        type: 'task.created',
-        projectId,
-        taskId: created.id,
-        specVersion: created.specVersion,
-        payload: { task: created },
-      })
-      return created
-    })
+    return this.runTransaction((emit) => createTaskTx(this.taskDeps, emit, input))
   }
-
   getTask(id: string): TaskRecord | null {
     this.assertOpen()
     return this.getTaskInternal(id)
   }
-
   listTasks(filter: { projectId?: string; stage?: TaskStage } = {}): TaskRecord[] {
     this.assertOpen()
-    const clauses: string[] = []
-    const params: (string | number)[] = []
-    if (filter.projectId) {
-      clauses.push('project_id = ?')
-      params.push(filter.projectId)
-    }
-    if (filter.stage) {
-      clauses.push('stage = ?')
-      params.push(filter.stage)
-    }
-    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : ''
-    const rows = this.db
-      .prepare(`SELECT * FROM tasks ${where} ORDER BY updated_at DESC, id ASC;`)
-      .all(...params) as Record<string, unknown>[]
+    const rows =
+      filter.projectId && filter.stage
+        ? (this.stmt('SELECT * FROM tasks WHERE project_id = ? AND stage = ? ORDER BY updated_at DESC, id ASC;').all(filter.projectId, filter.stage) as Record<string, unknown>[])
+        : filter.projectId
+          ? (this.stmt('SELECT * FROM tasks WHERE project_id = ? ORDER BY updated_at DESC, id ASC;').all(filter.projectId) as Record<string, unknown>[])
+          : filter.stage
+            ? (this.stmt('SELECT * FROM tasks WHERE stage = ? ORDER BY updated_at DESC, id ASC;').all(filter.stage) as Record<string, unknown>[])
+            : (this.stmt('SELECT * FROM tasks ORDER BY updated_at DESC, id ASC;').all() as Record<string, unknown>[])
     return rows.map(decodeTaskRow)
   }
-
   lockSpec(input: {
     taskId: string
     specText: string
@@ -292,406 +318,65 @@ export class TaskBoardStore {
     autoQueue?: boolean
     expectedSpecVersion?: number
   }): { task: TaskRecord; outbox: MemoryOutboxRecord } {
-    const specText = assertNonEmptyString(input.specText, 'specText')
-    return this.runTransaction((emit) => {
-      const task = this.requireTaskInternal(input.taskId)
-      if (!isTaskActive(task.stage)) {
-        throw new BoardDomainError('CONFLICT', `Cannot lock spec on terminal task "${task.id}"`, 409)
-      }
-      if (input.expectedSpecVersion !== undefined) {
-        assertSpecVersionFence(task, input.expectedSpecVersion)
-      }
-      const nextVersion = Math.max(1, task.specVersion + 1)
-      const specHash = normalizeTextHash(specText)
-      const nextStage: TaskStage =
-        input.autoQueue && task.stage === 'confirm' ? 'queued' : task.stage
-      const nextItems = input.acceptanceItems ?? task.acceptanceItems
-      const ts = this.nowFn()
-
-      this.db
-        .prepare(
-          `UPDATE task_runs
-           SET status = 'rejected_stale_spec', finished_at = ?
-           WHERE task_id = ? AND spec_version < ? AND status = 'running';`,
-        )
-        .run(ts, task.id, nextVersion)
-
-      this.db
-        .prepare(
-          `UPDATE tasks
-           SET spec_version = ?, locked_spec_text = ?, locked_spec_hash = ?,
-               stage = ?, acceptance_items_json = ?, updated_at = ?
-           WHERE id = ?;`,
-        )
-        .run(nextVersion, specText, specHash, nextStage, JSON.stringify(nextItems), ts, task.id)
-      this.touchProjectInternal(task.projectId, ts)
-
-      const updated = this.requireTaskInternal(task.id)
-      const outbox = enqueueOutboxRow(
-        this.db,
-        task.id,
-        nextVersion,
-        'locked_spec',
-        {
-          taskId: task.id,
-          projectId: task.projectId,
-          specVersion: nextVersion,
-          specHash,
-          specText,
-          acceptanceItems: nextItems,
-        },
-        ts,
-      )
-
-      emit({
-        type: 'task.spec_locked',
-        projectId: updated.projectId,
-        taskId: updated.id,
-        specVersion: nextVersion,
-        payload: {
-          previousSpecVersion: task.specVersion,
-          specVersion: nextVersion,
-          specHash,
-          stage: updated.stage,
-          outboxId: outbox.id,
-        },
-      })
-      emit({
-        type: 'outbox.enqueued',
-        projectId: updated.projectId,
-        taskId: updated.id,
-        specVersion: nextVersion,
-        payload: { outboxId: outbox.id, kind: outbox.kind },
-      })
-      return { task: updated, outbox }
-    })
+    return this.runTransaction((emit) => lockSpecTx(this.taskDeps, emit, input))
   }
-
   bumpSpecVersion(input: {
     taskId: string
     reason: string
     newSpecText?: string
     returnToConfirm?: boolean
   }): { task: TaskRecord; fencedRunIds: string[] } {
-    const reason = assertNonEmptyString(input.reason, 'reason')
-    return this.runTransaction((emit) => {
-      const task = this.requireTaskInternal(input.taskId)
-      if (!isTaskActive(task.stage)) {
-        throw new BoardDomainError('CONFLICT', `Cannot bump spec on terminal task "${task.id}"`, 409)
-      }
-      const nextVersion = task.specVersion + 1
-      const ts = this.nowFn()
-      const runningRows = this.db
-        .prepare(
-          `SELECT id FROM task_runs WHERE task_id = ? AND spec_version < ? AND status = 'running';`,
-        )
-        .all(task.id, nextVersion) as Record<string, unknown>[]
-      const fencedRunIds = runningRows.map((r) => String(r.id))
-
-      if (fencedRunIds.length > 0) {
-        this.db
-          .prepare(
-            `UPDATE task_runs
-             SET status = 'rejected_stale_spec', finished_at = ?
-             WHERE task_id = ? AND spec_version < ? AND status = 'running';`,
-          )
-          .run(ts, task.id, nextVersion)
-      }
-
-      const nextSpecText = input.newSpecText !== undefined ? input.newSpecText : task.lockedSpecText
-      const nextSpecHash =
-        input.newSpecText !== undefined ? normalizeTextHash(input.newSpecText) : task.lockedSpecHash
-      const nextStage: TaskStage = input.returnToConfirm ? 'confirm' : task.stage
-
-      this.db
-        .prepare(
-          `UPDATE tasks
-           SET spec_version = ?, locked_spec_text = ?, locked_spec_hash = ?,
-               stage = ?, paused = 0, paused_at = NULL, claimed_by_node_id = ?,
-               stopped_reason = ?, stopped_node_id = ?, circuit_breaker_reason = ?, updated_at = ?
-           WHERE id = ?;`,
-        )
-        .run(
-          nextVersion,
-          nextSpecText,
-          nextSpecHash,
-          nextStage,
-          nextStage === 'confirm' ? null : task.claimedByNodeId,
-          nextStage === 'confirm' ? null : task.stoppedReason,
-          nextStage === 'confirm' ? null : task.stoppedNodeId,
-          nextStage === 'confirm' ? null : task.circuitBreakerReason,
-          ts,
-          task.id,
-        )
-      this.touchProjectInternal(task.projectId, ts)
-      const updated = this.requireTaskInternal(task.id)
-
-      emit({
-        type: 'task.spec_bumped',
-        projectId: updated.projectId,
-        taskId: updated.id,
-        specVersion: nextVersion,
-        payload: {
-          previousSpecVersion: task.specVersion,
-          specVersion: nextVersion,
-          reason,
-          fencedRunIds,
-          stage: updated.stage,
-        },
-      })
-      return { task: updated, fencedRunIds }
-    })
+    return this.runTransaction((emit) => bumpSpecVersionTx(this.taskDeps, emit, input))
   }
-
   claimTask(input: { taskId: string; nodeId: string; expectedSpecVersion: number }): TaskRecord {
-    const nodeId = assertNonEmptyString(input.nodeId, 'nodeId')
-    return this.runTransaction((emit) => {
-      const task = this.requireTaskInternal(input.taskId)
-      assertSpecVersionFence(task, input.expectedSpecVersion)
-      if (task.stage !== 'queued' && task.stage !== 'developing') {
-        throw new BoardDomainError(
-          'INVALID_STAGE_TRANSITION',
-          `Cannot claim task "${task.id}" in stage "${task.stage}"`,
-          409,
-        )
-      }
-      if (task.stoppedReason) {
-        throw new BoardDomainError(
-          'TASK_STOPPED_OFFLINE',
-          `Task "${task.id}" is stopped offline (${task.stoppedReason})`,
-          409,
-        )
-      }
-      const ts = this.nowFn()
-      this.db
-        .prepare(
-          `UPDATE tasks
-           SET stage = 'developing', claimed_by_node_id = ?, assigned_node_id = ?, updated_at = ?
-           WHERE id = ?;`,
-        )
-        .run(nodeId, nodeId, ts, task.id)
-      this.touchProjectInternal(task.projectId, ts)
-      const updated = this.requireTaskInternal(task.id)
-      emit({
-        type: 'task.claimed',
-        projectId: updated.projectId,
-        taskId: updated.id,
-        specVersion: updated.specVersion,
-        payload: { nodeId, fromStage: task.stage, toStage: updated.stage },
-      })
-      return updated
-    })
+    return this.runTransaction((emit) => claimTaskTx(this.taskDeps, emit, input))
   }
-
   transitionStage(input: {
     taskId: string
     toStage: TaskStage
     expectedSpecVersion?: number
     reason?: string
   }): TaskRecord {
-    return this.runTransaction((emit) => {
-      const task = this.requireTaskInternal(input.taskId)
-      if (input.expectedSpecVersion !== undefined) {
-        assertSpecVersionFence(task, input.expectedSpecVersion)
-      }
-      assertLegalStageTransition(task, input.toStage)
-
-      const ts = this.nowFn()
-      const clearClaim =
-        input.toStage === 'confirm' ||
-        input.toStage === 'queued' ||
-        input.toStage === 'done' ||
-        input.toStage === 'cancelled'
-      const resetConfirm = input.toStage === 'confirm'
-      this.db
-        .prepare(
-          `UPDATE tasks
-           SET stage = ?, paused = 0, paused_at = NULL, claimed_by_node_id = ?,
-               stopped_reason = ?, stopped_node_id = ?, circuit_breaker_reason = ?, updated_at = ?
-           WHERE id = ?;`,
-        )
-        .run(
-          input.toStage,
-          clearClaim ? null : task.claimedByNodeId,
-          resetConfirm ? null : task.stoppedReason,
-          resetConfirm ? null : task.stoppedNodeId,
-          resetConfirm ? null : task.circuitBreakerReason,
-          ts,
-          task.id,
-        )
-      this.touchProjectInternal(task.projectId, ts)
-      const updated = this.requireTaskInternal(task.id)
-      emit({
-        type: 'task.stage_changed',
-        projectId: updated.projectId,
-        taskId: updated.id,
-        specVersion: updated.specVersion,
-        payload: { fromStage: task.stage, toStage: updated.stage, reason: input.reason ?? null },
-      })
-      return updated
-    })
+    return this.runTransaction((emit) => transitionStageTx(this.taskDeps, emit, input))
   }
-
   pauseTask(taskId: string, reason?: string): TaskRecord {
-    return this.runTransaction((emit) => {
-      const task = this.requireTaskInternal(taskId)
-      assertCanPause(task)
-      const ts = this.nowFn()
-      this.db
-        .prepare('UPDATE tasks SET paused = 1, paused_at = ?, updated_at = ? WHERE id = ?;')
-        .run(ts, ts, task.id)
-      this.touchProjectInternal(task.projectId, ts)
-      const updated = this.requireTaskInternal(task.id)
-      emit({
-        type: 'task.paused',
-        projectId: updated.projectId,
-        taskId: updated.id,
-        specVersion: updated.specVersion,
-        payload: { stage: updated.stage, reason: reason ?? null },
-      })
-      return updated
-    })
+    return this.runTransaction((emit) => pauseTaskTx(this.taskDeps, emit, taskId, reason))
   }
-
   resumeTask(taskId: string): TaskRecord {
-    return this.runTransaction((emit) => {
-      const task = this.requireTaskInternal(taskId)
-      assertCanResume(task)
-      const ts = this.nowFn()
-      this.db
-        .prepare('UPDATE tasks SET paused = 0, paused_at = NULL, updated_at = ? WHERE id = ?;')
-        .run(ts, task.id)
-      this.touchProjectInternal(task.projectId, ts)
-      const updated = this.requireTaskInternal(task.id)
-      emit({
-        type: 'task.resumed',
-        projectId: updated.projectId,
-        taskId: updated.id,
-        specVersion: updated.specVersion,
-        payload: { stage: updated.stage },
-      })
-      return updated
-    })
+    return this.runTransaction((emit) => resumeTaskTx(this.taskDeps, emit, taskId))
   }
-
   markStoppedOffline(taskId: string, nodeId: string, reason: string): TaskRecord {
-    const cleanNode = assertNonEmptyString(nodeId, 'nodeId')
-    const cleanReason = assertNonEmptyString(reason, 'reason')
-    return this.runTransaction((emit) => {
-      const task = this.requireTaskInternal(taskId)
-      if (!isTaskActive(task.stage)) {
-        throw new BoardDomainError('CONFLICT', `Task "${taskId}" is already terminal`, 409)
-      }
-      const ts = this.nowFn()
-      this.db
-        .prepare(
-          'UPDATE tasks SET stopped_reason = ?, stopped_node_id = ?, updated_at = ? WHERE id = ?;',
-        )
-        .run(cleanReason, cleanNode, ts, task.id)
-      this.touchProjectInternal(task.projectId, ts)
-      const updated = this.requireTaskInternal(task.id)
-      emit({
-        type: 'task.stopped_offline',
-        projectId: updated.projectId,
-        taskId: updated.id,
-        specVersion: updated.specVersion,
-        payload: { nodeId: cleanNode, reason: cleanReason, stage: updated.stage },
-      })
-      return updated
-    })
+    return this.runTransaction((emit) => markStoppedOfflineTx(this.taskDeps, emit, taskId, nodeId, reason))
   }
-
   reassignStoppedTask(taskId: string, newNodeId: string): TaskRecord {
-    const cleanNode = assertNonEmptyString(newNodeId, 'newNodeId')
-    return this.runTransaction((emit) => {
-      const task = this.requireTaskInternal(taskId)
-      if (!task.stoppedReason) {
-        throw new BoardDomainError('CONFLICT', `Task "${taskId}" is not stopped offline`, 409)
-      }
-      const ts = this.nowFn()
-      if (task.stage === 'verifying') {
-        this.db
-          .prepare('UPDATE tasks SET stopped_reason = NULL, stopped_node_id = NULL, reviewer_node_id = ?, updated_at = ? WHERE id = ?;')
-          .run(cleanNode, ts, task.id)
-      } else {
-        this.db
-          .prepare('UPDATE tasks SET stopped_reason = NULL, stopped_node_id = NULL, assigned_node_id = ?, claimed_by_node_id = ?, updated_at = ? WHERE id = ?;')
-          .run(cleanNode, task.claimedByNodeId ? cleanNode : null, ts, task.id)
-      }
-      this.touchProjectInternal(task.projectId, ts)
-      const updated = this.requireTaskInternal(task.id)
-      emit({
-        type: 'task.reassigned',
-        projectId: updated.projectId,
-        taskId: updated.id,
-        specVersion: updated.specVersion,
-        payload: { previousNodeId: task.stoppedNodeId, newNodeId: cleanNode },
-      })
-      return updated
-    })
+    return this.runTransaction((emit) => reassignStoppedTaskTx(this.taskDeps, emit, taskId, newNodeId))
   }
-
   cancelTask(taskId: string, reason?: string): TaskRecord {
-    return this.runTransaction((emit) => {
-      const task = this.requireTaskInternal(taskId)
-      if (!isTaskActive(task.stage)) {
-        throw new BoardDomainError('CONFLICT', `Task "${taskId}" is already in "${task.stage}"`, 409)
-      }
-      const ts = this.nowFn()
-      this.db
-        .prepare(
-          `UPDATE tasks SET stage = 'cancelled', paused = 0, paused_at = NULL,
-           stopped_reason = NULL, stopped_node_id = NULL, claimed_by_node_id = NULL, updated_at = ? WHERE id = ?;`,
-        )
-        .run(ts, task.id)
-      this.db
-        .prepare(
-          `UPDATE task_runs SET status = 'failed', summary = COALESCE(summary, 'Task cancelled'), finished_at = ? WHERE task_id = ? AND status = 'running';`,
-        )
-        .run(ts, task.id)
-      this.touchProjectInternal(task.projectId, ts)
-      const updated = this.requireTaskInternal(task.id)
-      emit({
-        type: 'task.cancelled',
-        projectId: updated.projectId,
-        taskId: updated.id,
-        specVersion: updated.specVersion,
-        payload: { fromStage: task.stage, reason: reason ?? null },
-      })
-      return updated
-    })
+    return this.runTransaction((emit) => cancelTaskTx(this.taskDeps, emit, taskId, reason))
   }
-
-  // ── Runs, Messages, Previews, Outbox, Events (delegated to store-aux) ─────
 
   registerRun(input: RegisterRunInput): TaskRunRecord {
     return this.runTransaction((emit) => registerRunTx(this.auxDeps, emit, input))
   }
-
   completeRun(input: CompleteRunInput): CompleteRunResult {
     return this.runTransaction((emit) => completeRunTx(this.auxDeps, emit, input))
   }
-
+  getRun(runId: string): TaskRunRecord | null {
+    this.assertOpen()
+    const row = this.stmt('SELECT * FROM task_runs WHERE id = ?;').get(runId) as Record<string, unknown> | undefined
+    return row ? decodeRunRow(row) : null
+  }
   listRuns(taskId: string): TaskRunRecord[] {
     this.assertOpen()
-    const rows = this.db
-      .prepare('SELECT * FROM task_runs WHERE task_id = ? ORDER BY created_at ASC, id ASC;')
-      .all(taskId) as Record<string, unknown>[]
-    return rows.map(decodeRunRow)
+    return (this.stmt('SELECT * FROM task_runs WHERE task_id = ? ORDER BY created_at ASC, id ASC;').all(taskId) as Record<string, unknown>[]).map(decodeRunRow)
   }
-
   appendMessage(input: AppendMessageInput): TaskMessageRecord {
     return this.runTransaction((emit) => appendMessageTx(this.auxDeps, emit, input))
   }
-
   listMessages(taskId: string): TaskMessageRecord[] {
     this.assertOpen()
-    const rows = this.db
-      .prepare('SELECT * FROM task_messages WHERE task_id = ? ORDER BY created_at ASC, id ASC;')
-      .all(taskId) as Record<string, unknown>[]
-    return rows.map(decodeMessageRow)
+    return (this.stmt('SELECT * FROM task_messages WHERE task_id = ? ORDER BY created_at ASC, id ASC;').all(taskId) as Record<string, unknown>[]).map(decodeMessageRow)
   }
-
   registerPreview(input: {
     id?: string
     taskId: string
@@ -705,35 +390,21 @@ export class TaskBoardStore {
   }): PreviewRegistrationRecord {
     return this.runTransaction((emit) => registerPreviewTx(this.auxDeps, emit, input))
   }
-
   listPreviews(taskId?: string): PreviewRegistrationRecord[] {
     this.assertOpen()
     const rows = taskId
-      ? (this.db
-          .prepare('SELECT * FROM preview_registrations WHERE task_id = ? ORDER BY created_at DESC;')
-          .all(taskId) as Record<string, unknown>[])
-      : (this.db
-          .prepare('SELECT * FROM preview_registrations ORDER BY created_at DESC;')
-          .all() as Record<string, unknown>[])
+      ? (this.stmt('SELECT * FROM preview_registrations WHERE task_id = ? ORDER BY created_at DESC, id ASC;').all(taskId) as Record<string, unknown>[])
+      : (this.stmt('SELECT * FROM preview_registrations ORDER BY created_at DESC, id ASC;').all() as Record<string, unknown>[])
     return rows.map(decodePreviewRow)
   }
-
   listPendingOutbox(limit = 50): MemoryOutboxRecord[] {
     this.assertOpen()
-    const rows = this.db
-      .prepare("SELECT * FROM memory_outbox WHERE status = 'pending' ORDER BY id ASC LIMIT ?;")
-      .all(Math.max(1, Math.min(limit, 500))) as Record<string, unknown>[]
-    return rows.map(decodeOutboxRow)
+    return (this.stmt("SELECT * FROM memory_outbox WHERE status = 'pending' ORDER BY next_retry_at ASC, id ASC LIMIT ?;").all(Math.max(1, Math.min(limit, 500))) as Record<string, unknown>[]).map(decodeOutboxRow)
   }
-
   getLatestEventId(): number {
     this.assertOpen()
-    const row = this.db
-      .prepare('SELECT COALESCE(MAX(event_id), 0) AS max_id FROM board_events;')
-      .get() as Record<string, unknown> | undefined
-    return Number(row?.max_id ?? 0)
+    return this.getHealthMetrics().latestEventId
   }
-
   listEventsAfter(
     afterEventId: number,
     options: { limit?: number; projectId?: string; taskId?: string } = {},
@@ -745,14 +416,14 @@ export class TaskBoardStore {
   // ── Private lookups ────────────────────────────────────────────────────────
 
   private getNodeInternal(id: string): HarnessNodeRecord | null {
-    const row = this.db.prepare('SELECT * FROM harness_nodes WHERE id = ?;').get(id) as
+    const row = this.stmt('SELECT * FROM harness_nodes WHERE id = ?;').get(id) as
       | Record<string, unknown>
       | undefined
     return row ? decodeNodeRow(row) : null
   }
 
   private getProjectInternal(id: string): ProjectRecord | null {
-    const row = this.db.prepare('SELECT * FROM projects WHERE id = ?;').get(id) as
+    const row = this.stmt('SELECT * FROM projects WHERE id = ?;').get(id) as
       | Record<string, unknown>
       | undefined
     return row ? decodeProjectRow(row) : null
@@ -765,7 +436,7 @@ export class TaskBoardStore {
   }
 
   private getTaskInternal(id: string): TaskRecord | null {
-    const row = this.db.prepare('SELECT * FROM tasks WHERE id = ?;').get(id) as
+    const row = this.stmt('SELECT * FROM tasks WHERE id = ?;').get(id) as
       | Record<string, unknown>
       | undefined
     return row ? decodeTaskRow(row) : null
@@ -778,11 +449,11 @@ export class TaskBoardStore {
   }
 
   private touchProjectInternal(projectId: string, ts: number): void {
-    this.db.prepare('UPDATE projects SET updated_at = ? WHERE id = ?;').run(ts, projectId)
+    this.stmt('UPDATE projects SET updated_at = ? WHERE id = ?;').run(ts, projectId)
   }
 
   private touchTaskAndProjectInternal(taskId: string, projectId: string, ts: number): void {
-    this.db.prepare('UPDATE tasks SET updated_at = ? WHERE id = ?;').run(ts, taskId)
+    this.stmt('UPDATE tasks SET updated_at = ? WHERE id = ?;').run(ts, taskId)
     this.touchProjectInternal(projectId, ts)
   }
 }

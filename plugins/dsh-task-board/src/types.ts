@@ -19,10 +19,17 @@ export const NODE_CONN_STATES: readonly NodeConnState[] = [
   'unavailable',
 ] as const
 
+export type HarnessNodeKind = 'dsh_local' | 'external_agent'
+export const HARNESS_NODE_KINDS: readonly HarnessNodeKind[] = ['dsh_local', 'external_agent'] as const
+
+export function isHarnessNodeKind(value: unknown): value is HarnessNodeKind {
+  return typeof value === 'string' && (HARNESS_NODE_KINDS as readonly string[]).includes(value)
+}
+
 export interface HarnessNodeRecord {
   id: string
   displayName: string
-  kind: 'dsh_local' | 'external_agent'
+  kind: HarnessNodeKind
   connState: NodeConnState
   loadState: NodeLoadState
   declaredCapabilities: string[]
@@ -37,7 +44,7 @@ export interface HarnessNodeRecord {
 export interface UpsertNodeInput {
   id: string
   displayName: string
-  kind: 'dsh_local' | 'external_agent'
+  kind: HarnessNodeKind
   connState: NodeConnState
   loadState?: NodeLoadState
   declaredCapabilities?: string[]
@@ -145,6 +152,15 @@ export interface CreateTaskInput {
 }
 
 export type TaskMessageSenderKind = 'human' | 'ai' | 'system'
+export const TASK_MESSAGE_SENDER_KINDS: readonly TaskMessageSenderKind[] = [
+  'human',
+  'ai',
+  'system',
+] as const
+
+export function isTaskMessageSenderKind(value: unknown): value is TaskMessageSenderKind {
+  return typeof value === 'string' && (TASK_MESSAGE_SENDER_KINDS as readonly string[]).includes(value)
+}
 
 export interface TaskMessageRecord {
   id: string
@@ -300,9 +316,11 @@ export type BoardEventType =
   | 'preview.stopped'
   | 'preview.orphan_reclaimed'
   | 'task.testing_verdict'
+  | 'task.signoff_recorded'
   | 'task.preflight_checked'
   | 'task.finalized'
   | 'task.cleanup_pending'
+  | 'merge_queue.updated'
   | 'outbox.enqueued'
   | 'outbox.sent'
   | 'outbox.failed'
@@ -344,6 +362,17 @@ export type BoardErrorCode =
   | 'FORCE_PUSH_FORBIDDEN'
   | 'RUNNER_VALIDATION_FAILED'
   | 'TESTING_ISSUES_OPEN'
+  | 'SCHEMA_VERSION_UNSUPPORTED'
+  | 'DB_INTEGRITY_FAILED'
+  | 'DB_MIGRATION_FAILED'
+  | 'UNAUTHORIZED'
+  | 'FORBIDDEN_NON_OWNER'
+  | 'TOKEN_IN_QUERY_FORBIDDEN'
+  | 'ADMIT_UNAVAILABLE'
+  | 'PREVIEW_COMMAND_FORBIDDEN'
+  | 'GIT_INVALID_REF'
+  | 'SUBSTEP_CYCLE_DETECTED'
+  | 'EVIDENCE_INTEGRITY_FAILED'
 
 export type TaskSubstepMode = 'serial' | 'parallel'
 export type TaskSubstepKind = 'research' | 'write_code' | 'integrate'
@@ -357,6 +386,7 @@ export interface TaskSubstepRecord {
   mode: TaskSubstepMode
   kind: TaskSubstepKind
   allowedPaths: string[]
+  dependsOnSubstepIds?: string[]
   status: TaskSubstepStatus
   worktreePath: string | null
   branchName: string | null
@@ -375,6 +405,7 @@ export interface CreateSubstepInput {
   mode: TaskSubstepMode
   kind: TaskSubstepKind
   allowedPaths?: string[]
+  dependsOnSubstepIds?: string[]
   worktreePath?: string | null
   branchName?: string | null
   baseHeadSha?: string | null

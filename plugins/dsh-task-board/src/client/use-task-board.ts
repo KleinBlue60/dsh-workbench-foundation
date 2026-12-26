@@ -11,6 +11,7 @@ import {
   savePreferences,
   type TaskBoardApi,
 } from './api-client.js'
+import { createSseLeaderController } from './sse-leader.js'
 import type {
   BoardEventRecord,
   BoardEventType,
@@ -98,15 +99,27 @@ const BOARD_SSE_EVENT_TYPE_MAP: Record<BoardEventType, true> = {
   'preview.stopped': true,
   'preview.orphan_reclaimed': true,
   'task.testing_verdict': true,
+  'task.signoff_recorded': true,
   'task.preflight_checked': true,
   'task.finalized': true,
   'task.cleanup_pending': true,
+  'merge_queue.updated': true,
   'outbox.enqueued': true,
   'outbox.sent': true,
   'outbox.failed': true,
 }
 
 const BOARD_SSE_EVENT_TYPES = Object.keys(BOARD_SSE_EVENT_TYPE_MAP) as BoardEventType[]
+const SAVE_CACHE_DEBOUNCE_MS = 500
+const DETAIL_FETCH_DEBOUNCE_MS = 120
+
+function upsertById<T extends { id: string }>(list: T[], item: T, prepend = false): T[] {
+  const idx = list.findIndex((existing) => existing.id === item.id)
+  if (idx < 0) return prepend ? [item, ...list] : [...list, item]
+  const next = [...list]
+  next[idx] = item
+  return next
+}
 
 export function useTaskBoard(
   apiPrefix = '/api/task-board',
@@ -152,10 +165,21 @@ export function useTaskBoard(
   const toastTimerRef = useRef<number | null>(null)
   const animTimerRef = useRef<number | null>(null)
   const shakeTimerRef = useRef<number | null>(null)
+  const cacheSaveTimerRef = useRef<number | null>(null)
+  const pendingDetailTimersRef = useRef<Map<string, number>>(new Map())
+  const auxRefreshTimerRef = useRef<number | null>(null)
   const flushingQueueRef = useRef(false)
   const offlineQueueRef = useRef(offlineQueue)
   offlineQueueRef.current = offlineQueue
   latestEventIdRef.current = latestEventId
+
+  const advanceCursor = useCallback((eventId: number) => {
+    if (!Number.isFinite(eventId) || eventId <= 0) return
+    if (eventId > latestEventIdRef.current) {
+      latestEventIdRef.current = eventId
+    }
+    setLatestEventId((prev) => (eventId > prev ? eventId : prev))
+  }, [])
 
   const showToast = useCallback((text: string, tone: BoardToast['tone'] = 'info') => {
     setToast({ id: Date.now(), text, tone })
@@ -197,8 +221,12 @@ export function useTaskBoard(
     return map
   }, [projects])
 
+  // Debounce localStorage cache persistence (500ms) to prevent main-thread JSON serialization storms
   useEffect(() => {
-    saveBoardCache({
+    if (cacheSaveTimerRef.current !== null) {
+      window.clearTimeout(cacheSaveTimerRef.current)
+    }
+    const snapshot = {
       savedAt: Date.now(),
       latestEventId,
       nodes,
@@ -207,7 +235,11 @@ export function useTaskBoard(
       previews,
       messagesByTask,
       runsByTask,
-    })
+    }
+    cacheSaveTimerRef.current = window.setTimeout(() => {
+      cacheSaveTimerRef.current = null
+      saveBoardCache(snapshot)
+    }, SAVE_CACHE_DEBOUNCE_MS)
   }, [latestEventId, nodes, projects, tasks, previews, messagesByTask, runsByTask])
 
   useEffect(() => {
@@ -226,6 +258,12 @@ export function useTaskBoard(
       if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current)
       if (animTimerRef.current !== null) window.clearTimeout(animTimerRef.current)
       if (shakeTimerRef.current !== null) window.clearTimeout(shakeTimerRef.current)
+      if (cacheSaveTimerRef.current !== null) window.clearTimeout(cacheSaveTimerRef.current)
+      if (auxRefreshTimerRef.current !== null) window.clearTimeout(auxRefreshTimerRef.current)
+      for (const timer of pendingDetailTimersRef.current.values()) {
+        window.clearTimeout(timer)
+      }
+      pendingDetailTimersRef.current.clear()
     }
   }, [])
 
@@ -251,52 +289,13 @@ export function useTaskBoard(
     }
   }, [api])
 
-  const refreshAll = useCallback(async () => {
-    try {
-      const [hRes, nRes, pRes, tRes, pvRes, evRes] = await Promise.all([
-        api.health(),
-        api.listNodes(),
-        api.listProjects(),
-        api.listTasks(),
-        api.listPreviews(),
-        api.pollEvents(0).catch(() => null),
-      ])
-      setNodes(nRes.nodes)
-      setProjects(pRes.projects)
-      setTasks(tRes.tasks)
-      setPreviews(pvRes.previews)
-      if (evRes) {
-        const nextGates: Record<string, GateStatusSnapshot | undefined> = {}
-        for (const ev of evRes.events) {
-          if (ev.type === 'task.gate_evaluated' && ev.taskId) {
-            const p = ev.payload
-            nextGates[ev.taskId] = {
-              passed: Boolean(p.passed),
-              pathPolicyStatus:
-                p.pathPolicyStatus === 'blocked' || p.pathPolicyStatus === 'needs_human_ack'
-                  ? p.pathPolicyStatus
-                  : 'passed',
-              violationCount: typeof p.violationCount === 'number' ? p.violationCount : 0,
-              artifactHash: typeof p.artifactHash === 'string' ? p.artifactHash : null,
-              violations: Array.isArray(p.violations) ? p.violations.map(String) : [],
-              updatedAt: ev.createdAt,
-            }
-          } else if (ev.type === 'task.stage_changed' && ev.taskId && ev.payload.toStage === 'developing') {
-            nextGates[ev.taskId] = undefined
-          }
-        }
-        setGatesByTask((prev) => ({ ...prev, ...nextGates }))
-      }
-      setLatestEventId((prev) => Math.max(prev, hRes.latestEventId))
-      setConnectionState('connected')
-      setLoading(false)
-    } catch {
-      setConnectionState(
-        typeof navigator !== 'undefined' && navigator.onLine === false ? 'offline' : 'reconnecting',
-      )
-      setLoading(false)
-    }
-  }, [api])
+  const scheduleAuxRefresh = useCallback(() => {
+    if (auxRefreshTimerRef.current !== null) return
+    auxRefreshTimerRef.current = window.setTimeout(() => {
+      auxRefreshTimerRef.current = null
+      void refreshAux()
+    }, DETAIL_FETCH_DEBOUNCE_MS)
+  }, [refreshAux])
 
   const loadTaskDetail = useCallback(
     async (taskId: string) => {
@@ -305,7 +304,7 @@ export function useTaskBoard(
           api.getTaskDetail(taskId),
           api.listSubsteps(taskId).catch(() => ({ ok: true as const, substeps: [] })),
         ])
-        setTasks((prev) => prev.map((t) => (t.id === detail.task.id ? detail.task : t)))
+        setTasks((prev) => upsertById(prev, detail.task, true))
         setMessagesByTask((prev) => ({ ...prev, [taskId]: detail.messages }))
         setRunsByTask((prev) => ({ ...prev, [taskId]: detail.runs }))
         setSubstepsByTask((prev) => ({ ...prev, [taskId]: subRes.substeps }))
@@ -316,9 +315,22 @@ export function useTaskBoard(
     [api],
   )
 
+  const scheduleTaskDetailLoad = useCallback(
+    (taskId: string) => {
+      if (pendingDetailTimersRef.current.has(taskId)) return
+      const timer = window.setTimeout(() => {
+        pendingDetailTimersRef.current.delete(taskId)
+        void loadTaskDetail(taskId)
+      }, DETAIL_FETCH_DEBOUNCE_MS)
+      pendingDetailTimersRef.current.set(taskId, timer)
+    },
+    [loadTaskDetail],
+  )
+
   const applyEvent = useCallback(
     (ev: BoardEventRecord) => {
-      setLatestEventId((prev) => Math.max(prev, ev.eventId))
+      advanceCursor(ev.eventId)
+
       if (ev.type === 'task.gate_evaluated' && ev.taskId) {
         const p = ev.payload
         const passed = Boolean(p.passed)
@@ -339,6 +351,7 @@ export function useTaskBoard(
         if (!passed) triggerShake(ev.taskId)
         return
       }
+
       if (ev.type === 'task.message_added' && ev.taskId && ev.payload.message) {
         const incoming = ev.payload.message as TaskMessageRecord
         setMessagesByTask((prev) => {
@@ -348,42 +361,191 @@ export function useTaskBoard(
         })
         return
       }
+
       if (ev.type === 'node.upserted' && ev.payload.node) {
         const node = ev.payload.node as HarnessNodeRecord
-        setNodes((prev) => {
-          const idx = prev.findIndex((n) => n.id === node.id)
-          if (idx < 0) return [...prev, node]
-          const next = [...prev]
-          next[idx] = node
-          return next
-        })
+        setNodes((prev) => upsertById(prev, node))
         return
       }
-      if (ev.type === 'task.preflight_checked') return
-      if (ev.type === 'task.stopped_offline' && ev.taskId) triggerShake(ev.taskId)
+
+      if (
+        (ev.type === 'project.created' || ev.type === 'project.removed') &&
+        ev.payload.project
+      ) {
+        const project = ev.payload.project as ProjectRecord
+        setProjects((prev) => upsertById(prev, project, true))
+        if (ev.type === 'project.removed' && Array.isArray(ev.payload.cancelledTaskIds)) {
+          const cancelledSet = new Set((ev.payload.cancelledTaskIds as string[]).map(String))
+          if (cancelledSet.size > 0) {
+            setTasks((prev) =>
+              prev.map((t) =>
+                cancelledSet.has(t.id)
+                  ? { ...t, stage: 'cancelled', paused: false, pausedAt: null, claimedByNodeId: null }
+                  : t,
+              ),
+            )
+          }
+        }
+        return
+      }
+
+      if (ev.payload.task && typeof ev.payload.task === 'object') {
+        const taskSnap = ev.payload.task as TaskRecord
+        setTasks((prev) => upsertById(prev, taskSnap, true))
+        if (ev.type === 'task.stage_changed' && ev.payload.toStage === 'developing') {
+          setGatesByTask((prev) => ({ ...prev, [taskSnap.id]: undefined }))
+        }
+        if (ev.type === 'task.stopped_offline') triggerShake(taskSnap.id)
+        return
+      }
+
+      if (
+        (ev.type === 'task.run_registered' ||
+          ev.type === 'task.run_completed' ||
+          ev.type === 'task.run_rejected_stale_spec') &&
+        ev.taskId
+      ) {
+        if (ev.payload.run && typeof ev.payload.run === 'object') {
+          const runSnap = ev.payload.run as TaskRunRecord
+          setRunsByTask((prev) => ({
+            ...prev,
+            [ev.taskId as string]: upsertById(prev[ev.taskId as string] ?? [], runSnap),
+          }))
+        } else {
+          scheduleTaskDetailLoad(ev.taskId)
+        }
+        return
+      }
+
+      if (ev.type === 'task.substep_created' && ev.taskId && ev.payload.substep) {
+        const subSnap = ev.payload.substep as TaskSubstepRecord
+        setSubstepsByTask((prev) => ({
+          ...prev,
+          [ev.taskId as string]: upsertById(prev[ev.taskId as string] ?? [], subSnap),
+        }))
+        return
+      }
+
+      if (
+        (ev.type === 'task.substep_integrated' || ev.type === 'task.substep_stale') &&
+        ev.taskId
+      ) {
+        scheduleTaskDetailLoad(ev.taskId)
+        return
+      }
+
       if (
         ev.type === 'preview.registered' ||
         ev.type === 'preview.slept' ||
         ev.type === 'preview.stopped' ||
+        ev.type === 'preview.orphan_reclaimed'
+      ) {
+        if (ev.payload.preview && typeof ev.payload.preview === 'object') {
+          const pvSnap = ev.payload.preview as PreviewRegistrationDetail
+          setPreviews((prev) => upsertById(prev, pvSnap, true))
+        } else {
+          scheduleAuxRefresh()
+        }
+        return
+      }
+
+      if (
         ev.type === 'outbox.enqueued' ||
         ev.type === 'outbox.sent' ||
         ev.type === 'outbox.failed' ||
+        ev.type === 'task.cleanup_pending' ||
         ev.type === 'task.finalized'
       ) {
-        void refreshAux()
+        scheduleAuxRefresh()
+        if (ev.taskId && ev.type === 'task.finalized') {
+          scheduleTaskDetailLoad(ev.taskId)
+        }
+        return
       }
-      void refreshAll()
-      if (
-        ev.taskId &&
-        (ev.type === 'task.run_registered' ||
-          ev.type === 'task.run_completed' ||
-          ev.type === 'task.stage_changed')
-      ) {
-        void loadTaskDetail(ev.taskId)
+
+      if (ev.type === 'task.preflight_checked' || ev.type === 'merge_queue.updated') return
+      if (ev.type === 'task.stopped_offline' && ev.taskId) triggerShake(ev.taskId)
+
+      // Fallback ONLY when an unknown/legacy task event omitted its inline entity snapshot
+      if (ev.taskId) {
+        scheduleTaskDetailLoad(ev.taskId)
       }
     },
-    [loadTaskDetail, refreshAll, refreshAux, triggerShake],
+    [advanceCursor, scheduleAuxRefresh, scheduleTaskDetailLoad, triggerShake],
   )
+
+  const syncDelta = useCallback(async () => {
+    try {
+      let cursor = latestEventIdRef.current
+      for (let page = 0; page < 10; page += 1) {
+        const res = await api.pollEvents(cursor)
+        if (res.events.length === 0) break
+        for (const ev of res.events) {
+          applyEvent(ev)
+          if (ev.eventId > cursor) cursor = ev.eventId
+        }
+        if (res.events.length < 200) break
+      }
+    } catch {
+      // Non-fatal delta sync failure; SSE reconnect will catch up
+    }
+  }, [api, applyEvent])
+
+  const refreshAll = useCallback(async () => {
+    try {
+      const startCursor = latestEventIdRef.current
+      const [nRes, pRes, tRes, pvRes, evRes] = await Promise.all([
+        api.listNodes(),
+        api.listProjects(),
+        api.listTasks(),
+        api.listPreviews(),
+        api.pollEvents(startCursor).catch(() => null),
+      ])
+      setNodes(nRes.nodes)
+      setProjects(pRes.projects)
+      setTasks(tRes.tasks)
+      setPreviews(pvRes.previews)
+      if (evRes) {
+        const nextGates: Record<string, GateStatusSnapshot | undefined> = {}
+        let maxProcessedId = startCursor
+        for (const ev of evRes.events) {
+          if (ev.eventId > maxProcessedId) maxProcessedId = ev.eventId
+          if (ev.type === 'task.gate_evaluated' && ev.taskId) {
+            const p = ev.payload
+            nextGates[ev.taskId] = {
+              passed: Boolean(p.passed),
+              pathPolicyStatus:
+                p.pathPolicyStatus === 'blocked' || p.pathPolicyStatus === 'needs_human_ack'
+                  ? p.pathPolicyStatus
+                  : 'passed',
+              violationCount: typeof p.violationCount === 'number' ? p.violationCount : 0,
+              artifactHash: typeof p.artifactHash === 'string' ? p.artifactHash : null,
+              violations: Array.isArray(p.violations) ? p.violations.map(String) : [],
+              updatedAt: ev.createdAt,
+            }
+          } else if (
+            ev.type === 'task.stage_changed' &&
+            ev.taskId &&
+            ev.payload.toStage === 'developing'
+          ) {
+            nextGates[ev.taskId] = undefined
+          }
+        }
+        setGatesByTask((prev) => ({ ...prev, ...nextGates }))
+        // Strictly advance cursor ONLY from actually processed events (never jump via /health latestEventId!)
+        if (maxProcessedId > startCursor) {
+          advanceCursor(maxProcessedId)
+        }
+      }
+      setConnectionState('connected')
+      setLoading(false)
+    } catch {
+      setConnectionState(
+        typeof navigator !== 'undefined' && navigator.onLine === false ? 'offline' : 'reconnecting',
+      )
+      setLoading(false)
+    }
+  }, [advanceCursor, api])
 
   const flushOfflineQueue = useCallback(async () => {
     if (flushingQueueRef.current) return
@@ -422,95 +584,48 @@ export function useTaskBoard(
   }, [api, clientSessionId, showToast])
 
   useEffect(() => {
-    let closed = false
-    let source: EventSource | null = null
-    let retryTimer: number | null = null
-    let backoffMs = 1200
-
-    const connectSse = () => {
-      if (closed || typeof EventSource === 'undefined') return
-      if (retryTimer !== null) {
-        window.clearTimeout(retryTimer)
-        retryTimer = null
-      }
-      if (source) {
-        source.close()
-        source = null
-      }
-      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-        setConnectionState('offline')
-        return
-      }
-      const cursor = latestEventIdRef.current
-      source = new EventSource(
-        `${api.prefix}/events?afterEventId=${encodeURIComponent(String(cursor))}`,
-      )
-      source.onopen = () => {
-        backoffMs = 1200
-        setConnectionState('connected')
-        void api
-          .pollEvents(latestEventIdRef.current)
-          .then((res) => {
-            for (const ev of res.events) applyEvent(ev)
-          })
-          .catch(() => {})
+    let disposed = false
+    const leaderCtrl = createSseLeaderController({
+      apiPrefix: api.prefix,
+      eventTypes: BOARD_SSE_EVENT_TYPES,
+      getCursor: () => latestEventIdRef.current,
+      onEvent: (ev) => {
+        if (!disposed) applyEvent(ev)
+      },
+      onResyncRequired: () => {
+        if (!disposed) void refreshAll()
+      },
+      onStateChange: (state) => {
+        if (!disposed) setConnectionState(state)
+      },
+      onLeaderConnected: () => {
+        if (disposed) return
+        void syncDelta()
         void flushOfflineQueue()
-      }
-      const handleSseMessage = (e: Event) => {
-        try {
-          const ev = JSON.parse(String((e as MessageEvent).data)) as BoardEventRecord
-          if (ev && typeof ev.eventId === 'number') applyEvent(ev)
-        } catch {
-          // Ignore malformed heartbeat frames
-        }
-      }
-      source.onmessage = handleSseMessage
-      for (const evType of BOARD_SSE_EVENT_TYPES) {
-        source.addEventListener(evType, handleSseMessage)
-      }
-      source.onerror = () => {
-        source?.close()
-        source = null
-        if (closed) return
-        setConnectionState(
-          typeof navigator !== 'undefined' && navigator.onLine === false
-            ? 'offline'
-            : 'reconnecting',
-        )
-        const delay = backoffMs
-        backoffMs = Math.min(backoffMs * 1.8, 15000)
-        retryTimer = window.setTimeout(connectSse, delay)
-      }
-    }
+      },
+    })
 
     void refreshAll().then(() => {
-      if (!closed) connectSse()
+      if (!disposed) leaderCtrl.start()
       return refreshAux()
     })
 
     const onOnline = () => {
+      if (disposed) return
       setConnectionState('reconnecting')
-      void refreshAll().then(() => {
-        connectSse()
+      void syncDelta().then(() => {
+        leaderCtrl.reconnect()
         return flushOfflineQueue()
       })
     }
-    const onOffline = () => {
-      source?.close()
-      source = null
-      setConnectionState('offline')
-    }
     window.addEventListener('online', onOnline)
-    window.addEventListener('offline', onOffline)
 
     return () => {
-      closed = true
-      source?.close()
-      if (retryTimer !== null) window.clearTimeout(retryTimer)
+      disposed = true
+      leaderCtrl.stop()
       window.removeEventListener('online', onOnline)
-      window.removeEventListener('offline', onOffline)
     }
-  }, [api, applyEvent, flushOfflineQueue, refreshAll, refreshAux])
+  }, [api.prefix, applyEvent, flushOfflineQueue, refreshAll, refreshAux, syncDelta])
 
   const actions = useTaskBoardActions({
     api,

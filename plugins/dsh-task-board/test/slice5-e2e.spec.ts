@@ -212,7 +212,8 @@ describe('Slice 5 E2E: memd /local/capture, committed-branch gate & full HTTP cl
   it('runs the full HTTP control-plane + sandbox preview + preflight + memd outbox closed loop', async () => {
     const { repoDir } = initGitRepoWithAheadMain()
     const dshHome = makeTempDir('tb-s5-home-')
-    const docDir = makeTempDir('tb-s5-doc-')
+    const docDir = join(dshHome, 'task-board', 'preview-docs', 's5')
+    mkdirSync(docDir, { recursive: true })
     writeFileSync(join(docDir, 'report.html'), '<h1>Slice 5 Report</h1>', 'utf8')
 
     const capturedPayloads: Array<Record<string, unknown>> = []

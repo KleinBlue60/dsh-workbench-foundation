@@ -1,8 +1,12 @@
 import { createHash } from 'node:crypto'
 import { existsSync, lstatSync, readdirSync, readFileSync } from 'node:fs'
 import { isAbsolute, join, relative, resolve } from 'node:path'
-import { normalizeRepoRelPath, runGit } from './project-binder.js'
-import { assertInsideRoot, collectWorktreeChangedPaths } from './worktree-manager.js'
+import { assertValidGitRef, normalizeRepoRelPath, runGit } from './project-binder.js'
+import {
+  assertInsideRoot,
+  assertWorktreeAllowedPaths,
+  collectWorktreeChangedPaths,
+} from './worktree-manager.js'
 import {
   BoardDomainError,
   type BlindReviewPacket,
@@ -15,8 +19,23 @@ import {
   type TestBaselineResult,
 } from './types.js'
 
+const MAX_HASH_FILE_BYTES = 16 * 1024 * 1024
+const MAX_ANTICHEAT_SCAN_BYTES = 1 * 1024 * 1024
+
 const HARD_BLOCK_PATTERNS: ReadonlyArray<{ test: (p: string) => boolean; reason: string }> = [
   { test: (p) => p === '.git' || p.startsWith('.git/'), reason: 'Git internal metadata is forbidden' },
+  {
+    test: (p) => p === '.githooks' || p.startsWith('.githooks/'),
+    reason: 'Git hooks are protected verification infrastructure',
+  },
+  {
+    test: (p) => p === '.devflow/config.json',
+    reason: 'Architecture boundary config (.devflow/config.json) is protected',
+  },
+  {
+    test: (p) => p === 'tests/contracts' || p.startsWith('tests/contracts/'),
+    reason: 'Frozen contract test suite (tests/contracts/) is immutable to AI edits',
+  },
   {
     test: (p) =>
       p.startsWith('archive/') ||
@@ -31,6 +50,14 @@ const HARD_BLOCK_PATTERNS: ReadonlyArray<{ test: (p: string) => boolean; reason:
   {
     test: (p) => /(?:^|\/)tsconfig[^/]*\.json$/i.test(p),
     reason: 'TypeScript compiler config is protected verification infrastructure',
+  },
+  {
+    test: (p) => p === 'scripts' || p.startsWith('scripts/'),
+    reason: 'Root verification & delivery scripts (scripts/**) are protected',
+  },
+  {
+    test: (p) => p === 'scripts/build.mjs' || p.endsWith('/scripts/build.mjs'),
+    reason: 'Plugin/package build script (**/scripts/build.mjs) is protected',
   },
   {
     test: (p) => p === 'scripts/check-arch.mjs' || p.endsWith('/scripts/check-arch.mjs'),
@@ -171,6 +198,68 @@ const ANTI_CHEAT_ADDED_LINE_RULES: ReadonlyArray<{ re: RegExp; label: string }> 
   { re: /--no-verify\b/, label: 'added_no_verify_flag' },
 ]
 
+export function scanAntiCheatAddedLines(addedDiffText: string): string[] {
+  const violations: string[] = []
+  if (!addedDiffText) return violations
+  const lines = addedDiffText.split(/\r?\n/)
+  for (const line of lines) {
+    if (!line.startsWith('+') || line.startsWith('+++ ')) continue
+    const content = line.slice(1)
+    for (const rule of ANTI_CHEAT_ADDED_LINE_RULES) {
+      if (rule.re.test(content)) {
+        violations.push(`${rule.label}: "${content.trim().slice(0, 120)}"`)
+      }
+    }
+  }
+  return violations
+}
+
+export function scanUntrackedFilesAntiCheat(worktreePath: string): string[] {
+  const absWt = resolve(worktreePath)
+  const untrackedRes = runGit(absWt, ['ls-files', '--others', '--exclude-standard', '-z'])
+  if (!untrackedRes.ok || !untrackedRes.stdout) return []
+
+  const violations: string[] = []
+  const files = untrackedRes.stdout
+    .split('\0')
+    .map(normalizeRepoRelPath)
+    .filter(Boolean)
+    .sort()
+
+  for (const rel of files) {
+    let full: string
+    try {
+      full = assertInsideRoot(join(absWt, rel), absWt, 'untrackedFile')
+    } catch {
+      continue
+    }
+    if (!existsSync(full)) continue
+    let st
+    try {
+      st = lstatSync(full)
+    } catch {
+      continue
+    }
+    if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_ANTICHEAT_SCAN_BYTES) continue
+    let buf: Buffer
+    try {
+      buf = readFileSync(full)
+    } catch {
+      continue
+    }
+    if (buf.includes(0)) continue
+    const lines = buf.toString('utf8').split(/\r?\n/)
+    for (const content of lines) {
+      for (const rule of ANTI_CHEAT_ADDED_LINE_RULES) {
+        if (rule.re.test(content)) {
+          violations.push(`${rule.label} (${rel}): "${content.trim().slice(0, 120)}"`)
+        }
+      }
+    }
+  }
+  return violations
+}
+
 /**
  * Gate 1 anti-cheat check:
  * Requires `passed >= baseline.passed && skipped <= baseline.skipped && failed === 0`
@@ -198,16 +287,7 @@ export function evaluateTestBaseline(
   }
 
   if (addedDiffText) {
-    const lines = addedDiffText.split(/\r?\n/)
-    for (const line of lines) {
-      if (!line.startsWith('+') || line.startsWith('+++ ')) continue
-      const content = line.slice(1)
-      for (const rule of ANTI_CHEAT_ADDED_LINE_RULES) {
-        if (rule.re.test(content)) {
-          violations.push(`${rule.label}: "${content.trim().slice(0, 120)}"`)
-        }
-      }
-    }
+    violations.push(...scanAntiCheatAddedLines(addedDiffText))
   }
 
   return {
@@ -313,11 +393,18 @@ function hashFileOrDir(
   if (st.isSymbolicLink()) {
     throw new BoardDomainError(
       'WORKTREE_BOUNDARY_VIOLATION',
-      `Artifact path must not traverse symlink/junction: "${absTarget}"`,
+      'Artifact path must not traverse symlink/junction',
       403,
     )
   }
   if (st.isFile()) {
+    if (st.size > MAX_HASH_FILE_BYTES) {
+      throw new BoardDomainError(
+        'GATE_VIOLATION',
+        `Artifact file exceeds ${MAX_HASH_FILE_BYTES} byte hash limit`,
+        413,
+      )
+    }
     const rel = normalizeRepoRelPath(relative(worktreeRoot, absTarget))
     const bytes = readFileSync(absTarget)
     hasher.update(`FILE:${rel}:${bytes.byteLength}\n`)
@@ -334,15 +421,78 @@ function hashFileOrDir(
 }
 
 /**
+ * Computes a deterministic SHA-256 fingerprint over frozen verification contracts in `repoRoot`:
+ * `tests/contracts/`, `scripts/check-arch.mjs`, `.devflow/config.json`, and `.githooks/`.
+ */
+export function computeFrozenContractsHash(repoRoot: string): {
+  rootSha256: string
+  files: Array<{ path: string; sha256: string }>
+} {
+  const absRoot = resolve(repoRoot)
+  const targets = ['tests/contracts', 'scripts/check-arch.mjs', '.devflow/config.json', '.githooks']
+  const files: Array<{ path: string; sha256: string }> = []
+
+  const walk = (absTarget: string): void => {
+    if (!existsSync(absTarget)) return
+    let st
+    try {
+      st = lstatSync(absTarget)
+    } catch {
+      return
+    }
+    if (st.isSymbolicLink()) return
+    if (st.isFile()) {
+      if (st.size > MAX_HASH_FILE_BYTES) return
+      const rel = normalizeRepoRelPath(relative(absRoot, absTarget))
+      const sha256 = createHash('sha256').update(readFileSync(absTarget)).digest('hex')
+      files.push({ path: rel, sha256 })
+      return
+    }
+    if (st.isDirectory()) {
+      const entries = readdirSync(absTarget).sort((a, b) => a.localeCompare(b))
+      for (const name of entries) {
+        walk(join(absTarget, name))
+      }
+    }
+  }
+
+  for (const relTarget of targets) {
+    walk(join(absRoot, relTarget))
+  }
+  files.sort((a, b) => a.path.localeCompare(b.path))
+  const rootHasher = createHash('sha256')
+  for (const f of files) {
+    rootHasher.update(`${f.path}:${f.sha256}\n`)
+  }
+  return { rootSha256: rootHasher.digest('hex'), files }
+}
+
+/**
  * Computes deterministic artifact hash covering:
- * `git diff HEAD --binary` + sorted untracked non-ignored files + explicit `artifactPaths`.
+ * `git diff HEAD --binary` + sorted untracked non-ignored files + explicit `artifactPaths`,
+ * optionally binding `targetBaseRef` (`main` HEAD SHA) to guarantee `Tested === Merged`.
  */
 export function computeWorktreeArtifactHash(
   worktreePath: string,
   artifactPaths: readonly string[] = [],
+  options: { targetBaseRef?: string; baseHeadSha?: string } = {},
 ): string {
   const absWt = resolve(worktreePath)
   const hasher = createHash('sha256')
+
+  if (options.baseHeadSha?.trim()) {
+    hasher.update('TARGET_BASE_SHA\n')
+    hasher.update(options.baseHeadSha.trim(), 'utf8')
+    hasher.update('\n')
+  } else if (options.targetBaseRef?.trim()) {
+    const safeTarget = assertValidGitRef(options.targetBaseRef, 'targetBaseRef')
+    const baseRes = runGit(absWt, ['rev-parse', safeTarget])
+    if (baseRes.ok && baseRes.stdout.trim()) {
+      hasher.update('TARGET_BASE_SHA\n')
+      hasher.update(baseRes.stdout.trim(), 'utf8')
+      hasher.update('\n')
+    }
+  }
 
   const headRes = runGit(absWt, ['rev-parse', 'HEAD'])
   if (headRes.ok && headRes.stdout.trim()) {
@@ -404,7 +554,9 @@ export function computeWorktreeArtifactHash(
 export interface MechanicalGateEvaluationInput {
   worktreePath?: string
   baseRef?: string
+  targetBaseRef?: string
   changedPaths?: string[]
+  allowedPaths?: string[]
   artifactPaths?: string[]
   baseline?: TestBaselineCounts
   currentTests?: TestBaselineCounts
@@ -416,6 +568,7 @@ export interface MechanicalGateEvaluationResult {
   passed: boolean
   pathPolicy: PathPolicyResult
   testBaseline: TestBaselineResult | null
+  antiCheatViolations: string[]
   artifactHash: string | null
   changedPaths: string[]
   violations: string[]
@@ -430,17 +583,31 @@ export function runMechanicalGate(
     ...(input.packageJsonComparisons ?? {}),
   }
   let artifactHash: string | null = null
+  const untrackedAntiCheat: string[] = []
+  const allowedPathViolations: string[] = []
 
   if (input.worktreePath) {
     const absWt = resolve(input.worktreePath)
-    const baseRef = input.baseRef?.trim() || undefined
+    const baseRef = input.baseRef?.trim() ? assertValidGitRef(input.baseRef, 'baseRef') : undefined
     if (!input.changedPaths) {
       changedPaths = collectWorktreeChangedPaths(absWt, baseRef)
     }
+    if (input.allowedPaths && input.allowedPaths.length > 0) {
+      try {
+        assertWorktreeAllowedPaths(absWt, input.allowedPaths, baseRef)
+      } catch (err) {
+        if (err instanceof BoardDomainError && err.code === 'WORKTREE_BOUNDARY_VIOLATION') {
+          allowedPathViolations.push(err.message)
+        } else {
+          throw err
+        }
+      }
+    }
     if (addedDiffText === undefined) {
-      const diffRes = runGit(absWt, baseRef ? ['diff', baseRef] : ['diff', 'HEAD'])
+      const diffRes = runGit(absWt, baseRef ? ['diff', baseRef, '--'] : ['diff', 'HEAD', '--'])
       addedDiffText = diffRes.ok ? diffRes.stdout : ''
     }
+    untrackedAntiCheat.push(...scanUntrackedFilesAntiCheat(absWt))
     for (const rel of changedPaths) {
       if ((rel === 'package.json' || rel.endsWith('/package.json')) && !pkgComparisons[rel]) {
         const refForBase = baseRef ?? 'HEAD'
@@ -453,27 +620,49 @@ export function runMechanicalGate(
         }
       }
     }
-    artifactHash = computeWorktreeArtifactHash(absWt, input.artifactPaths)
+    artifactHash = computeWorktreeArtifactHash(absWt, input.artifactPaths, {
+      targetBaseRef: input.targetBaseRef,
+    })
   }
 
   const pathPolicy = evaluatePathPolicy(changedPaths, {
     packageJsonComparisons: pkgComparisons,
   })
+  // CRITICAL: Decouple anti-cheat diff & untracked-file scanning from baseline/currentTests
+  const diffAntiCheat = addedDiffText ? scanAntiCheatAddedLines(addedDiffText) : []
+  const antiCheatViolations = [...diffAntiCheat, ...untrackedAntiCheat]
+
   const testBaseline =
     input.baseline && input.currentTests
       ? evaluateTestBaseline(input.baseline, input.currentTests, addedDiffText)
       : null
 
-  const violations: string[] = [
-    ...pathPolicy.hardBlocked.map((f) => `hard_blocked:${f.path} (${f.reason})`),
-    ...(testBaseline?.violations ?? []),
-  ]
-  const passed = pathPolicy.status === 'passed' && (testBaseline === null || testBaseline.passed)
+  const seenViolations = new Set<string>()
+  const violations: string[] = []
+  const pushUnique = (v: string) => {
+    if (!seenViolations.has(v)) {
+      seenViolations.add(v)
+      violations.push(v)
+    }
+  }
+  for (const f of pathPolicy.hardBlocked) {
+    pushUnique(`hard_blocked:${f.path} (${f.reason})`)
+  }
+  for (const v of allowedPathViolations) pushUnique(v)
+  for (const v of testBaseline?.violations ?? []) pushUnique(v)
+  for (const v of antiCheatViolations) pushUnique(v)
+
+  const passed =
+    pathPolicy.status === 'passed' &&
+    allowedPathViolations.length === 0 &&
+    antiCheatViolations.length === 0 &&
+    (testBaseline === null || testBaseline.passed)
 
   return {
     passed,
     pathPolicy,
     testBaseline,
+    antiCheatViolations,
     artifactHash,
     changedPaths,
     violations,
@@ -504,7 +693,9 @@ export function buildBlindReviewPacket(input: {
     artifactHash: input.gateResult.artifactHash,
     mechanicalGateSummary: {
       pathPolicyStatus: input.gateResult.pathPolicy.status,
-      testBaselinePassed: input.gateResult.testBaseline?.passed ?? true,
+      testBaselinePassed:
+        (input.gateResult.testBaseline?.passed ?? true) &&
+        input.gateResult.antiCheatViolations.length === 0,
       changedPaths: [...input.gateResult.changedPaths],
       violations: [...input.gateResult.violations],
     },

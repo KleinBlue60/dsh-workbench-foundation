@@ -2,11 +2,13 @@ import { existsSync, lstatSync, mkdirSync, readdirSync, rmdirSync, unlinkSync } 
 import { homedir } from 'node:os'
 import { isAbsolute, join, relative, resolve } from 'node:path'
 import {
+  assertValidGitRef,
   countDirtyEntries,
   matchesAllowedPattern,
   normalizeRepoRelPath,
   parsePorcelainZ,
   readGitHeadSha,
+  resolveCanonicalPath,
   runGit,
 } from './project-binder.js'
 import { BoardDomainError } from './types.js'
@@ -48,32 +50,51 @@ export function sanitizePathSegment(raw: string, label: string): string {
   return safe
 }
 
+function normCmp(p: string): string {
+  return process.platform === 'win32' ? p.toLowerCase() : p
+}
+
 export function assertInsideRoot(targetPath: string, rootPath: string, label: string): string {
-  const absRoot = resolve(rootPath)
-  const absTarget = resolve(targetPath)
-  const rel = relative(absRoot, absTarget)
+  const absRoot = resolveCanonicalPath(rootPath)
+  const absTarget = resolveCanonicalPath(targetPath)
+  const rel = relative(normCmp(absRoot), normCmp(absTarget))
   if (!rel || rel === '.' || rel.startsWith('..') || isAbsolute(rel)) {
     throw new BoardDomainError(
       'WORKTREE_BOUNDARY_VIOLATION',
-      `${label} "${absTarget}" escapes allowed root "${absRoot}"`,
+      `${label} escapes allowed root boundary`,
       403,
-      { targetPath: absTarget, rootPath: absRoot },
+      { label },
+    )
+  }
+  return absTarget
+}
+
+export function assertInsideOrEqualRoot(targetPath: string, rootPath: string, label: string): string {
+  const absRoot = resolveCanonicalPath(rootPath)
+  const absTarget = resolveCanonicalPath(targetPath)
+  if (normCmp(absRoot) === normCmp(absTarget)) return absTarget
+  const rel = relative(normCmp(absRoot), normCmp(absTarget))
+  if (!rel || rel.startsWith('..') || isAbsolute(rel)) {
+    throw new BoardDomainError(
+      'WORKTREE_BOUNDARY_VIOLATION',
+      `${label} escapes allowed root boundary`,
+      403,
+      { label },
     )
   }
   return absTarget
 }
 
 export function assertOutsideRepo(targetPath: string, repoRoot: string): void {
-  const absRepo = resolve(repoRoot)
-  const absTarget = resolve(targetPath)
-  const rel = relative(absRepo, absTarget)
+  const absRepo = resolveCanonicalPath(repoRoot)
+  const absTarget = resolveCanonicalPath(targetPath)
+  const rel = relative(normCmp(absRepo), normCmp(absTarget))
   const isInsideOrEqual = !rel || rel === '.' || (!rel.startsWith('..') && !isAbsolute(rel))
   if (isInsideOrEqual) {
     throw new BoardDomainError(
       'WORKTREE_BOUNDARY_VIOLATION',
-      `Worktree path "${absTarget}" must reside outside repository "${absRepo}"`,
+      `Worktree path must reside outside repository`,
       403,
-      { worktreePath: absTarget, repoRoot: absRepo },
     )
   }
 }
@@ -173,7 +194,8 @@ export function createTaskWorktree(input: {
   const parentDir = resolve(worktreePath, '..')
   mkdirSync(parentDir, { recursive: true })
 
-  const baseRef = input.baseRef?.trim() || 'HEAD'
+  const baseRef = input.baseRef?.trim() ? assertValidGitRef(input.baseRef, 'baseRef') : 'HEAD'
+  assertValidGitRef(branchName, 'branchName')
   const addRes = runGit(repoRoot, ['worktree', 'add', '-b', branchName, worktreePath, baseRef])
   if (!addRes.ok) {
     throw new BoardDomainError(
@@ -233,7 +255,8 @@ export function collectWorktreeChangedPaths(worktreePath: string, baseRef?: stri
     if (entry.origPath) found.add(entry.origPath)
   }
   if (baseRef?.trim()) {
-    const diffRes = runGit(absWt, ['diff', '--name-only', '-z', `${baseRef.trim()}...HEAD`])
+    const safeRef = assertValidGitRef(baseRef, 'baseRef')
+    const diffRes = runGit(absWt, ['diff', '--name-only', '-z', `${safeRef}...HEAD`, '--'])
     if (diffRes.ok && diffRes.stdout) {
       for (const p of diffRes.stdout.split('\0')) {
         const norm = normalizeRepoRelPath(p)

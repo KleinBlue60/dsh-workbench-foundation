@@ -1,8 +1,11 @@
+import http from 'node:http'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import {
+  AGENT_TOKEN_HEADER,
   createAgentToken,
   createLocalAgentMiddleware,
+  isLoopbackHostname,
   removeRuntimeInfoIfOwned,
   writeRuntimeInfo,
 } from './agent-bridge-auth.js'
@@ -19,8 +22,11 @@ import {
 } from './dsh-session-orchestrator.js'
 import {
   admitControlRequest,
+  admitOwnerRequest,
   createTaskBoardHttpHandler,
+  isOwnerPeer,
   normalizeApiPrefix,
+  safeDecodeParam,
   type DshConnectionLike,
   type DshWebServerLike,
 } from './http-routes.js'
@@ -48,6 +54,7 @@ export interface TaskBoardPluginConfig {
   reclaimOnStart?: boolean
   enableAutoOrchestrator?: boolean
   orchestratorTurnTimeoutMs?: number
+  allowedWorkspaceRoots?: string[]
 }
 
 export interface DshLoggerLike {
@@ -140,11 +147,13 @@ export function apply(ctx: DshCordisContext, config: TaskBoardPluginConfig = {})
     previewManager.start()
     if (config.reclaimOnStart !== false) {
       void previewManager.reclaimOrphanPreviews().catch(() => {})
-      try {
-        reclaimPendingCleanups(store, { dshHome: config.dshHome })
-      } catch {
-        // Non-fatal on startup
-      }
+      setImmediate(() => {
+        try {
+          reclaimPendingCleanups(store, { dshHome: config.dshHome })
+        } catch {
+          // Non-fatal on startup
+        }
+      })
     }
   }
 
@@ -279,6 +288,9 @@ export function apply(ctx: DshCordisContext, config: TaskBoardPluginConfig = {})
     if (!webServer) return
     const agentToken = createAgentToken()
     const resolvedDshHome = (config.dshHome ?? process.env.DSH_HOME ?? join(homedir(), '.dsh')).trim()
+    const rawHost = typeof webServer.host === 'string' ? webServer.host.trim() : ''
+    const isLanHost = Boolean(rawHost) && !isLoopbackHostname(rawHost)
+
     const sandboxMiddleware = createPreviewSandboxMiddleware({
       previewManager,
       apiPrefix,
@@ -290,20 +302,57 @@ export function apply(ctx: DshCordisContext, config: TaskBoardPluginConfig = {})
       outboxWorker,
       previewManager,
       dshHome: config.dshHome,
+      allowedWorkspaceRoots: config.allowedWorkspaceRoots,
       connection: subCtx.connection,
       apiPrefix,
       agentToken,
+      allowAgentToken: !isLanHost,
       getOrchestrator: () => activeOrchestrator,
     })
+    const localAgentHandler = isLanHost
+      ? createTaskBoardHttpHandler({
+          store,
+          bus,
+          harnessPool,
+          outboxWorker,
+          previewManager,
+          dshHome: config.dshHome,
+          allowedWorkspaceRoots: config.allowedWorkspaceRoots,
+          connection: subCtx.connection,
+          apiPrefix,
+          agentToken,
+          allowAgentToken: true,
+          getOrchestrator: () => activeOrchestrator,
+        })
+      : handler
     const localAgentMiddleware = createLocalAgentMiddleware({
       apiPrefix,
       expectedToken: agentToken,
-      handler,
+      handler: localAgentHandler,
     })
+
     const disposeSandbox =
       typeof subCtx.on === 'function'
         ? subCtx.on('webserver/request', async (req, res, next) => {
             await sandboxMiddleware(req, res, async () => {
+              if (isLanHost) {
+                if (req.headers[AGENT_TOKEN_HEADER] !== undefined) {
+                  res.writeHead(403, {
+                    'Content-Type': 'application/json; charset=utf-8',
+                    'Cache-Control': 'no-store',
+                  })
+                  res.end(
+                    JSON.stringify({
+                      ok: false,
+                      code: 'FORBIDDEN_NON_OWNER',
+                      error: 'Local agent token is rejected on non-loopback listener',
+                    }),
+                  )
+                  return
+                }
+                await next()
+                return
+              }
               await localAgentMiddleware(req, res, next)
             })
           })
@@ -311,43 +360,99 @@ export function apply(ctx: DshCordisContext, config: TaskBoardPluginConfig = {})
     const disposeRoute = webServer.register({
       kind: 'prefix',
       path: apiPrefix,
-      handler,
+      auth: 'required',
+      handler: (req, res, peer) => handler(req, res, peer),
     })
 
     let runtimeFilePath: string | null = null
     let portAttempts = 0
     let portTimer: ReturnType<typeof setTimeout> | null = null
-    const publishRuntimeInfo = () => {
-      const port = webServer.port
-      if (typeof port === 'number' && port > 0) {
-        try {
-          runtimeFilePath = writeRuntimeInfo({
-            version: 1,
-            pid: process.pid,
-            host: typeof webServer.host === 'string' && webServer.host ? webServer.host : '127.0.0.1',
-            port,
-            apiPrefix,
-            agentToken,
-            dshHome: resolvedDshHome,
-            startedAt: Date.now(),
-          })
-        } catch (err) {
-          loggerObj?.warn?.('dsh-task-board: failed to write runtime.json:', err)
-        }
-        return
-      }
-      portAttempts += 1
-      if (portAttempts <= 20) {
-        portTimer = setTimeout(publishRuntimeInfo, 200)
-        portTimer.unref?.()
+    let localAgentServer: http.Server | null = null
+
+    const writeRuntimeForLoopback = (port: number) => {
+      try {
+        runtimeFilePath = writeRuntimeInfo({
+          version: 1,
+          pid: process.pid,
+          host: '127.0.0.1',
+          port,
+          apiPrefix,
+          agentToken,
+          dshHome: resolvedDshHome,
+          startedAt: Date.now(),
+        })
+      } catch (err) {
+        loggerObj?.warn?.('dsh-task-board: failed to write runtime.json:', err)
       }
     }
-    publishRuntimeInfo()
+
+    if (isLanHost) {
+      localAgentServer = http.createServer((req, res) => {
+        const hostHeader = typeof req.headers.host === 'string' ? req.headers.host.trim() : ''
+        if (!/^127\.0\.0\.1:\d+$/.test(hostHeader)) {
+          res.writeHead(403, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': 'no-store',
+          })
+          res.end(
+            JSON.stringify({
+              ok: false,
+              code: 'FORBIDDEN_NON_OWNER',
+              error: 'Invalid Host header on local agent loopback listener',
+            }),
+          )
+          return
+        }
+        void localAgentMiddleware(req, res, () => {
+          res.writeHead(403, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': 'no-store',
+          })
+          res.end(
+            JSON.stringify({
+              ok: false,
+              code: 'FORBIDDEN_NON_OWNER',
+              error: 'Local agent loopback listener requires valid agent token',
+            }),
+          )
+        })
+      })
+      localAgentServer.listen(0, '127.0.0.1', () => {
+        const addr = localAgentServer?.address()
+        if (addr && typeof addr === 'object' && addr.port > 0) {
+          writeRuntimeForLoopback(addr.port)
+        }
+      })
+      localAgentServer.unref?.()
+    } else {
+      const publishRuntimeInfo = () => {
+        const port = webServer.port
+        if (typeof port === 'number' && port > 0) {
+          writeRuntimeForLoopback(port)
+          return
+        }
+        portAttempts += 1
+        if (portAttempts <= 20) {
+          portTimer = setTimeout(publishRuntimeInfo, 200)
+          portTimer.unref?.()
+        }
+      }
+      publishRuntimeInfo()
+    }
 
     subCtx.effect?.(() => () => {
       if (portTimer) {
         clearTimeout(portTimer)
         portTimer = null
+      }
+      if (localAgentServer) {
+        try {
+          localAgentServer.close()
+          localAgentServer.closeAllConnections?.()
+        } catch {
+          // Best-effort shutdown
+        }
+        localAgentServer = null
       }
       if (runtimeFilePath) {
         removeRuntimeInfoIfOwned(runtimeFilePath, process.pid, agentToken)
@@ -359,11 +464,21 @@ export function apply(ctx: DshCordisContext, config: TaskBoardPluginConfig = {})
   })
 }
 
-export { admitControlRequest, createTaskBoardHttpHandler, normalizeApiPrefix }
+export {
+  admitControlRequest,
+  admitOwnerRequest,
+  createTaskBoardHttpHandler,
+  isOwnerPeer,
+  normalizeApiPrefix,
+  safeDecodeParam,
+}
 export {
   AGENT_TOKEN_HEADER,
+  assertLoopbackUrl,
   createAgentToken,
   createLocalAgentMiddleware,
+  isAgentTokenRouteAllowed,
+  isLoopbackHostname,
   isSameMachineRequest,
   readRuntimeInfo,
   removeRuntimeInfoIfOwned,
@@ -381,6 +496,7 @@ export {
 } from './harness-pool.js'
 export {
   buildBlindReviewPacket,
+  computeFrozenContractsHash,
   computeWorktreeArtifactHash,
   evaluateCircuitBreaker,
   evaluatePathPolicy,
@@ -388,6 +504,8 @@ export {
   hashFailureFingerprint,
   normalizeFailureFingerprint,
   runMechanicalGate,
+  scanAntiCheatAddedLines,
+  scanUntrackedFilesAntiCheat,
   type CircuitBreakerState,
   type EvaluatePathPolicyOptions,
   type MechanicalGateEvaluationInput,
@@ -408,6 +526,7 @@ export {
 export {
   allowedPathsOverlap,
   assertSubstepAllowedForProject,
+  assertValidGitRef,
   bindProjectDirectory,
   captureDirectorySnapshot,
   countDirtyEntries,
@@ -417,7 +536,9 @@ export {
   parsePorcelainZ,
   probeProjectDirectory,
   readGitHeadSha,
+  resolveCanonicalPath,
   runGit,
+  runGitAsync,
   type DirectorySnapshot,
   type DirectorySnapshotDiff,
 } from './project-binder.js'
@@ -438,6 +559,7 @@ export {
   type OrchestratorStatus,
 } from './dsh-session-orchestrator.js'
 export {
+  addSubstepDependency,
   createSubstep,
   deleteTaskWorktreeRecord,
   enqueueFinalArchive,
@@ -453,6 +575,7 @@ export {
 } from './store-slice2.js'
 export {
   TASK_BRANCH_PREFIX,
+  assertInsideOrEqualRoot,
   assertInsideRoot,
   assertOutsideRepo,
   assertWorktreeAllowedPaths,
@@ -469,13 +592,20 @@ export {
   type CreatedWorktreeResult,
   type RemoveWorktreeResult,
 } from './worktree-manager.js'
-export { resolveDefaultDbPath, CURRENT_SCHEMA_VERSION } from './schema.js'
+export {
+  CURRENT_SCHEMA_VERSION,
+  applyOwnerOnlyAcl,
+  resolveDefaultDbPath,
+  resolveWindowsUserSid,
+} from './schema.js'
 export {
   assertCanPause,
   assertCanResume,
   assertDistinctReviewSession,
   assertLegalStageTransition,
   assertSpecVersionFence,
+  assertSubstepWriteAllowed,
+  assertSubstepsJoinBarrier,
   canTransitionStage,
   detectPauseIntent,
   isTaskActive,
@@ -510,6 +640,7 @@ export {
   resolvePreviewHomesRoot,
   resolveSafeStaticFile,
   validateAndBuildCliArgv,
+  validateCliPreviewCommand,
   type SafeStaticFileResult,
 } from './preview-deliverables.js'
 export {
@@ -535,11 +666,35 @@ export {
   listPendingCleanups,
   normalizeRepoLockKey,
   reclaimPendingCleanups,
+  rehearseShadowMerge,
   releaseRepoMergeLock,
   resolveArchivesRoot,
   runPreflightChecks,
   submitTestingVerdict,
   type FinalizeTaskInput,
+  type RehearseShadowMergeInput,
   type RunPreflightInput,
+  type ShadowMergeCommandSpec,
 } from './preflight-merge.js'
+export {
+  cancelMergeQueueItem,
+  claimNextMerge,
+  completeMergeQueueItem,
+  drainMergeQueue,
+  enqueueMerge,
+  failMergeQueueItem,
+  listMergeQueue,
+  type DrainMergeQueueResult,
+  type EnqueueMergeInput,
+} from './merge-queue.js'
+export {
+  generateEvidenceBundle,
+  listDeliverySignoffs,
+  readEvidenceBundle,
+  recordDeliverySignoff,
+  resolveEvidenceRoot,
+  resolveTaskEvidenceDir,
+  verifyEvidenceBundle,
+  type GenerateEvidenceBundleInput,
+} from './evidence-bundle.js'
 export * from './types.js'

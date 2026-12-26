@@ -673,6 +673,387 @@ function createTaskBoardApi(apiPrefix = DEFAULT_PREFIX) {
   };
 }
 
+// src/client/sse-leader.ts
+function resolveDefaultEnv() {
+  const nav = typeof navigator !== "undefined" ? navigator : void 0;
+  const hasWebLocks = typeof nav?.locks?.request === "function";
+  return {
+    hasWebLocks,
+    requestLock: (name2, options, callback) => {
+      if (!nav?.locks?.request) return Promise.resolve();
+      return nav.locks.request(name2, options, callback);
+    },
+    createBroadcastChannel: (name2) => {
+      if (typeof BroadcastChannel === "undefined") return null;
+      try {
+        return new BroadcastChannel(name2);
+      } catch {
+        return null;
+      }
+    },
+    createEventSource: (url) => new EventSource(url),
+    isOnline: () => typeof navigator !== "undefined" ? navigator.onLine !== false : true,
+    isDocumentHidden: () => typeof document !== "undefined" ? Boolean(document.hidden) : false,
+    addWindowListener: (type, handler) => {
+      if (typeof window !== "undefined") window.addEventListener(type, handler);
+    },
+    removeWindowListener: (type, handler) => {
+      if (typeof window !== "undefined") window.removeEventListener(type, handler);
+    },
+    addDocumentListener: (type, handler) => {
+      if (typeof document !== "undefined") document.addEventListener(type, handler);
+    },
+    removeDocumentListener: (type, handler) => {
+      if (typeof document !== "undefined") document.removeEventListener(type, handler);
+    },
+    now: () => Date.now(),
+    random: () => Math.random(),
+    tabId: `tab_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`
+  };
+}
+function createSseLeaderController(options) {
+  const defaults = resolveDefaultEnv();
+  const env = {
+    ...defaults,
+    ...options.env ?? {}
+  };
+  const heartbeatIntervalMs = Math.max(200, options.heartbeatIntervalMs ?? 3e3);
+  const leaseTimeoutMs = Math.max(heartbeatIntervalMs * 2, options.leaseTimeoutMs ?? 7e3);
+  const channelName = `dsh-task-board-sse-v1:${options.apiPrefix}`;
+  const lockName = `dsh-task-board-sse-leader:${options.apiPrefix}`;
+  const tabId = env.tabId;
+  let channel = env.createBroadcastChannel(channelName);
+  const mode = channel ? env.hasWebLocks ? "web_locks" : "broadcast_lease" : "direct_fallback";
+  let started = false;
+  let stopped = false;
+  let leader = false;
+  let source = null;
+  let retryTimer = null;
+  let hbTimer = null;
+  let electionTimer = null;
+  let backoffMs = 1200;
+  let lockAbort = null;
+  let releaseLockHold = null;
+  let lastLeaderHbAt = 0;
+  const clearTimers = () => {
+    if (retryTimer !== null) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+    if (hbTimer !== null) {
+      clearInterval(hbTimer);
+      hbTimer = null;
+    }
+    if (electionTimer !== null) {
+      clearTimeout(electionTimer);
+      electionTimer = null;
+    }
+  };
+  const closeSource = () => {
+    if (retryTimer !== null) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+    if (source) {
+      try {
+        source.close();
+      } catch {
+      }
+      source = null;
+    }
+  };
+  const broadcast = (msg) => {
+    if (!channel || stopped) return;
+    try {
+      channel.postMessage(msg);
+    } catch {
+    }
+  };
+  const emitState = (state) => {
+    options.onStateChange(state);
+    if (leader) {
+      broadcast({ type: "sse-state", fromTabId: tabId, state });
+    }
+  };
+  const openSseAsLeader = () => {
+    if (stopped || !leader) return;
+    if (mode === "direct_fallback" && env.isDocumentHidden()) {
+      closeSource();
+      return;
+    }
+    closeSource();
+    if (!env.isOnline()) {
+      emitState("offline");
+      return;
+    }
+    const cursor = options.getCursor();
+    const url = `${options.apiPrefix}/events?afterEventId=${encodeURIComponent(String(cursor))}`;
+    let es;
+    try {
+      es = env.createEventSource(url);
+    } catch {
+      emitState("reconnecting");
+      return;
+    }
+    source = es;
+    es.onopen = () => {
+      if (stopped || source !== es) return;
+      backoffMs = 1200;
+      emitState("connected");
+      options.onLeaderConnected?.();
+    };
+    const onMsg = (e) => {
+      if (stopped || source !== es) return;
+      try {
+        const parsed = JSON.parse(String(e.data));
+        if (parsed && typeof parsed.eventId === "number") {
+          options.onEvent(parsed);
+          broadcast({ type: "sse-event", fromTabId: tabId, event: parsed });
+        }
+      } catch {
+      }
+    };
+    es.onmessage = onMsg;
+    for (const evType of options.eventTypes) {
+      es.addEventListener(evType, onMsg);
+    }
+    es.addEventListener("resync_required", () => {
+      if (stopped || source !== es) return;
+      options.onResyncRequired();
+      broadcast({ type: "sse-resync", fromTabId: tabId });
+    });
+    es.onerror = () => {
+      if (source !== es) return;
+      closeSource();
+      if (stopped || !leader) return;
+      emitState(env.isOnline() ? "reconnecting" : "offline");
+      const delay = backoffMs;
+      backoffMs = Math.min(Math.round(backoffMs * 1.8), 15e3);
+      retryTimer = setTimeout(() => {
+        retryTimer = null;
+        if (!stopped && leader) openSseAsLeader();
+      }, delay);
+    };
+  };
+  const scheduleLeaseElection = (delayMs) => {
+    if (stopped || mode !== "broadcast_lease") return;
+    if (electionTimer !== null) clearTimeout(electionTimer);
+    electionTimer = setTimeout(() => {
+      electionTimer = null;
+      if (stopped || leader || mode !== "broadcast_lease") return;
+      const elapsed = env.now() - lastLeaderHbAt;
+      if (lastLeaderHbAt === 0 || elapsed >= leaseTimeoutMs) {
+        becomeBroadcastLeader();
+      } else {
+        scheduleLeaseElection(Math.max(50, leaseTimeoutMs - elapsed + Math.floor(env.random() * 400)));
+      }
+    }, delayMs);
+  };
+  const resignBroadcastLeader = () => {
+    if (!leader) return;
+    leader = false;
+    if (hbTimer !== null) {
+      clearInterval(hbTimer);
+      hbTimer = null;
+    }
+    closeSource();
+    broadcast({ type: "leader-resign", tabId });
+  };
+  const becomeBroadcastLeader = () => {
+    if (stopped || leader) return;
+    leader = true;
+    lastLeaderHbAt = env.now();
+    broadcast({ type: "leader-hb", tabId, ts: lastLeaderHbAt });
+    if (hbTimer !== null) clearInterval(hbTimer);
+    hbTimer = setInterval(() => {
+      if (stopped || !leader) return;
+      const nowTs = env.now();
+      lastLeaderHbAt = nowTs;
+      broadcast({ type: "leader-hb", tabId, ts: nowTs });
+    }, heartbeatIntervalMs);
+    openSseAsLeader();
+  };
+  const releaseWebLockLeadership = () => {
+    if (lockAbort) {
+      try {
+        lockAbort.abort();
+      } catch {
+      }
+      lockAbort = null;
+    }
+    if (releaseLockHold) {
+      const done = releaseLockHold;
+      releaseLockHold = null;
+      done();
+    }
+    leader = false;
+    closeSource();
+  };
+  const acquireWebLock = () => {
+    if (stopped || mode !== "web_locks") return;
+    const ac = new AbortController();
+    lockAbort = ac;
+    void env.requestLock(lockName, { signal: ac.signal }, () => {
+      if (stopped || ac.signal.aborted) return Promise.resolve();
+      leader = true;
+      openSseAsLeader();
+      return new Promise((resolveHold) => {
+        releaseLockHold = resolveHold;
+        ac.signal.addEventListener(
+          "abort",
+          () => {
+            leader = false;
+            closeSource();
+            if (releaseLockHold === resolveHold) releaseLockHold = null;
+            resolveHold();
+          },
+          { once: true }
+        );
+      });
+    }).catch(() => {
+    });
+  };
+  const handleChannelMessage = (ev) => {
+    if (stopped) return;
+    const msg = ev.data;
+    if (!msg || typeof msg !== "object" || typeof msg.type !== "string") return;
+    if (msg.type === "sse-event" && msg.fromTabId !== tabId && msg.event) {
+      options.onEvent(msg.event);
+      return;
+    }
+    if (msg.type === "sse-resync" && msg.fromTabId !== tabId) {
+      options.onResyncRequired();
+      return;
+    }
+    if (msg.type === "sse-state" && msg.fromTabId !== tabId && msg.state) {
+      if (!leader) options.onStateChange(msg.state);
+      return;
+    }
+    if (mode !== "broadcast_lease") return;
+    if (msg.type === "leader-query" && msg.tabId !== tabId) {
+      if (leader) {
+        const nowTs = env.now();
+        lastLeaderHbAt = nowTs;
+        broadcast({ type: "leader-hb", tabId, ts: nowTs });
+      }
+      return;
+    }
+    if (msg.type === "leader-hb" && typeof msg.tabId === "string" && msg.tabId !== tabId) {
+      lastLeaderHbAt = env.now();
+      if (leader && msg.tabId < tabId) {
+        leader = false;
+        if (hbTimer !== null) {
+          clearInterval(hbTimer);
+          hbTimer = null;
+        }
+        closeSource();
+      }
+      if (!leader) {
+        scheduleLeaseElection(leaseTimeoutMs + Math.floor(env.random() * 600));
+      }
+      return;
+    }
+    if (msg.type === "leader-resign" && msg.tabId !== tabId && !leader) {
+      lastLeaderHbAt = 0;
+      scheduleLeaseElection(Math.floor(env.random() * 40));
+    }
+  };
+  const onPageHideOrFreeze = () => {
+    if (mode === "web_locks") {
+      releaseWebLockLeadership();
+    } else if (mode === "broadcast_lease") {
+      resignBroadcastLeader();
+    } else {
+      closeSource();
+    }
+  };
+  const onVisibilityChange = () => {
+    if (stopped) return;
+    if (mode === "direct_fallback") {
+      if (env.isDocumentHidden()) closeSource();
+      else openSseAsLeader();
+    } else if (mode === "web_locks" && !env.isDocumentHidden() && !leader && !lockAbort) {
+      acquireWebLock();
+    }
+  };
+  const onOnline = () => {
+    if (stopped) return;
+    if (leader) {
+      emitState("reconnecting");
+      openSseAsLeader();
+    }
+  };
+  const onOffline = () => {
+    if (stopped) return;
+    closeSource();
+    emitState("offline");
+  };
+  return {
+    mode,
+    tabId,
+    isLeader: () => leader,
+    start() {
+      if (started || stopped) return;
+      started = true;
+      if (channel) {
+        channel.onmessage = handleChannelMessage;
+      }
+      env.addWindowListener("pagehide", onPageHideOrFreeze);
+      env.addWindowListener("beforeunload", onPageHideOrFreeze);
+      env.addDocumentListener("freeze", onPageHideOrFreeze);
+      env.addDocumentListener("visibilitychange", onVisibilityChange);
+      env.addWindowListener("online", onOnline);
+      env.addWindowListener("offline", onOffline);
+      if (mode === "web_locks") {
+        acquireWebLock();
+      } else if (mode === "broadcast_lease") {
+        const initialJitter = Math.min(500, Math.max(80, Math.floor(heartbeatIntervalMs / 6)));
+        scheduleLeaseElection(initialJitter + Math.floor(env.random() * 200));
+        broadcast({ type: "leader-query", tabId });
+      } else {
+        leader = true;
+        if (!env.isDocumentHidden()) {
+          openSseAsLeader();
+        }
+      }
+    },
+    reconnect() {
+      if (stopped) return;
+      if (leader) {
+        backoffMs = 1200;
+        openSseAsLeader();
+      }
+    },
+    stop() {
+      if (stopped) return;
+      stopped = true;
+      env.removeWindowListener("pagehide", onPageHideOrFreeze);
+      env.removeWindowListener("beforeunload", onPageHideOrFreeze);
+      env.removeDocumentListener("freeze", onPageHideOrFreeze);
+      env.removeDocumentListener("visibilitychange", onVisibilityChange);
+      env.removeWindowListener("online", onOnline);
+      env.removeWindowListener("offline", onOffline);
+      if (mode === "web_locks") {
+        releaseWebLockLeadership();
+      } else if (mode === "broadcast_lease") {
+        resignBroadcastLeader();
+      } else {
+        leader = false;
+        closeSource();
+      }
+      clearTimers();
+      if (channel) {
+        channel.onmessage = null;
+        try {
+          channel.close();
+        } catch {
+        }
+        channel = null;
+      }
+    }
+  };
+}
+
 // src/client/use-task-board-actions.ts
 var import_react2 = require("react");
 function useTaskBoardActions(d) {
@@ -1157,14 +1538,25 @@ var BOARD_SSE_EVENT_TYPE_MAP = {
   "preview.stopped": true,
   "preview.orphan_reclaimed": true,
   "task.testing_verdict": true,
+  "task.signoff_recorded": true,
   "task.preflight_checked": true,
   "task.finalized": true,
   "task.cleanup_pending": true,
+  "merge_queue.updated": true,
   "outbox.enqueued": true,
   "outbox.sent": true,
   "outbox.failed": true
 };
 var BOARD_SSE_EVENT_TYPES = Object.keys(BOARD_SSE_EVENT_TYPE_MAP);
+var SAVE_CACHE_DEBOUNCE_MS = 500;
+var DETAIL_FETCH_DEBOUNCE_MS = 120;
+function upsertById(list, item, prepend = false) {
+  const idx = list.findIndex((existing) => existing.id === item.id);
+  if (idx < 0) return prepend ? [item, ...list] : [...list, item];
+  const next = [...list];
+  next[idx] = item;
+  return next;
+}
 function useTaskBoard(apiPrefix = "/api/task-board", onJumpToDshSession) {
   const api = (0, import_react3.useMemo)(() => createTaskBoardApi(apiPrefix), [apiPrefix]);
   const clientSessionId = (0, import_react3.useMemo)(() => getOrCreateClientSessionId(), []);
@@ -1202,10 +1594,20 @@ function useTaskBoard(apiPrefix = "/api/task-board", onJumpToDshSession) {
   const toastTimerRef = (0, import_react3.useRef)(null);
   const animTimerRef = (0, import_react3.useRef)(null);
   const shakeTimerRef = (0, import_react3.useRef)(null);
+  const cacheSaveTimerRef = (0, import_react3.useRef)(null);
+  const pendingDetailTimersRef = (0, import_react3.useRef)(/* @__PURE__ */ new Map());
+  const auxRefreshTimerRef = (0, import_react3.useRef)(null);
   const flushingQueueRef = (0, import_react3.useRef)(false);
   const offlineQueueRef = (0, import_react3.useRef)(offlineQueue);
   offlineQueueRef.current = offlineQueue;
   latestEventIdRef.current = latestEventId;
+  const advanceCursor = (0, import_react3.useCallback)((eventId) => {
+    if (!Number.isFinite(eventId) || eventId <= 0) return;
+    if (eventId > latestEventIdRef.current) {
+      latestEventIdRef.current = eventId;
+    }
+    setLatestEventId((prev) => eventId > prev ? eventId : prev);
+  }, []);
   const showToast = (0, import_react3.useCallback)((text, tone = "info") => {
     setToast({ id: Date.now(), text, tone });
     if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
@@ -1240,7 +1642,10 @@ function useTaskBoard(apiPrefix = "/api/task-board", onJumpToDshSession) {
     return map;
   }, [projects]);
   (0, import_react3.useEffect)(() => {
-    saveBoardCache({
+    if (cacheSaveTimerRef.current !== null) {
+      window.clearTimeout(cacheSaveTimerRef.current);
+    }
+    const snapshot = {
       savedAt: Date.now(),
       latestEventId,
       nodes,
@@ -1249,7 +1654,11 @@ function useTaskBoard(apiPrefix = "/api/task-board", onJumpToDshSession) {
       previews,
       messagesByTask,
       runsByTask
-    });
+    };
+    cacheSaveTimerRef.current = window.setTimeout(() => {
+      cacheSaveTimerRef.current = null;
+      saveBoardCache(snapshot);
+    }, SAVE_CACHE_DEBOUNCE_MS);
   }, [latestEventId, nodes, projects, tasks, previews, messagesByTask, runsByTask]);
   (0, import_react3.useEffect)(() => {
     saveOfflineQueue(offlineQueue);
@@ -1265,6 +1674,12 @@ function useTaskBoard(apiPrefix = "/api/task-board", onJumpToDshSession) {
       if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
       if (animTimerRef.current !== null) window.clearTimeout(animTimerRef.current);
       if (shakeTimerRef.current !== null) window.clearTimeout(shakeTimerRef.current);
+      if (cacheSaveTimerRef.current !== null) window.clearTimeout(cacheSaveTimerRef.current);
+      if (auxRefreshTimerRef.current !== null) window.clearTimeout(auxRefreshTimerRef.current);
+      for (const timer of pendingDetailTimersRef.current.values()) {
+        window.clearTimeout(timer);
+      }
+      pendingDetailTimersRef.current.clear();
     };
   }, []);
   const reportError = (0, import_react3.useCallback)(
@@ -1286,49 +1701,13 @@ function useTaskBoard(apiPrefix = "/api/task-board", onJumpToDshSession) {
     } catch {
     }
   }, [api]);
-  const refreshAll = (0, import_react3.useCallback)(async () => {
-    try {
-      const [hRes, nRes, pRes, tRes, pvRes, evRes] = await Promise.all([
-        api.health(),
-        api.listNodes(),
-        api.listProjects(),
-        api.listTasks(),
-        api.listPreviews(),
-        api.pollEvents(0).catch(() => null)
-      ]);
-      setNodes(nRes.nodes);
-      setProjects(pRes.projects);
-      setTasks(tRes.tasks);
-      setPreviews(pvRes.previews);
-      if (evRes) {
-        const nextGates = {};
-        for (const ev of evRes.events) {
-          if (ev.type === "task.gate_evaluated" && ev.taskId) {
-            const p = ev.payload;
-            nextGates[ev.taskId] = {
-              passed: Boolean(p.passed),
-              pathPolicyStatus: p.pathPolicyStatus === "blocked" || p.pathPolicyStatus === "needs_human_ack" ? p.pathPolicyStatus : "passed",
-              violationCount: typeof p.violationCount === "number" ? p.violationCount : 0,
-              artifactHash: typeof p.artifactHash === "string" ? p.artifactHash : null,
-              violations: Array.isArray(p.violations) ? p.violations.map(String) : [],
-              updatedAt: ev.createdAt
-            };
-          } else if (ev.type === "task.stage_changed" && ev.taskId && ev.payload.toStage === "developing") {
-            nextGates[ev.taskId] = void 0;
-          }
-        }
-        setGatesByTask((prev) => ({ ...prev, ...nextGates }));
-      }
-      setLatestEventId((prev) => Math.max(prev, hRes.latestEventId));
-      setConnectionState("connected");
-      setLoading(false);
-    } catch {
-      setConnectionState(
-        typeof navigator !== "undefined" && navigator.onLine === false ? "offline" : "reconnecting"
-      );
-      setLoading(false);
-    }
-  }, [api]);
+  const scheduleAuxRefresh = (0, import_react3.useCallback)(() => {
+    if (auxRefreshTimerRef.current !== null) return;
+    auxRefreshTimerRef.current = window.setTimeout(() => {
+      auxRefreshTimerRef.current = null;
+      void refreshAux();
+    }, DETAIL_FETCH_DEBOUNCE_MS);
+  }, [refreshAux]);
   const loadTaskDetail = (0, import_react3.useCallback)(
     async (taskId) => {
       try {
@@ -1336,7 +1715,7 @@ function useTaskBoard(apiPrefix = "/api/task-board", onJumpToDshSession) {
           api.getTaskDetail(taskId),
           api.listSubsteps(taskId).catch(() => ({ ok: true, substeps: [] }))
         ]);
-        setTasks((prev) => prev.map((t) => t.id === detail.task.id ? detail.task : t));
+        setTasks((prev) => upsertById(prev, detail.task, true));
         setMessagesByTask((prev) => ({ ...prev, [taskId]: detail.messages }));
         setRunsByTask((prev) => ({ ...prev, [taskId]: detail.runs }));
         setSubstepsByTask((prev) => ({ ...prev, [taskId]: subRes.substeps }));
@@ -1345,9 +1724,20 @@ function useTaskBoard(apiPrefix = "/api/task-board", onJumpToDshSession) {
     },
     [api]
   );
+  const scheduleTaskDetailLoad = (0, import_react3.useCallback)(
+    (taskId) => {
+      if (pendingDetailTimersRef.current.has(taskId)) return;
+      const timer = window.setTimeout(() => {
+        pendingDetailTimersRef.current.delete(taskId);
+        void loadTaskDetail(taskId);
+      }, DETAIL_FETCH_DEBOUNCE_MS);
+      pendingDetailTimersRef.current.set(taskId, timer);
+    },
+    [loadTaskDetail]
+  );
   const applyEvent = (0, import_react3.useCallback)(
     (ev) => {
-      setLatestEventId((prev) => Math.max(prev, ev.eventId));
+      advanceCursor(ev.eventId);
       if (ev.type === "task.gate_evaluated" && ev.taskId) {
         const p = ev.payload;
         const passed = Boolean(p.passed);
@@ -1376,27 +1766,143 @@ function useTaskBoard(apiPrefix = "/api/task-board", onJumpToDshSession) {
       }
       if (ev.type === "node.upserted" && ev.payload.node) {
         const node = ev.payload.node;
-        setNodes((prev) => {
-          const idx = prev.findIndex((n) => n.id === node.id);
-          if (idx < 0) return [...prev, node];
-          const next = [...prev];
-          next[idx] = node;
-          return next;
-        });
+        setNodes((prev) => upsertById(prev, node));
         return;
       }
-      if (ev.type === "task.preflight_checked") return;
-      if (ev.type === "task.stopped_offline" && ev.taskId) triggerShake(ev.taskId);
-      if (ev.type === "preview.registered" || ev.type === "preview.slept" || ev.type === "preview.stopped" || ev.type === "outbox.enqueued" || ev.type === "outbox.sent" || ev.type === "outbox.failed" || ev.type === "task.finalized") {
-        void refreshAux();
+      if ((ev.type === "project.created" || ev.type === "project.removed") && ev.payload.project) {
+        const project = ev.payload.project;
+        setProjects((prev) => upsertById(prev, project, true));
+        if (ev.type === "project.removed" && Array.isArray(ev.payload.cancelledTaskIds)) {
+          const cancelledSet = new Set(ev.payload.cancelledTaskIds.map(String));
+          if (cancelledSet.size > 0) {
+            setTasks(
+              (prev) => prev.map(
+                (t) => cancelledSet.has(t.id) ? { ...t, stage: "cancelled", paused: false, pausedAt: null, claimedByNodeId: null } : t
+              )
+            );
+          }
+        }
+        return;
       }
-      void refreshAll();
-      if (ev.taskId && (ev.type === "task.run_registered" || ev.type === "task.run_completed" || ev.type === "task.stage_changed")) {
-        void loadTaskDetail(ev.taskId);
+      if (ev.payload.task && typeof ev.payload.task === "object") {
+        const taskSnap = ev.payload.task;
+        setTasks((prev) => upsertById(prev, taskSnap, true));
+        if (ev.type === "task.stage_changed" && ev.payload.toStage === "developing") {
+          setGatesByTask((prev) => ({ ...prev, [taskSnap.id]: void 0 }));
+        }
+        if (ev.type === "task.stopped_offline") triggerShake(taskSnap.id);
+        return;
+      }
+      if ((ev.type === "task.run_registered" || ev.type === "task.run_completed" || ev.type === "task.run_rejected_stale_spec") && ev.taskId) {
+        if (ev.payload.run && typeof ev.payload.run === "object") {
+          const runSnap = ev.payload.run;
+          setRunsByTask((prev) => ({
+            ...prev,
+            [ev.taskId]: upsertById(prev[ev.taskId] ?? [], runSnap)
+          }));
+        } else {
+          scheduleTaskDetailLoad(ev.taskId);
+        }
+        return;
+      }
+      if (ev.type === "task.substep_created" && ev.taskId && ev.payload.substep) {
+        const subSnap = ev.payload.substep;
+        setSubstepsByTask((prev) => ({
+          ...prev,
+          [ev.taskId]: upsertById(prev[ev.taskId] ?? [], subSnap)
+        }));
+        return;
+      }
+      if ((ev.type === "task.substep_integrated" || ev.type === "task.substep_stale") && ev.taskId) {
+        scheduleTaskDetailLoad(ev.taskId);
+        return;
+      }
+      if (ev.type === "preview.registered" || ev.type === "preview.slept" || ev.type === "preview.stopped" || ev.type === "preview.orphan_reclaimed") {
+        if (ev.payload.preview && typeof ev.payload.preview === "object") {
+          const pvSnap = ev.payload.preview;
+          setPreviews((prev) => upsertById(prev, pvSnap, true));
+        } else {
+          scheduleAuxRefresh();
+        }
+        return;
+      }
+      if (ev.type === "outbox.enqueued" || ev.type === "outbox.sent" || ev.type === "outbox.failed" || ev.type === "task.cleanup_pending" || ev.type === "task.finalized") {
+        scheduleAuxRefresh();
+        if (ev.taskId && ev.type === "task.finalized") {
+          scheduleTaskDetailLoad(ev.taskId);
+        }
+        return;
+      }
+      if (ev.type === "task.preflight_checked" || ev.type === "merge_queue.updated") return;
+      if (ev.type === "task.stopped_offline" && ev.taskId) triggerShake(ev.taskId);
+      if (ev.taskId) {
+        scheduleTaskDetailLoad(ev.taskId);
       }
     },
-    [loadTaskDetail, refreshAll, refreshAux, triggerShake]
+    [advanceCursor, scheduleAuxRefresh, scheduleTaskDetailLoad, triggerShake]
   );
+  const syncDelta = (0, import_react3.useCallback)(async () => {
+    try {
+      let cursor = latestEventIdRef.current;
+      for (let page = 0; page < 10; page += 1) {
+        const res = await api.pollEvents(cursor);
+        if (res.events.length === 0) break;
+        for (const ev of res.events) {
+          applyEvent(ev);
+          if (ev.eventId > cursor) cursor = ev.eventId;
+        }
+        if (res.events.length < 200) break;
+      }
+    } catch {
+    }
+  }, [api, applyEvent]);
+  const refreshAll = (0, import_react3.useCallback)(async () => {
+    try {
+      const startCursor = latestEventIdRef.current;
+      const [nRes, pRes, tRes, pvRes, evRes] = await Promise.all([
+        api.listNodes(),
+        api.listProjects(),
+        api.listTasks(),
+        api.listPreviews(),
+        api.pollEvents(startCursor).catch(() => null)
+      ]);
+      setNodes(nRes.nodes);
+      setProjects(pRes.projects);
+      setTasks(tRes.tasks);
+      setPreviews(pvRes.previews);
+      if (evRes) {
+        const nextGates = {};
+        let maxProcessedId = startCursor;
+        for (const ev of evRes.events) {
+          if (ev.eventId > maxProcessedId) maxProcessedId = ev.eventId;
+          if (ev.type === "task.gate_evaluated" && ev.taskId) {
+            const p = ev.payload;
+            nextGates[ev.taskId] = {
+              passed: Boolean(p.passed),
+              pathPolicyStatus: p.pathPolicyStatus === "blocked" || p.pathPolicyStatus === "needs_human_ack" ? p.pathPolicyStatus : "passed",
+              violationCount: typeof p.violationCount === "number" ? p.violationCount : 0,
+              artifactHash: typeof p.artifactHash === "string" ? p.artifactHash : null,
+              violations: Array.isArray(p.violations) ? p.violations.map(String) : [],
+              updatedAt: ev.createdAt
+            };
+          } else if (ev.type === "task.stage_changed" && ev.taskId && ev.payload.toStage === "developing") {
+            nextGates[ev.taskId] = void 0;
+          }
+        }
+        setGatesByTask((prev) => ({ ...prev, ...nextGates }));
+        if (maxProcessedId > startCursor) {
+          advanceCursor(maxProcessedId);
+        }
+      }
+      setConnectionState("connected");
+      setLoading(false);
+    } catch {
+      setConnectionState(
+        typeof navigator !== "undefined" && navigator.onLine === false ? "offline" : "reconnecting"
+      );
+      setLoading(false);
+    }
+  }, [advanceCursor, api]);
   const flushOfflineQueue = (0, import_react3.useCallback)(async () => {
     if (flushingQueueRef.current) return;
     const items = offlineQueueRef.current;
@@ -1433,86 +1939,45 @@ function useTaskBoard(apiPrefix = "/api/task-board", onJumpToDshSession) {
     }
   }, [api, clientSessionId, showToast]);
   (0, import_react3.useEffect)(() => {
-    let closed = false;
-    let source = null;
-    let retryTimer = null;
-    let backoffMs = 1200;
-    const connectSse = () => {
-      if (closed || typeof EventSource === "undefined") return;
-      if (retryTimer !== null) {
-        window.clearTimeout(retryTimer);
-        retryTimer = null;
-      }
-      if (source) {
-        source.close();
-        source = null;
-      }
-      if (typeof navigator !== "undefined" && navigator.onLine === false) {
-        setConnectionState("offline");
-        return;
-      }
-      const cursor = latestEventIdRef.current;
-      source = new EventSource(
-        `${api.prefix}/events?afterEventId=${encodeURIComponent(String(cursor))}`
-      );
-      source.onopen = () => {
-        backoffMs = 1200;
-        setConnectionState("connected");
-        void api.pollEvents(latestEventIdRef.current).then((res) => {
-          for (const ev of res.events) applyEvent(ev);
-        }).catch(() => {
-        });
+    let disposed = false;
+    const leaderCtrl = createSseLeaderController({
+      apiPrefix: api.prefix,
+      eventTypes: BOARD_SSE_EVENT_TYPES,
+      getCursor: () => latestEventIdRef.current,
+      onEvent: (ev) => {
+        if (!disposed) applyEvent(ev);
+      },
+      onResyncRequired: () => {
+        if (!disposed) void refreshAll();
+      },
+      onStateChange: (state) => {
+        if (!disposed) setConnectionState(state);
+      },
+      onLeaderConnected: () => {
+        if (disposed) return;
+        void syncDelta();
         void flushOfflineQueue();
-      };
-      const handleSseMessage = (e) => {
-        try {
-          const ev = JSON.parse(String(e.data));
-          if (ev && typeof ev.eventId === "number") applyEvent(ev);
-        } catch {
-        }
-      };
-      source.onmessage = handleSseMessage;
-      for (const evType of BOARD_SSE_EVENT_TYPES) {
-        source.addEventListener(evType, handleSseMessage);
       }
-      source.onerror = () => {
-        source?.close();
-        source = null;
-        if (closed) return;
-        setConnectionState(
-          typeof navigator !== "undefined" && navigator.onLine === false ? "offline" : "reconnecting"
-        );
-        const delay = backoffMs;
-        backoffMs = Math.min(backoffMs * 1.8, 15e3);
-        retryTimer = window.setTimeout(connectSse, delay);
-      };
-    };
+    });
     void refreshAll().then(() => {
-      if (!closed) connectSse();
+      if (!disposed) leaderCtrl.start();
       return refreshAux();
     });
     const onOnline = () => {
+      if (disposed) return;
       setConnectionState("reconnecting");
-      void refreshAll().then(() => {
-        connectSse();
+      void syncDelta().then(() => {
+        leaderCtrl.reconnect();
         return flushOfflineQueue();
       });
     };
-    const onOffline = () => {
-      source?.close();
-      source = null;
-      setConnectionState("offline");
-    };
     window.addEventListener("online", onOnline);
-    window.addEventListener("offline", onOffline);
     return () => {
-      closed = true;
-      source?.close();
-      if (retryTimer !== null) window.clearTimeout(retryTimer);
+      disposed = true;
+      leaderCtrl.stop();
       window.removeEventListener("online", onOnline);
-      window.removeEventListener("offline", onOffline);
     };
-  }, [api, applyEvent, flushOfflineQueue, refreshAll, refreshAux]);
+  }, [api.prefix, applyEvent, flushOfflineQueue, refreshAll, refreshAux, syncDelta]);
   const actions = useTaskBoardActions({
     api,
     clientSessionId,

@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import type { DatabaseSync } from 'node:sqlite'
 import { evaluateCircuitBreaker } from './mechanical-gate.js'
 import { redactPayload } from './memory-outbox-worker.js'
 import {
@@ -6,6 +7,7 @@ import {
   assertSubstepAllowedForProject,
   normalizeRepoRelPath,
 } from './project-binder.js'
+import { assertSubstepWriteAllowed } from './state-machine.js'
 import type { TaskBoardStore } from './store.js'
 import {
   assertNonEmptyString,
@@ -24,11 +26,81 @@ import {
   type TaskSubstepStatus,
 } from './types.js'
 
+function loadSubstepDepsMap(db: DatabaseSync, taskId: string): Map<string, string[]> {
+  const rows = db
+    .prepare(
+      `SELECT d.substep_id, d.depends_on_substep_id
+       FROM task_substep_deps d
+       INNER JOIN task_substeps s ON s.id = d.substep_id
+       WHERE s.task_id = ?
+       ORDER BY d.depends_on_substep_id ASC;`,
+    )
+    .all(taskId) as Record<string, unknown>[]
+  const map = new Map<string, string[]>()
+  for (const r of rows) {
+    const subId = String(r.substep_id)
+    const depId = String(r.depends_on_substep_id)
+    const list = map.get(subId) ?? []
+    list.push(depId)
+    map.set(subId, list)
+  }
+  return map
+}
+
+function assertNoSubstepCycle(
+  existingEdges: Map<string, string[]>,
+  substepId: string,
+  newDeps: readonly string[],
+): void {
+  const adj = new Map<string, string[]>()
+  for (const [k, v] of existingEdges) {
+    adj.set(k, [...v])
+  }
+  const cur = new Set(adj.get(substepId) ?? [])
+  for (const d of newDeps) cur.add(d)
+  adj.set(substepId, Array.from(cur))
+
+  // DFS 3-color cycle detection across the task's dependency DAG
+  const WHITE = 0
+  const GRAY = 1
+  const BLACK = 2
+  const color = new Map<string, number>()
+  const stack: string[] = []
+
+  const dfs = (node: string): void => {
+    color.set(node, GRAY)
+    stack.push(node)
+    for (const next of adj.get(node) ?? []) {
+      const c = color.get(next) ?? WHITE
+      if (c === GRAY) {
+        const cycleStart = stack.indexOf(next)
+        const cycle = [...stack.slice(Math.max(0, cycleStart)), next]
+        throw new BoardDomainError(
+          'SUBSTEP_CYCLE_DETECTED',
+          `Substep dependency cycle detected: ${cycle.join(' -> ')}`,
+          409,
+          { cycle },
+        )
+      }
+      if (c === WHITE) dfs(next)
+    }
+    stack.pop()
+    color.set(node, BLACK)
+  }
+
+  for (const node of adj.keys()) {
+    if ((color.get(node) ?? WHITE) === WHITE) dfs(node)
+  }
+}
+
 export function createSubstep(store: TaskBoardStore, input: CreateSubstepInput): TaskSubstepRecord {
   const taskId = assertNonEmptyString(input.taskId, 'substep.taskId')
   const title = assertNonEmptyString(input.title, 'substep.title')
   const id = input.id?.trim() || `sub_${randomUUID().slice(0, 8)}`
   const allowedPaths = (input.allowedPaths ?? []).map(normalizeRepoRelPath).filter(Boolean)
+  const dependsOn = Array.from(
+    new Set((input.dependsOnSubstepIds ?? []).map((d) => String(d).trim()).filter(Boolean)),
+  )
 
   return store.writeControlTx((db, emit, now) => {
     const taskRow = db.prepare('SELECT * FROM tasks WHERE id = ?;').get(taskId) as
@@ -49,6 +121,33 @@ export function createSubstep(store: TaskBoardStore, input: CreateSubstepInput):
 
     // Hard rule: non-Git directories cannot spawn parallel write_code substeps
     assertSubstepAllowedForProject(project, input.mode, input.kind)
+    // Hard rule: write_code substeps require locked spec (specVersion >= 1)
+    assertSubstepWriteAllowed(task, input.kind)
+
+    if (dependsOn.length > 0) {
+      if (dependsOn.includes(id)) {
+        throw new BoardDomainError(
+          'SUBSTEP_CYCLE_DETECTED',
+          `Substep "${id}" cannot depend on itself`,
+          409,
+          { cycle: [id, id] },
+        )
+      }
+      for (const depId of dependsOn) {
+        const depRow = db
+          .prepare('SELECT id FROM task_substeps WHERE id = ? AND task_id = ?;')
+          .get(depId, taskId) as Record<string, unknown> | undefined
+        if (!depRow) {
+          throw new BoardDomainError(
+            'NOT_FOUND',
+            `Dependency substep "${depId}" not found on task "${taskId}"`,
+            404,
+          )
+        }
+      }
+      const depsMap = loadSubstepDepsMap(db, taskId)
+      assertNoSubstepCycle(depsMap, id, dependsOn)
+    }
 
     if (input.mode === 'parallel' && input.kind === 'write_code') {
       if (allowedPaths.length === 0) {
@@ -104,6 +203,14 @@ export function createSubstep(store: TaskBoardStore, input: CreateSubstepInput):
       ts,
       ts,
     )
+    if (dependsOn.length > 0) {
+      const insertDep = db.prepare(
+        'INSERT INTO task_substep_deps (substep_id, depends_on_substep_id) VALUES (?, ?);',
+      )
+      for (const depId of dependsOn) {
+        insertDep.run(id, depId)
+      }
+    }
     db.prepare('UPDATE tasks SET updated_at = ? WHERE id = ?;').run(ts, taskId)
     db.prepare('UPDATE projects SET updated_at = ? WHERE id = ?;').run(ts, task.projectId)
 
@@ -111,7 +218,10 @@ export function createSubstep(store: TaskBoardStore, input: CreateSubstepInput):
       string,
       unknown
     >
-    const created = decodeSubstepRow(createdRow)
+    const created: TaskSubstepRecord = {
+      ...decodeSubstepRow(createdRow),
+      dependsOnSubstepIds: dependsOn,
+    }
     emit({
       type: 'task.substep_created',
       projectId: task.projectId,
@@ -123,12 +233,58 @@ export function createSubstep(store: TaskBoardStore, input: CreateSubstepInput):
   })
 }
 
+export function addSubstepDependency(
+  store: TaskBoardStore,
+  substepId: string,
+  dependsOnSubstepId: string,
+): TaskSubstepRecord {
+  const cleanSub = assertNonEmptyString(substepId, 'substepId')
+  const cleanDep = assertNonEmptyString(dependsOnSubstepId, 'dependsOnSubstepId')
+  return store.writeControlTx((db, _emit, now) => {
+    const subRow = db.prepare('SELECT * FROM task_substeps WHERE id = ?;').get(cleanSub) as
+      | Record<string, unknown>
+      | undefined
+    if (!subRow) {
+      throw new BoardDomainError('NOT_FOUND', `Substep "${cleanSub}" not found`, 404)
+    }
+    const sub = decodeSubstepRow(subRow)
+    const depRow = db
+      .prepare('SELECT id FROM task_substeps WHERE id = ? AND task_id = ?;')
+      .get(cleanDep, sub.taskId) as Record<string, unknown> | undefined
+    if (!depRow) {
+      throw new BoardDomainError(
+        'NOT_FOUND',
+        `Dependency substep "${cleanDep}" not found on task "${sub.taskId}"`,
+        404,
+      )
+    }
+    const depsMap = loadSubstepDepsMap(db, sub.taskId)
+    assertNoSubstepCycle(depsMap, cleanSub, [cleanDep])
+    db.prepare(
+      'INSERT OR IGNORE INTO task_substep_deps (substep_id, depends_on_substep_id) VALUES (?, ?);',
+    ).run(cleanSub, cleanDep)
+    db.prepare('UPDATE task_substeps SET updated_at = ? WHERE id = ?;').run(now(), cleanSub)
+    const updatedMap = loadSubstepDepsMap(db, sub.taskId)
+    return {
+      ...sub,
+      dependsOnSubstepIds: updatedMap.get(cleanSub) ?? [],
+    }
+  })
+}
+
 export function listSubsteps(store: TaskBoardStore, taskId: string): TaskSubstepRecord[] {
   return store.readControl((db) => {
     const rows = db
       .prepare('SELECT * FROM task_substeps WHERE task_id = ? ORDER BY created_at ASC, id ASC;')
       .all(taskId) as Record<string, unknown>[]
-    return rows.map(decodeSubstepRow)
+    const depsMap = loadSubstepDepsMap(db, taskId)
+    return rows.map((row) => {
+      const decoded = decodeSubstepRow(row)
+      return {
+        ...decoded,
+        dependsOnSubstepIds: depsMap.get(decoded.id) ?? [],
+      }
+    })
   })
 }
 
@@ -145,6 +301,29 @@ export function updateSubstepStatus(
     if (!existing) {
       throw new BoardDomainError('NOT_FOUND', `Substep "${substepId}" not found`, 404)
     }
+    const sub = decodeSubstepRow(existing)
+    if (status === 'running' || status === 'passed') {
+      const depRows = db
+        .prepare(
+          `SELECT s.id, s.status, s.stale
+           FROM task_substep_deps d
+           INNER JOIN task_substeps s ON s.id = d.depends_on_substep_id
+           WHERE d.substep_id = ?;`,
+        )
+        .all(substepId) as Record<string, unknown>[]
+      const unsatisfied = depRows.filter((r) => {
+        const st = String(r.status)
+        return Number(r.stale) === 1 || (st !== 'passed' && st !== 'integrated')
+      })
+      if (unsatisfied.length > 0) {
+        throw new BoardDomainError(
+          'CONFLICT',
+          `Substep "${substepId}" has unsatisfied upstream dependencies: ${unsatisfied.map((u) => String(u.id)).join(', ')}`,
+          409,
+          { unsatisfiedDependencyIds: unsatisfied.map((u) => String(u.id)) },
+        )
+      }
+    }
     const ts = now()
     db.prepare(
       `UPDATE task_substeps
@@ -157,7 +336,11 @@ export function updateSubstepStatus(
       string,
       unknown
     >
-    return decodeSubstepRow(row)
+    const depsMap = loadSubstepDepsMap(db, sub.taskId)
+    return {
+      ...decodeSubstepRow(row),
+      dependsOnSubstepIds: depsMap.get(substepId) ?? [],
+    }
   })
 }
 
@@ -381,8 +564,8 @@ export function enqueueFinalArchive(store: TaskBoardStore, taskId: string): Memo
     const ts = now()
     const res = db
       .prepare(
-        `INSERT INTO memory_outbox (task_id, spec_version, kind, payload_json, status, attempts, created_at)
-         VALUES (?, ?, 'final_archive', ?, 'pending', 0, ?);`,
+        `INSERT INTO memory_outbox (task_id, spec_version, kind, payload_json, status, attempts, next_retry_at, created_at)
+         VALUES (?, ?, 'final_archive', ?, 'pending', 0, 0, ?);`,
       )
       .run(task.id, task.specVersion, JSON.stringify(payload), ts)
     const outboxRow = db

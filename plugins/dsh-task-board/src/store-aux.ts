@@ -16,9 +16,13 @@ import {
 import {
   BoardDomainError,
   COMPLETE_RUN_OUTCOMES,
+  HARNESS_NODE_KINDS,
   NODE_CONN_STATES,
+  TASK_MESSAGE_SENDER_KINDS,
   TASK_RUN_ROLES,
   isCompleteRunOutcome,
+  isHarnessNodeKind,
+  isTaskMessageSenderKind,
   isTaskRunRole,
   type AppendMessageInput,
   type BoardEventRecord,
@@ -179,6 +183,13 @@ export function appendMessageTx(
   emit: StoreEmitFn,
   input: AppendMessageInput,
 ): TaskMessageRecord {
+  if (!isTaskMessageSenderKind(input.senderKind)) {
+    throw new BoardDomainError(
+      'INVALID_INPUT',
+      `Invalid senderKind "${String(input.senderKind)}". Allowed values: ${TASK_MESSAGE_SENDER_KINDS.join(', ')}`,
+      400,
+    )
+  }
   const content = assertNonEmptyString(input.content, 'message.content')
   const senderId = assertNonEmptyString(input.senderId, 'message.senderId')
   const id = input.id?.trim() || `msg_${randomUUID().slice(0, 8)}`
@@ -284,14 +295,65 @@ export function enqueueOutboxRow(
 ): MemoryOutboxRecord {
   const res = db
     .prepare(
-      `INSERT INTO memory_outbox (task_id, spec_version, kind, payload_json, status, attempts, created_at)
-       VALUES (?, ?, ?, ?, 'pending', 0, ?);`,
+      `INSERT INTO memory_outbox (task_id, spec_version, kind, payload_json, status, attempts, next_retry_at, created_at)
+       VALUES (?, ?, ?, ?, 'pending', 0, 0, ?);`,
     )
     .run(taskId, specVersion, kind, JSON.stringify(payload), createdAt)
   const row = db
     .prepare('SELECT * FROM memory_outbox WHERE id = ?;')
     .get(Number(res.lastInsertRowid)) as Record<string, unknown>
   return decodeOutboxRow(row)
+}
+
+export function pruneBoardEventsTx(
+  db: DatabaseSync,
+  nowFn: () => number,
+  retentionMs: number,
+  maxRows: number,
+): { deletedCount: number; minRetainedEventId: number } {
+  const safeRetention = Math.max(0, Math.floor(retentionMs))
+  const safeMaxRows = Math.max(1, Math.floor(maxRows))
+  const cutoffTs = nowFn() - safeRetention
+  let deletedCount = 0
+
+  if (safeRetention > 0) {
+    const expired = db
+      .prepare(
+        `DELETE FROM board_events
+         WHERE event_id IN (
+           SELECT event_id FROM board_events
+           WHERE created_at < ?
+           ORDER BY created_at ASC, event_id ASC
+           LIMIT 5000
+         );`,
+      )
+      .run(cutoffTs)
+    deletedCount += Number(expired.changes ?? 0)
+  }
+
+  const totalRow = db.prepare('SELECT COUNT(*) AS cnt FROM board_events;').get() as
+    | Record<string, unknown>
+    | undefined
+  const total = Number(totalRow?.cnt ?? 0)
+  if (total > safeMaxRows) {
+    const excess = total - safeMaxRows
+    const trimmed = db
+      .prepare(
+        `DELETE FROM board_events
+         WHERE event_id IN (
+           SELECT event_id FROM board_events
+           ORDER BY created_at ASC, event_id ASC
+           LIMIT ?
+         );`,
+      )
+      .run(excess)
+    deletedCount += Number(trimmed.changes ?? 0)
+  }
+
+  const minRow = db
+    .prepare('SELECT COALESCE(MIN(event_id), 0) AS min_id FROM board_events;')
+    .get() as Record<string, unknown> | undefined
+  return { deletedCount, minRetainedEventId: Number(minRow?.min_id ?? 0) }
 }
 
 export function queryEventsAfter(
@@ -318,6 +380,27 @@ export function queryEventsAfter(
   return rows.map(decodeEventRow)
 }
 
+function arraysEqual(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false
+  }
+  return true
+}
+
+function hasNodeSemanticDiff(prev: HarnessNodeRecord, next: HarnessNodeRecord): boolean {
+  return (
+    prev.displayName !== next.displayName ||
+    prev.kind !== next.kind ||
+    prev.connState !== next.connState ||
+    prev.loadState !== next.loadState ||
+    prev.maxConcurrency !== next.maxConcurrency ||
+    prev.errorReason !== next.errorReason ||
+    !arraysEqual(prev.declaredCapabilities, next.declaredCapabilities) ||
+    !arraysEqual(prev.verifiedCapabilities, next.verifiedCapabilities)
+  )
+}
+
 export function upsertNodeTx(
   db: DatabaseSync,
   nowFn: () => number,
@@ -326,6 +409,13 @@ export function upsertNodeTx(
 ): HarnessNodeRecord {
   const id = assertNonEmptyString(input.id, 'node.id')
   const displayName = assertNonEmptyString(input.displayName, 'node.displayName')
+  if (!isHarnessNodeKind(input.kind)) {
+    throw new BoardDomainError(
+      'INVALID_INPUT',
+      `Invalid node.kind "${String(input.kind)}". Allowed values: ${HARNESS_NODE_KINDS.join(', ')}`,
+      400,
+    )
+  }
   if (!NODE_CONN_STATES.includes(input.connState)) {
     throw new BoardDomainError('INVALID_INPUT', `Invalid connState "${String(input.connState)}"`, 400)
   }
@@ -379,7 +469,10 @@ export function upsertNodeTx(
     throw new BoardDomainError('NOT_FOUND', `Harness node "${id}" not found`, 404)
   }
   const updated = decodeNodeRow(updatedRow)
-  emit({ type: 'node.upserted', payload: { node: updated } })
+  // Silent heartbeats: only emit `node.upserted` when semantic node state actually changed
+  if (!existing || hasNodeSemanticDiff(existing, updated)) {
+    emit({ type: 'node.upserted', payload: { node: updated } })
+  }
   return updated
 }
 
