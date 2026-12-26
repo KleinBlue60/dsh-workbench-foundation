@@ -105,13 +105,23 @@ class StdioTransport(TransportChannel):
 
     async def _read_raw_line(self) -> bytes:
         if self._posix_reader is not None:
+            reader = self._posix_reader
             try:
-                raw = await self._posix_reader.readline()
-            except ValueError:
-                # Line exceeded StreamReader limit; discard remainder until newline
+                raw = await reader.readuntil(b"\n")
+            except asyncio.IncompleteReadError as exc:
+                raw = exc.partial
+                if not raw:
+                    return b""
+            except asyncio.LimitOverrunError as exc:
+                # Drain only bytes belonging to the oversized line so subsequent frames stay intact.
+                await reader.readexactly(exc.consumed)
                 while True:
-                    chunk = await self._posix_reader.read(65_536)
-                    if not chunk or b"\n" in chunk:
+                    try:
+                        await reader.readuntil(b"\n")
+                        break
+                    except asyncio.LimitOverrunError as drain_exc:
+                        await reader.readexactly(drain_exc.consumed)
+                    except asyncio.IncompleteReadError:
                         break
                 return b"__OVERSIZED__"
             if len(raw) > self._max_line_bytes:

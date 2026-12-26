@@ -171,6 +171,57 @@ class ProtocolAndStdioTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(json.loads(out_buf2.getvalue().decode("utf-8").strip()), {"type": "pong", "ts": 99})
         await transport2.close()
 
+    async def test_stdio_oversized_line_drains_without_corrupting_next_frame(self) -> None:
+        valid_1 = {"type": "ping", "ts": 1001}
+        valid_2 = {"type": "pong", "ts": 2002}
+        oversized = b'{"type":"ping","pad":"' + (b"x" * 4096) + b'"}\n'
+
+        # 1. Sync BinaryIO path (win32 / BytesIO): oversized line followed immediately by valid frame
+        err_sync = io.StringIO()
+        sync_transport = StdioTransport(
+            input_stream=io.BytesIO(oversized + (json.dumps(valid_1) + "\n").encode("utf-8")),
+            output_stream=io.BytesIO(),
+            error_stream=err_sync,
+            max_line_bytes=1024,
+        )
+        await sync_transport.open()
+        self.assertEqual(await sync_transport.recv(), valid_1)
+        self.assertIsNone(await sync_transport.recv())
+        self.assertIn("exceeds max_line_bytes", err_sync.getvalue())
+
+        # 2. POSIX StreamReader path: single-buffer AND multi-chunk oversized lines followed by valid frames
+        err_posix = io.StringIO()
+        posix_transport = StdioTransport(
+            input_stream=io.BytesIO(b""),
+            output_stream=io.BytesIO(),
+            error_stream=err_posix,
+            max_line_bytes=1024,
+        )
+        reader = asyncio.StreamReader(limit=1025)
+        posix_transport._posix_reader = reader
+        posix_transport._opened = True
+
+        # Case A: oversized line + newline + next valid frame already in buffer together
+        reader.feed_data(oversized + (json.dumps(valid_1) + "\n").encode("utf-8"))
+        self.assertEqual(await posix_transport.recv(), valid_1)
+
+        # Case B: multi-chunk oversized line exceeding limit multiple times, final chunk carries next valid frame
+        async def feed_chunked() -> None:
+            reader.feed_data(b"a" * 2000)
+            await asyncio.sleep(0.005)
+            reader.feed_data(b"b" * 2000)
+            await asyncio.sleep(0.005)
+            reader.feed_data((b"c" * 300) + b"\n" + (json.dumps(valid_2) + "\n").encode("utf-8"))
+            # Case C: oversized trailing line at EOF with no newline
+            reader.feed_data(b"z" * 2000)
+            reader.feed_eof()
+
+        feeder = asyncio.create_task(feed_chunked())
+        self.assertEqual(await posix_transport.recv(), valid_2)
+        self.assertIsNone(await posix_transport.recv())
+        await feeder
+        self.assertIn("exceeds max_line_bytes", err_posix.getvalue())
+
 
 class WsClientTransportTests(unittest.IsolatedAsyncioTestCase):
     def test_rejects_query_token_and_vectorized_mask(self) -> None:
@@ -350,6 +401,37 @@ class DeviceNodeAsyncioTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(node.reader_task)
         self.assertIsNone(node.writer_task)
         self.assertIsNone(node.watchdog_heartbeat_task)
+
+    async def test_writer_loop_error_closes_transport_and_unblocks_reader(self) -> None:
+        class _FailOnSecondSendTransport(_MockMemoryTransport):
+            def __init__(self) -> None:
+                super().__init__()
+                self.send_count = 0
+
+            async def send(self, frame: dict[str, Any], priority: str = "control") -> None:  # type: ignore[override]
+                self.send_count += 1
+                if self.send_count >= 2:
+                    raise ConnectionResetError("broken pipe")
+                await super().send(frame, priority)
+
+        node = DeviceNode(make_manifest("py-arm-err"))
+        transport = _FailOnSecondSendTransport()
+        await transport.inbox.put({"type": "hello:ack", "ok": True, "protocolVersion": PROTOCOL_VERSION})
+
+        await node.connect(transport)
+        self.assertIsNotNone(node.reader_task)
+        self.assertIsNotNone(node.writer_task)
+
+        # Trigger a writer error via invoke(); writer MUST close transport so reader unblocks without hanging
+        with self.assertRaisesRegex(ConnectionError, "Transport writer closed"):
+            await node.invoke("other-node", "ping", timeout_s=2.0)
+
+        assert node.reader_task is not None
+        assert node.writer_task is not None
+        await asyncio.wait_for(asyncio.gather(node.writer_task, node.reader_task), timeout=1.0)
+        self.assertTrue(transport.is_closed)
+        self.assertFalse(node.connected)
+        await node.disconnect()
 
 
 if __name__ == "__main__":

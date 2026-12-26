@@ -137,6 +137,30 @@ describe('@workbench/node-android-adb R1 USB-only control & smartsocket', () => 
     const prunedByBytes = parseUiTreeXml(`<hierarchy>${manyNodes}</hierarchy>`, { maxNodes: 200, maxBytes: 32 * 1024 })
     expect(prunedByBytes.truncated).toBe(true)
     expect(Buffer.byteLength(JSON.stringify(prunedByBytes.nodes), 'utf8')).toBeLessThanOrEqual(32 * 1024)
+
+    // Literal ">" inside double-quoted or single-quoted attributes must NOT truncate the node tag
+    const quotedGtXml = [
+      '<hierarchy rotation="0">',
+      '  <node class="android.widget.Button" text="Next >" clickable="true" content-desc="Forward > Step" bounds="[10,20][110,80]" />',
+      "  <node class='android.widget.TextView' text='A > B > C' enabled='true' bounds='[0,0][40,40]'>",
+      '  </node>',
+      '</hierarchy>',
+    ].join('\n')
+    const quotedGtParsed = parseUiTreeXml(quotedGtXml)
+    expect(quotedGtParsed.nodes).toHaveLength(2)
+    expect(quotedGtParsed.nodes[0]).toMatchObject({
+      className: 'android.widget.Button',
+      text: 'Next >',
+      contentDesc: 'Forward > Step',
+      clickable: true,
+      bounds: { left: 10, top: 20, right: 110, bottom: 80, centerX: 60, centerY: 50 },
+    })
+    expect(quotedGtParsed.nodes[1]).toMatchObject({
+      className: 'android.widget.TextView',
+      text: 'A > B > C',
+      enabled: true,
+      bounds: { left: 0, top: 0, right: 40, bottom: 40, centerX: 20, centerY: 20 },
+    })
   })
 
   it('auto-starts adb start-server ONLY on ECONNREFUSED, binds transport-id, and rejects wireless-only daemons', async () => {
@@ -232,6 +256,12 @@ describe('@workbench/node-android-adb R1 USB-only control & smartsocket', () => 
     expect(listedV1.items.map((i) => i.name)).toEqual(['hello.txt', 'escape_link'])
     expect(srvV1.syncCommands.some((c) => c.id === 'LIST')).toBe(true)
     expect(srvV1.syncCommands.some((c) => c.id === 'STAT')).toBe(true)
+
+    // Normalized syncV2Support cache key prevents repeated v2 probes when target omits transportId
+    await clientV1.syncStat({ serial: 'ff6d6e82' }, '/sdcard/Download/hello.txt', 'lstat')
+    const lst2CountAfterFirst = srvV1.syncCommands.filter((c) => c.id === 'LST2').length
+    await clientV1.syncStat({ serial: 'ff6d6e82' }, '/sdcard/Download/hello.txt', 'lstat')
+    expect(srvV1.syncCommands.filter((c) => c.id === 'LST2').length).toBe(lst2CountAfterFirst)
   })
 
   it('encodes 12B/16B screencap RGBA to valid PNG, adapts 3 tiers (incl. USB 3.x raw), and enforces 20-file/30m cleanup', async () => {
@@ -356,7 +386,7 @@ describe('@workbench/node-android-adb R1 USB-only control & smartsocket', () => 
         if (cmd.startsWith('input ')) return { stdout: '', exitCode: 0 }
         if (cmd.startsWith('cmd package resolve-activity')) {
           if (failResolveActivity) return { stderr: 'cmd not found', exitCode: 1 }
-          return { stdout: 'priority=0\ncom.example.notes/.MainActivity\n', exitCode: 0 }
+          return { stdout: 'priority=0\ncom.example.notes/.MainActivity$Launcher\n', exitCode: 0 }
         }
         if (cmd.startsWith('am start -n ')) return { stdout: 'Starting: Intent {}\n', exitCode: 0 }
         if (cmd.startsWith('monkey -p ')) return { stdout: 'Events injected: 1\n', exitCode: 0 }
@@ -431,10 +461,11 @@ describe('@workbench/node-android-adb R1 USB-only control & smartsocket', () => 
     await expect(handlers['phone.input_text']({ text: '-rf /' })).rejects.toThrow(/ADB_INVALID_INPUT_TEXT/)
     await expect(handlers['phone.input_text']({ text: 'ok;rm -rf /' })).rejects.toThrow(/ADB_INVALID_INPUT_TEXT/)
 
-    // Package allowlist, monkey fallback, and sensitive system denylist
+    // Package allowlist, single-quoted inner-class component, monkey fallback, and sensitive system denylist
     await expect(handlers['phone.launch_app']({ packageName: 'com.example.notes' })).resolves.toMatchObject({
-      component: 'com.example.notes/.MainActivity',
+      component: 'com.example.notes/.MainActivity$Launcher',
     })
+    expect(srv.shellCommands).toContain("am start -n 'com.example.notes/.MainActivity$Launcher'")
     failResolveActivity = true
     await expect(handlers['phone.launch_app']({ packageName: 'com.example.notes' })).resolves.toMatchObject({
       packageName: 'com.example.notes',

@@ -96,7 +96,11 @@ function writeJson(res: ServerResponse, status: number, body: Record<string, unk
 function hasTokenInQuery(rawUrl: string | undefined): boolean {
   if (!rawUrl) return false
   try {
-    return new URL(rawUrl, 'http://dsh.invalid').searchParams.has('token')
+    const { searchParams } = new URL(rawUrl, 'http://dsh.invalid')
+    for (const key of searchParams.keys()) {
+      if (key.toLowerCase() === 'token') return true
+    }
+    return false
   } catch {
     return /[?&]token(?:=|&|$)/i.test(rawUrl)
   }
@@ -392,11 +396,9 @@ export function apply(ctx: DshCordisContextLike, config: CuaMobileViewConfig = {
   )
   const now = config.now ?? (() => Date.now())
 
-  let activeCua: DshCuaServiceLike | undefined =
-    (ctx.get?.('cua') as DshCuaServiceLike | undefined) ??
-    ctx.cua ??
-    (ctx.get?.('appCast') as DshCuaServiceLike | undefined) ??
-    ctx.appCast
+  let activeCua: DshCuaServiceLike | undefined
+  let subscribedCua: DshCuaServiceLike | undefined
+  let unsubTrajectory: (() => void) | undefined
   let frameSeq = 0
   let cachedSnapshot: CachedSnapshotPayload | undefined
   let lastCaptureAtMs = 0
@@ -409,24 +411,45 @@ export function apply(ctx: DshCordisContextLike, config: CuaMobileViewConfig = {
     }
   }
 
-  let unsubInitialTrajectory: (() => void) | undefined
-  if (typeof activeCua?.onTrajectory === 'function') {
-    unsubInitialTrajectory = activeCua.onTrajectory(pushTrajectory)
+  const detachTrajectory = (svc?: DshCuaServiceLike): void => {
+    if (svc !== undefined && subscribedCua !== svc) return
+    unsubTrajectory?.()
+    unsubTrajectory = undefined
+    subscribedCua = undefined
   }
 
+  const bindCuaService = (svc: DshCuaServiceLike | undefined): void => {
+    activeCua = svc
+    if (!svc || typeof svc.onTrajectory !== 'function') {
+      detachTrajectory()
+      return
+    }
+    if (subscribedCua === svc) return
+    detachTrajectory()
+    const unsub = svc.onTrajectory(pushTrajectory)
+    subscribedCua = svc
+    unsubTrajectory = typeof unsub === 'function' ? unsub : undefined
+  }
+
+  const initialCua: DshCuaServiceLike | undefined =
+    (ctx.get?.('cua') as DshCuaServiceLike | undefined) ??
+    ctx.cua ??
+    (ctx.get?.('appCast') as DshCuaServiceLike | undefined) ??
+    ctx.appCast
+  bindCuaService(initialCua)
+
   ctx.effect?.(() => () => {
-    unsubInitialTrajectory?.()
-    unsubInitialTrajectory = undefined
+    detachTrajectory()
+    activeCua = undefined
   })
 
   // Optional lazy CUA host service injection (never blocks headless profiles)
   ctx.inject(['cua'], (subCtx) => {
     const svc = (subCtx.get?.('cua') as DshCuaServiceLike | undefined) ?? subCtx.cua
     if (!svc) return
-    activeCua = svc
-    const unsub = svc.onTrajectory?.(pushTrajectory)
+    bindCuaService(svc)
     subCtx.effect?.(() => () => {
-      unsub?.()
+      detachTrajectory(svc)
       if (activeCua === svc) {
         activeCua = undefined
       }

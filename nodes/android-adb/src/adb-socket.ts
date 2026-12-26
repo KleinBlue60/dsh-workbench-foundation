@@ -211,6 +211,7 @@ export class AdbSocketClient {
     for (const [serial, oldTransportId] of prevOnline) {
       if (!nextOnline.has(serial) || nextOnline.get(serial) !== oldTransportId) {
         if (oldTransportId) this.syncV2Support.delete(oldTransportId)
+        this.syncV2Support.delete(serial)
         for (const cb of this.disconnectListeners) {
           cb(serial, oldTransportId)
         }
@@ -449,7 +450,7 @@ export class AdbSocketClient {
       return {
         socket: bound.socket,
         reader: bound.reader,
-        cacheKey: bound.transportId ?? target.serial,
+        cacheKey: target.transportId ?? target.serial,
       }
     } catch (err) {
       bound.socket.destroy()
@@ -470,11 +471,11 @@ export class AdbSocketClient {
     const session = await this.openSyncSession(target, timeoutMs)
     try {
       const res = await runSyncStatRequest(session, preferred, remotePath, timeoutMs)
-      if (preferred !== 'STAT') this.syncV2Support.set(session.cacheKey, true)
+      if (preferred !== 'STAT') this.syncV2Support.set(cacheKey, true)
       return res
     } catch (err) {
       if (preferred === 'STAT') throw err
-      this.syncV2Support.set(session.cacheKey, false)
+      this.syncV2Support.set(cacheKey, false)
     } finally {
       session.socket.destroy()
     }
@@ -518,7 +519,7 @@ export class AdbSocketClient {
       const s2 = await this.openSyncSession(target, timeoutMs)
       try {
         const res = await runSyncListRequest(s2, 'LIS2', remoteDir, timeoutMs)
-        this.syncV2Support.set(s2.cacheKey, true)
+        this.syncV2Support.set(cacheKey, true)
         return res
       } catch {
         this.syncV2Support.set(cacheKey, false)

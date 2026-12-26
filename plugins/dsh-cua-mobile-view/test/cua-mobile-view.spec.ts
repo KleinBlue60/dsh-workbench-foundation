@@ -57,16 +57,23 @@ describe('@workbench/dsh-cua-mobile-view plugin', () => {
   it('enforces fail-closed Owner-only admission (rejects ?token=, non-owner, missing admit, truthy rejection)', async () => {
     const req = { headers: {}, method: 'GET', url: '/api/cua-mobile/status' } as IncomingMessage
 
-    const qRes = makeMockRes()
-    expect(
-      await admitCuaOwnerRequest(
-        { admit: async () => ({ peer: { principal: { kind: 'owner' } } }) },
-        { ...req, url: '/api/cua-mobile/status?token=leak' } as IncomingMessage,
-        qRes.res,
-      ),
-    ).toBe(false)
-    expect(qRes.getStatus()).toBe(400)
-    expect(qRes.getJson().code).toBe('TOKEN_IN_QUERY_FORBIDDEN')
+    for (const leakyUrl of [
+      '/api/cua-mobile/status?token=leak',
+      '/api/cua-mobile/status?TOKEN=leak',
+      '/api/cua-mobile/status?Token=leak',
+      '/api/cua-mobile/status?foo=1&ToKeN=leak',
+    ]) {
+      const qRes = makeMockRes()
+      expect(
+        await admitCuaOwnerRequest(
+          { admit: async () => ({ peer: { principal: { kind: 'owner' } } }) },
+          { ...req, url: leakyUrl } as IncomingMessage,
+          qRes.res,
+        ),
+      ).toBe(false)
+      expect(qRes.getStatus()).toBe(400)
+      expect(qRes.getJson().code).toBe('TOKEN_IN_QUERY_FORBIDDEN')
+    }
 
     for (const badPeer of [null, {}, { foo: 1 }, { principal: { kind: 'share-viewer' } }]) {
       const r = makeMockRes()
@@ -260,5 +267,99 @@ describe('@workbench/dsh-cua-mobile-view plugin', () => {
     )
     expect(res.getStatus()).toBe(503)
     expect(res.getJson().code).toBe('CUA_UNAVAILABLE')
+  })
+
+  it('prevents double onTrajectory subscription when cua exists on both root ctx and ctx.inject, and unsubscribes prior listener on swap', async () => {
+    const listenersA = new Set<(step: CuaTrajectoryStep) => void>()
+    let subCallsA = 0
+    const cuaA: DshCuaServiceLike = {
+      onTrajectory(fn) {
+        subCallsA += 1
+        listenersA.add(fn)
+        return () => listenersA.delete(fn)
+      },
+    }
+
+    const listenersB = new Set<(step: CuaTrajectoryStep) => void>()
+    let subCallsB = 0
+    const cuaB: DshCuaServiceLike = {
+      onTrajectory(fn) {
+        subCallsB += 1
+        listenersB.add(fn)
+        return () => listenersB.delete(fn)
+      },
+    }
+
+    const routes = new Map<
+      string,
+      (req: IncomingMessage, res: ServerResponse, peer?: unknown) => Promise<void> | void
+    >()
+    let triggerCuaInject: ((svc: DshCuaServiceLike) => void) | undefined
+    const cleanups: Array<() => void> = []
+
+    const ctx: DshCordisContextLike = {
+      cua: cuaA,
+      effect(fn) {
+        cleanups.push(fn())
+      },
+      inject(deps, cb) {
+        if (deps.includes('cua')) {
+          // Immediately invoke with the exact same root cua instance
+          cb({ cua: cuaA, inject: ctx.inject, effect: ctx.effect })
+          triggerCuaInject = (svc) => cb({ cua: svc, inject: ctx.inject, effect: ctx.effect })
+        } else if (deps.includes('webServer')) {
+          cb({
+            inject: ctx.inject,
+            effect: ctx.effect,
+            webServer: {
+              register(opts) {
+                routes.set(opts.path, opts.handler)
+                return () => routes.delete(opts.path)
+              },
+            },
+          })
+        }
+      },
+    }
+
+    apply(ctx)
+
+    // Exact same cua object on root + inject MUST only subscribe once
+    expect(subCallsA).toBe(1)
+    expect(listenersA.size).toBe(1)
+
+    for (const fn of listenersA) {
+      fn({ id: 'only-once', tsMs: 1_700_000_000_000, action: 'click', status: 'ok' })
+    }
+
+    const owner = { principal: { kind: 'owner' } }
+    const tRes1 = makeMockRes()
+    await routes.get('/api/cua-mobile/trajectory')!(
+      { headers: {}, url: '/api/cua-mobile/trajectory' } as IncomingMessage,
+      tRes1.res,
+      owner,
+    )
+    expect((tRes1.getJson().items as CuaTrajectoryStep[]).map((x) => x.id)).toEqual(['only-once'])
+
+    // Injecting a new cua instance MUST unsubscribe prior cuaA listener before subscribing to cuaB
+    triggerCuaInject?.(cuaB)
+    expect(listenersA.size).toBe(0)
+    expect(subCallsB).toBe(1)
+    expect(listenersB.size).toBe(1)
+
+    for (const fn of listenersB) {
+      fn({ id: 'from-b', tsMs: 1_700_000_000_001, action: 'type', status: 'ok' })
+    }
+    const tRes2 = makeMockRes()
+    await routes.get('/api/cua-mobile/trajectory')!(
+      { headers: {}, url: '/api/cua-mobile/trajectory' } as IncomingMessage,
+      tRes2.res,
+      owner,
+    )
+    expect((tRes2.getJson().items as CuaTrajectoryStep[]).map((x) => x.id)).toEqual(['only-once', 'from-b'])
+
+    for (const fn of cleanups) fn()
+    expect(listenersA.size).toBe(0)
+    expect(listenersB.size).toBe(0)
   })
 })

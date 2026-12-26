@@ -108,14 +108,15 @@ class DeviceNode:
         self.watchdog_heartbeat_task = asyncio.create_task(self._watchdog_loop(), name="wb-node-watchdog")
 
     async def _writer_loop(self) -> None:
-        assert self._transport is not None
+        transport = self._transport
+        assert transport is not None
         try:
             while not self._stop_event.is_set():
                 # Drain ALL Priority-0 control frames ahead of bounded Priority-1 stream_ring
                 while not self.control_queue.empty():
-                    await self._transport.send(self.control_queue.get_nowait(), priority="control")
+                    await transport.send(self.control_queue.get_nowait(), priority="control")
                 if self.stream_ring:
-                    await self._transport.send(self.stream_ring.popleft(), priority="telemetry")
+                    await transport.send(self.stream_ring.popleft(), priority="telemetry")
                     continue
                 self._write_wakeup.clear()
                 if not self.control_queue.empty() or self.stream_ring:
@@ -126,6 +127,10 @@ class DeviceNode:
         except Exception:
             self._stop_event.set()
             self._reject_all_pending(ConnectionError("Transport writer closed"))
+            try:
+                await transport.close()
+            except Exception:
+                pass
 
     async def _reader_loop(self) -> None:
         assert self._transport is not None

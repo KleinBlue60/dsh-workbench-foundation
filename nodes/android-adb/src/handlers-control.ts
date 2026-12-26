@@ -475,7 +475,8 @@ export function createAndroidAdbControlHandlers(
         .pop()
 
       if (resolved.exitCode === 0 && componentLine && RESOLVED_COMPONENT_RE.test(componentLine)) {
-        const startRes = await runShell(deps, target, `am start -n ${componentLine}`, 10_000)
+        const quotedComponent = componentLine.replace(/'/g, "'\\''")
+        const startRes = await runShell(deps, target, `am start -n '${quotedComponent}'`, 10_000)
         assertNotInjectEventsDenied(startRes.stdout, startRes.stderr)
         if (startRes.exitCode === 0 && !/^Error:/m.test(startRes.stdout)) {
           return {

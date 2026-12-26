@@ -21,7 +21,7 @@ const VIRTUAL_NIC_RE =
 const IPV4_RE = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/
 const MAGIC_DNS_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i
 const LOOPBACK_HOST_RE = /^127\.0\.0\.1:\d+$/
-const READY_URL_RE = /https?:\/\/[^\s"'<>]+/i
+const READY_URL_RE = /https?:\/\/[^\s"'<>]+/gi
 const DSH_APP_RE = /(?:^|[\\/])(node\.exe|deepseek harness\.exe)$/i
 
 /**
@@ -415,6 +415,22 @@ function unlinkOwnedRuntimeJsonSync(rtPath, expectedPid) {
   } catch {}
 }
 
+/** @param {string} line @param {number} port */
+function matchReadyUrlInLine(line, port) {
+  const portStr = String(port)
+  const portToken = `:${portStr}`
+  for (const m of line.matchAll(READY_URL_RE)) {
+    const candidate = m[0].replace(/[),.;]+$/, '')
+    if (!candidate.includes(portToken)) continue
+    try {
+      const parsed = new URL(candidate)
+      const effectivePort = parsed.port || (parsed.protocol === 'https:' ? '443' : '80')
+      if (effectivePort === portStr) return candidate
+    } catch {}
+  }
+  return null
+}
+
 /** @param {ReturnType<typeof parseCliArgs>} opts @param {PlatformOps} [ops] */
 export async function startMobileWeb(opts, ops = createDefaultPlatformOps()) {
   if (!Number.isInteger(opts.port) || opts.port < 1 || opts.port > 65535) {
@@ -448,19 +464,51 @@ export async function startMobileWeb(opts, ops = createDefaultPlatformOps()) {
 
   const readyUrl = await new Promise((resolveUrl, rejectUrl) => {
     let settled = false
-    let buf = ''
+    let recentLog = ''
+    let stdoutPending = ''
+    let stderrPending = ''
     const fallbackUrl = opts.tailscaleServe ? `https://${opts.tailscaleServe}/` : `http://${bindHost}:${opts.port}/`
-    const timer = setTimeout(() => { if (!settled) { settled = true; resolveUrl(fallbackUrl) } }, 10_000)
-    timer.unref?.()
-    const onChunk = (chunk) => {
-      buf = (buf + chunk.toString('utf8')).slice(-8192)
-      const m = !settled && buf.match(READY_URL_RE)
-      if (m) { settled = true; clearTimeout(timer); resolveUrl(m[0]) }
+    const cleanup = () => {
+      clearTimeout(timer)
+      child.stdout?.off?.('data', onStdout)
+      child.stderr?.off?.('data', onStderr)
     }
-    child.stdout?.on('data', onChunk)
-    child.stderr?.on('data', onChunk)
+    const finish = (url) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      resolveUrl(url)
+    }
+    const timer = setTimeout(() => {
+      const pendingMatch =
+        matchReadyUrlInLine(stdoutPending, opts.port) || matchReadyUrlInLine(stderrPending, opts.port)
+      finish(pendingMatch || fallbackUrl)
+    }, 10_000)
+    timer.unref?.()
+    const handleChunk = (stream, chunk) => {
+      if (settled) return
+      const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8')
+      recentLog = (recentLog + text).slice(-8192)
+      const combined = (stream === 'stdout' ? stdoutPending : stderrPending) + text
+      const lines = combined.split(/\r?\n/)
+      const remainder = (lines.pop() ?? '').slice(-8192)
+      if (stream === 'stdout') stdoutPending = remainder
+      else stderrPending = remainder
+      for (const line of lines) {
+        const matched = matchReadyUrlInLine(line, opts.port)
+        if (matched) { finish(matched); return }
+      }
+    }
+    const onStdout = (chunk) => handleChunk('stdout', chunk)
+    const onStderr = (chunk) => handleChunk('stderr', chunk)
+    child.stdout?.on('data', onStdout)
+    child.stderr?.on('data', onStderr)
     child.once('exit', (code) => {
-      if (!settled) { settled = true; clearTimeout(timer); rejectUrl(Object.assign(new Error(`DSH_EXITED_EARLY (code=${code}): ${buf.trim()}`), { code: 'DSH_EXITED_EARLY' })) }
+      if (!settled) {
+        settled = true
+        cleanup()
+        rejectUrl(Object.assign(new Error(`DSH_EXITED_EARLY (code=${code}): ${recentLog.trim()}`), { code: 'DSH_EXITED_EARLY' }))
+      }
     })
   })
 

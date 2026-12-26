@@ -269,6 +269,44 @@ describe('R0-B LAN Quickstart NIC, Profile, Firewall & Memory QR Server', () => 
     await session.teardownAsync()
   })
 
+  it('buffers stdout/stderr line-by-line for chunk-split ready URLs and ignores unrelated ports', async () => {
+    const fakeChild = Object.assign(new EventEmitter(), {
+      pid: 42425,
+      stdout: new EventEmitter(),
+      stderr: new EventEmitter(),
+    })
+    const ops = {
+      listNetworkInterfaces: () => ({
+        'Wi-Fi': [{ address: '192.168.31.88', family: 'IPv4', internal: false, mac: 'ac:de:48:11:22:33' }],
+      }),
+      queryNicProfile: vi.fn(async () => ({ category: 'Private', interfaceAlias: 'Wi-Fi', interfaceIndex: 7 })),
+      queryFirewallRules: vi.fn(async () => ({ allowed: true, reason: 'explicit_allow' })),
+      detectConflictingDsh: vi.fn(async () => ({ hasConflict: false })),
+      spawnDsh: vi.fn(() => {
+        queueMicrotask(() => {
+          // Unrelated URLs (docs, different port, prefix-colliding port 30800) MUST be ignored
+          fakeChild.stderr.emit('data', Buffer.from('Docs: https://docs.example.com/start\n'))
+          fakeChild.stdout.emit('data', Buffer.from('Health proxy: http://127.0.0.1:9999/health http://192.168.31.88:30800/\n'))
+          // Target ready URL split mid-port and mid-path across multiple chunks
+          fakeChild.stdout.emit('data', Buffer.from('Listening on http://192.168.31.88:30'))
+          fakeChild.stdout.emit('data', Buffer.from('80/mobile'))
+          fakeChild.stdout.emit('data', Buffer.from('/workspace?tab=board\r\n'))
+        })
+        return { child: fakeChild, args: ['web', '--host', '192.168.31.88', '--port', '3080', '--no-open'] }
+      }),
+      killProcessTree: vi.fn(async () => {}),
+      killProcessTreeSync: vi.fn(),
+      openBrowser: vi.fn(),
+      getUserSid: vi.fn(async () => 'S-1-5-21-1'),
+    }
+
+    const session = await startMobileWeb(parseCliArgs(['--port', '3080']), ops)
+    expect(session.targetUrl).toBe('http://192.168.31.88:3080/mobile/workspace?tab=board')
+    expect(fakeChild.stdout.listenerCount('data')).toBe(0)
+    expect(fakeChild.stderr.listenerCount('data')).toBe(0)
+    await session.teardownAsync()
+  })
+
   it('enforces Windows Firewall Block-overrides-Allow precedence and ignores unrelated app rules', () => {
     const unrelated = evaluateFirewallRules(
       [{ name: 'Game', enabled: true, direction: 1, protocol: 6, profiles: 2, localPorts: '*', applicationName: 'C:\\Game\\game.exe', action: 1 }],

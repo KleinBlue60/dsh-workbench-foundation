@@ -10,6 +10,7 @@ export type ScreenshotCaptureTier = 'gzip-raw' | 'raw' | 'png'
 const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
 const PIXEL_FORMAT_RGBA_8888 = 1
 const SHOT_FILE_RE = /^shot-.*\.png$/
+const MAX_RAW_SCREENCAP_BYTES = 64 * 1024 * 1024
 
 export const DEFAULT_MAX_SCREENSHOT_FILES = 20
 export const DEFAULT_MAX_SCREENSHOT_AGE_MS = 30 * 60 * 1000
@@ -136,13 +137,13 @@ export async function captureAdaptiveScreenshot(
         if (gzBuf.length < 18 || gzBuf[0] !== 0x1f || gzBuf[1] !== 0x8b) {
           throw new Error('INVALID_GZIP_SCREENCAP')
         }
-        const raw = gunzipSync(gzBuf)
+        const raw = gunzipSync(gzBuf, { maxOutputLength: MAX_RAW_SCREENCAP_BYTES })
         const decoded = decodeRawScreencapToPng(raw)
         if (!decoded) throw new Error('UNSUPPORTED_RAW_SCREENCAP_FORMAT')
         return { pngBuf: decoded.png, width: decoded.width, height: decoded.height, tier }
       }
       if (tier === 'raw') {
-        const raw = await socketClient.exec(target, 'screencap', 20_000, 64 * 1024 * 1024)
+        const raw = await socketClient.exec(target, 'screencap', 20_000, MAX_RAW_SCREENCAP_BYTES)
         const decoded = decodeRawScreencapToPng(raw)
         if (!decoded) throw new Error('UNSUPPORTED_RAW_SCREENCAP_FORMAT')
         return { pngBuf: decoded.png, width: decoded.width, height: decoded.height, tier }

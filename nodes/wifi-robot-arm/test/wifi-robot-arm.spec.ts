@@ -313,4 +313,36 @@ describe('@workbench/node-wifi-robot-arm R2 kinematics, telemetry, dead-man watc
       data: expect.objectContaining({ estopLatched: true, torqueEnabled: false }),
     })
   })
+
+  it('cleans up registered frame and close listeners if transport connect fails', async () => {
+    const frameListeners = new Set<(f: WireFrame) => void>()
+    const closeListeners = new Set<(r?: string) => void>()
+    const failingTransport: TransportChannel = {
+      kind: 'mock-failing',
+      async send() {
+        throw new Error('TRANSPORT_SEND_FAILED')
+      },
+      onFrame(fn) {
+        frameListeners.add(fn)
+        return () => frameListeners.delete(fn)
+      },
+      onClose(fn) {
+        closeListeners.add(fn)
+        return () => closeListeners.delete(fn)
+      },
+      async close() {
+        for (const fn of closeListeners) fn('closed')
+      },
+    }
+
+    const armNode = createWifiRobotArmNode({
+      nodeId: 'wifi-robot-arm-fail',
+      simOptions: { watchdogEnabled: false },
+    })
+    disposers.push(() => armNode.disconnect())
+
+    await expect(armNode.connect(failingTransport)).rejects.toThrow(/TRANSPORT_SEND_FAILED/)
+    expect(frameListeners.size).toBe(0)
+    expect(closeListeners.size).toBe(0)
+  })
 })

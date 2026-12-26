@@ -117,7 +117,7 @@ function parseBounds(raw?: string): UiNodeBounds | undefined {
   }
 }
 
-const NODE_TAG_RE = /<node\b([^>]*?)\/?\s*>/gi
+const NODE_TAG_RE = /<node\b((?:"[^"]*"|'[^']*'|[^>"'])*?)\/?\s*>/gi
 const ATTR_RE = /([a-zA-Z0-9_:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g
 
 /**

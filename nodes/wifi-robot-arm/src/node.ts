@@ -300,7 +300,15 @@ export class WifiRobotArmNode {
     })
   }
 
+  private cleanupTransportListeners(): void {
+    this.unsubTransportFrame?.()
+    this.unsubTransportClose?.()
+    this.unsubTransportFrame = undefined
+    this.unsubTransportClose = undefined
+  }
+
   async connect(transport: TransportChannel): Promise<() => Promise<void>> {
+    this.cleanupTransportListeners()
     this.driver.feedWatchdog()
     this.unsubTransportFrame = transport.onFrame((frame) => {
       this.driver.feedWatchdog()
@@ -314,10 +322,18 @@ export class WifiRobotArmNode {
       this.stopTelemetry()
     })
 
-    await this.node.connect(transport)
-    this.connected = true
-    await this.node.publishState('arm.state', this.driver.getStatus())
-    if (this.autoStartTelemetry) this.startTelemetry()
+    try {
+      await this.node.connect(transport)
+      this.connected = true
+      await this.node.publishState('arm.state', this.driver.getStatus())
+      if (this.autoStartTelemetry) this.startTelemetry()
+    } catch (err) {
+      this.connected = false
+      this.stopTelemetry()
+      this.cleanupTransportListeners()
+      await this.node.disconnect().catch(() => {})
+      throw err
+    }
 
     return () => this.disconnect()
   }
@@ -345,10 +361,7 @@ export class WifiRobotArmNode {
   async disconnect(): Promise<void> {
     this.connected = false
     this.stopTelemetry()
-    this.unsubTransportFrame?.()
-    this.unsubTransportClose?.()
-    this.unsubTransportFrame = undefined
-    this.unsubTransportClose = undefined
+    this.cleanupTransportListeners()
     await this.node.disconnect()
     if (this.ownsDriver) this.driver.dispose()
   }

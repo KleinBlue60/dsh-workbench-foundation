@@ -22,7 +22,11 @@ function writeJson(res, status, body) {
 function hasTokenInQuery(rawUrl) {
   if (!rawUrl) return false;
   try {
-    return new URL(rawUrl, "http://dsh.invalid").searchParams.has("token");
+    const { searchParams } = new URL(rawUrl, "http://dsh.invalid");
+    for (const key of searchParams.keys()) {
+      if (key.toLowerCase() === "token") return true;
+    }
+    return false;
   } catch {
     return /[?&]token(?:=|&|$)/i.test(rawUrl);
   }
@@ -268,7 +272,9 @@ function apply(ctx, config = {}) {
     Math.min(500, Math.trunc(config.maxTrajectoryItems ?? DEFAULT_MAX_TRAJECTORY))
   );
   const now = config.now ?? (() => Date.now());
-  let activeCua = ctx.get?.("cua") ?? ctx.cua ?? ctx.get?.("appCast") ?? ctx.appCast;
+  let activeCua;
+  let subscribedCua;
+  let unsubTrajectory;
   let frameSeq = 0;
   let cachedSnapshot;
   let lastCaptureAtMs = 0;
@@ -279,21 +285,36 @@ function apply(ctx, config = {}) {
       trajectoryRing.shift();
     }
   };
-  let unsubInitialTrajectory;
-  if (typeof activeCua?.onTrajectory === "function") {
-    unsubInitialTrajectory = activeCua.onTrajectory(pushTrajectory);
-  }
+  const detachTrajectory = (svc) => {
+    if (svc !== void 0 && subscribedCua !== svc) return;
+    unsubTrajectory?.();
+    unsubTrajectory = void 0;
+    subscribedCua = void 0;
+  };
+  const bindCuaService = (svc) => {
+    activeCua = svc;
+    if (!svc || typeof svc.onTrajectory !== "function") {
+      detachTrajectory();
+      return;
+    }
+    if (subscribedCua === svc) return;
+    detachTrajectory();
+    const unsub = svc.onTrajectory(pushTrajectory);
+    subscribedCua = svc;
+    unsubTrajectory = typeof unsub === "function" ? unsub : void 0;
+  };
+  const initialCua = ctx.get?.("cua") ?? ctx.cua ?? ctx.get?.("appCast") ?? ctx.appCast;
+  bindCuaService(initialCua);
   ctx.effect?.(() => () => {
-    unsubInitialTrajectory?.();
-    unsubInitialTrajectory = void 0;
+    detachTrajectory();
+    activeCua = void 0;
   });
   ctx.inject(["cua"], (subCtx) => {
     const svc = subCtx.get?.("cua") ?? subCtx.cua;
     if (!svc) return;
-    activeCua = svc;
-    const unsub = svc.onTrajectory?.(pushTrajectory);
+    bindCuaService(svc);
     subCtx.effect?.(() => () => {
-      unsub?.();
+      detachTrajectory(svc);
       if (activeCua === svc) {
         activeCua = void 0;
       }
