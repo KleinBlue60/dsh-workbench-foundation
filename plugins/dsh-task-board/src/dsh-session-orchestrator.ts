@@ -51,10 +51,11 @@ export interface DshSessionControllerLike {
     state?: { cursor?: number; running?: boolean; pendingInput?: unknown }
     output?: { records?: AssistantRecordLike[]; truncated?: boolean }
   }>
-  cancel?: (request: { sessionId: string }, signal?: AbortSignal) => Promise<unknown>
+  cancel?: (request: { sessionId: string }, signal?: AbortSignal) => Promise<unknown> | unknown
 }
 
 export interface DshWorkspaceRegistryLike {
+  findByMainDirectory?: (dirPath: string) => Promise<Array<{ id: string }>>
   create?: (dirPath: string, title?: string) => Promise<{ id: string }>
 }
 
@@ -138,9 +139,16 @@ export class DshSessionOrchestrator {
     }
     for (const [taskId, turn] of this.inFlight) {
       turn.abort.abort()
-      void this.sc.cancel?.({ sessionId: turn.sessionId }).catch(() => {})
+      this.safeCancelSession(turn.sessionId)
       this.inFlight.delete(taskId)
     }
+  }
+
+  private safeCancelSession(sessionId: string): void {
+    if (!sessionId || typeof this.sc.cancel !== 'function') return
+    void Promise.resolve()
+      .then(() => this.sc.cancel?.({ sessionId }))
+      .catch(() => {})
   }
 
   getStatus(): OrchestratorStatus {
@@ -281,9 +289,7 @@ export class DshSessionOrchestrator {
     const active = this.inFlight.get(taskId)
     if (!active) return
     active.abort.abort()
-    if (active.sessionId) {
-      void this.sc.cancel?.({ sessionId: active.sessionId }).catch(() => {})
-    }
+    this.safeCancelSession(active.sessionId)
     this.inFlight.delete(taskId)
   }
 
@@ -355,12 +361,22 @@ export class DshSessionOrchestrator {
 
   private async createRealSession(cwd: string, title: string, nodeId: string, signal: AbortSignal, attachWorkspaceName?: string): Promise<string> {
     let workspaceId: string | undefined
-    if (attachWorkspaceName && typeof this.workspaceRegistry?.create === 'function') {
-      try {
-        const ws = await this.workspaceRegistry.create(cwd, attachWorkspaceName)
-        workspaceId = ws?.id
-      } catch {
-        workspaceId = undefined
+    if (attachWorkspaceName) {
+      if (typeof this.workspaceRegistry?.findByMainDirectory === 'function') {
+        try {
+          const existing = await this.workspaceRegistry.findByMainDirectory(cwd)
+          workspaceId = existing?.[0]?.id
+        } catch {
+          workspaceId = undefined
+        }
+      }
+      if (!workspaceId && typeof this.workspaceRegistry?.create === 'function') {
+        try {
+          const ws = await this.workspaceRegistry.create(cwd, attachWorkspaceName)
+          workspaceId = ws?.id
+        } catch {
+          workspaceId = undefined
+        }
       }
     }
     const created = await this.sc.create(
@@ -448,7 +464,7 @@ export class DshSessionOrchestrator {
         )
       }
       if (abort.signal.aborted || this.stopped) {
-        void this.sc.cancel?.({ sessionId }).catch(() => {})
+        this.safeCancelSession(sessionId)
         return
       }
       this.inFlight.set(taskId, { role: 'explore', specVersion: task.specVersion, sessionId, abort })
@@ -593,7 +609,7 @@ export class DshSessionOrchestrator {
         abort.signal,
       )
       if (abort.signal.aborted || this.stopped) {
-        void this.sc.cancel?.({ sessionId: implSessionId }).catch(() => {})
+        this.safeCancelSession(implSessionId)
         return
       }
       this.inFlight.set(taskId, {
@@ -743,9 +759,7 @@ export class DshSessionOrchestrator {
         pickNodeId: (t, role, forbid) => this.pickNodeId(t, role, forbid),
         createRealSession: (cwd, title, nodeId, sig) =>
           this.createRealSession(cwd, title, nodeId, sig),
-        cancelSession: (sid) => {
-          void this.sc.cancel?.({ sessionId: sid }).catch(() => {})
-        },
+        cancelSession: (sid) => this.safeCancelSession(sid),
         runTurn: (sid, prompt, afterSeq, sig) => this.runTurn(sid, prompt, afterSeq, sig),
         isTaskStillValid: (id, specV, sig) => this.isTaskStillValid(id, specV, sig),
         logWarn: (msg, err) => this.logger?.warn?.(msg, err),

@@ -23,6 +23,7 @@ export interface DshConnectionLike {
     headers: IncomingMessage['headers']
     method?: string
     url?: string
+    transport?: string
     socket?: unknown
   }) => Promise<unknown> | unknown
 }
@@ -47,6 +48,7 @@ export interface DshCordisContext {
   tools?: DshToolRegistryLike
   connection?: DshConnectionLike
   webServer?: DshWebServerLike
+  get?: (name: string) => unknown
   logger?: ((scope?: string) => DshLoggerLike) | DshLoggerLike
   provide?: (name: string, value: unknown) => void
   inject: (deps: string[], callback: (subCtx: DshCordisContext) => void) => void
@@ -79,9 +81,17 @@ function reportGatewayError(ctx: DshCordisContext, scope: string, err: unknown):
   console.error(message, err)
 }
 
+function isNonOwnerPeer(peer: unknown): boolean {
+  if (typeof peer !== 'object' || peer === null || !('principal' in peer)) return false
+  const principal = (peer as { principal?: unknown }).principal
+  if (typeof principal !== 'object' || principal === null) return true
+  return (principal as { kind?: unknown }).kind !== 'owner'
+}
+
 /**
  * Fail-closed DSH connection admission helper.
- * Rejects `{ rejection: 401 | 403 }` (truthy object trap!), `false`, `null`, or missing `admit`.
+ * Rejects `{ rejection: 401 | 403 }` (truthy object trap!), `false`, `null`, missing `admit`,
+ * or non-owner principals (`dsh 0.4.x` multi-principal remote access).
  */
 export async function admitDshRequest(
   connection: DshConnectionLike | undefined,
@@ -98,6 +108,7 @@ export async function admitDshRequest(
     headers: req.headers,
     method: req.method,
     url: req.url,
+    transport: 'http',
     socket: req.socket,
   })
   if (
@@ -112,6 +123,11 @@ export async function admitDshRequest(
     const status = typeof rejectionVal === 'number' ? rejectionVal : 403
     res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' })
     res.end(JSON.stringify({ ok: false, error: status === 401 ? 'Unauthorized' : 'Forbidden' }))
+    return false
+  }
+  if (typeof admission === 'object' && 'peer' in admission && isNonOwnerPeer((admission as { peer?: unknown }).peer)) {
+    res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' })
+    res.end(JSON.stringify({ ok: false, error: 'Forbidden' }))
     return false
   }
 
@@ -173,15 +189,27 @@ export function apply(ctx: DshCordisContext, config: GatewayPluginConfig = {}): 
     subCtx.effect?.(() => dispose)
   })
 
-  ctx.inject(['webServer'], (subCtx) => {
+  ctx.inject(['webServer', 'connection', 'connection.authentication'], (subCtx) => {
     if (!subCtx.webServer) return
     const dispose = subCtx.webServer.register({
       kind: 'prefix',
       path: '/api/workbench-gateway/nodes',
       auth: 'required',
       handler: async (req, res, peer) => {
-        if (peer === undefined) {
-          const admitted = await admitDshRequest(subCtx.connection, req, res)
+        if (peer !== undefined) {
+          if (isNonOwnerPeer(peer)) {
+            res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' })
+            res.end(JSON.stringify({ ok: false, error: 'Forbidden' }))
+            return
+          }
+        } else {
+          let conn: DshConnectionLike | undefined
+          try {
+            conn = (subCtx.get?.('connection') ?? subCtx.connection) as DshConnectionLike | undefined
+          } catch {
+            conn = undefined
+          }
+          const admitted = await admitDshRequest(conn, req, res)
           if (!admitted) return
         }
         res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' })

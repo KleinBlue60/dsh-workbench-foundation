@@ -197,5 +197,5 @@ if (errors.length > 0) {
 }
 
 console.log(
-  `✅ Architecture check passed (${allFiles.length} files, ${cfg.archRules.length} archRules, DSH 0.3.0 manifest valid, maxFileLines <= ${MAX_LINES}).`,
+  `✅ Architecture check passed (${allFiles.length} files, ${cfg.archRules.length} archRules, DSH 0.3.x/0.4.x manifest valid, maxFileLines <= ${MAX_LINES}).`,
 )

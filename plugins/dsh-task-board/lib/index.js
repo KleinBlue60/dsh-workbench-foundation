@@ -2937,10 +2937,14 @@ var DshSessionOrchestrator = class {
     }
     for (const [taskId, turn] of this.inFlight) {
       turn.abort.abort();
-      void this.sc.cancel?.({ sessionId: turn.sessionId }).catch(() => {
-      });
+      this.safeCancelSession(turn.sessionId);
       this.inFlight.delete(taskId);
     }
+  }
+  safeCancelSession(sessionId) {
+    if (!sessionId || typeof this.sc.cancel !== "function") return;
+    void Promise.resolve().then(() => this.sc.cancel?.({ sessionId })).catch(() => {
+    });
   }
   getStatus() {
     return {
@@ -3056,10 +3060,7 @@ var DshSessionOrchestrator = class {
     const active = this.inFlight.get(taskId);
     if (!active) return;
     active.abort.abort();
-    if (active.sessionId) {
-      void this.sc.cancel?.({ sessionId: active.sessionId }).catch(() => {
-      });
-    }
+    this.safeCancelSession(active.sessionId);
     this.inFlight.delete(taskId);
   }
   isTaskStillValid(taskId, expectedSpecVersion, signal) {
@@ -3125,12 +3126,22 @@ var DshSessionOrchestrator = class {
   }
   async createRealSession(cwd, title, nodeId, signal, attachWorkspaceName) {
     let workspaceId;
-    if (attachWorkspaceName && typeof this.workspaceRegistry?.create === "function") {
-      try {
-        const ws = await this.workspaceRegistry.create(cwd, attachWorkspaceName);
-        workspaceId = ws?.id;
-      } catch {
-        workspaceId = void 0;
+    if (attachWorkspaceName) {
+      if (typeof this.workspaceRegistry?.findByMainDirectory === "function") {
+        try {
+          const existing = await this.workspaceRegistry.findByMainDirectory(cwd);
+          workspaceId = existing?.[0]?.id;
+        } catch {
+          workspaceId = void 0;
+        }
+      }
+      if (!workspaceId && typeof this.workspaceRegistry?.create === "function") {
+        try {
+          const ws = await this.workspaceRegistry.create(cwd, attachWorkspaceName);
+          workspaceId = ws?.id;
+        } catch {
+          workspaceId = void 0;
+        }
       }
     }
     const created = await this.sc.create(
@@ -3209,8 +3220,7 @@ var DshSessionOrchestrator = class {
         );
       }
       if (abort.signal.aborted || this.stopped) {
-        void this.sc.cancel?.({ sessionId }).catch(() => {
-        });
+        this.safeCancelSession(sessionId);
         return;
       }
       this.inFlight.set(taskId, { role: "explore", specVersion: task.specVersion, sessionId, abort });
@@ -3345,8 +3355,7 @@ var DshSessionOrchestrator = class {
         abort.signal
       );
       if (abort.signal.aborted || this.stopped) {
-        void this.sc.cancel?.({ sessionId: implSessionId }).catch(() => {
-        });
+        this.safeCancelSession(implSessionId);
         return;
       }
       this.inFlight.set(taskId, {
@@ -3479,10 +3488,7 @@ ${implSummary.slice(0, 600)}`
         resolveProject: (pid) => this.resolveProject(pid),
         pickNodeId: (t, role, forbid) => this.pickNodeId(t, role, forbid),
         createRealSession: (cwd, title, nodeId, sig) => this.createRealSession(cwd, title, nodeId, sig),
-        cancelSession: (sid) => {
-          void this.sc.cancel?.({ sessionId: sid }).catch(() => {
-          });
-        },
+        cancelSession: (sid) => this.safeCancelSession(sid),
         runTurn: (sid, prompt, afterSeq, sig) => this.runTurn(sid, prompt, afterSeq, sig),
         isTaskStillValid: (id, specV, sig) => this.isTaskStillValid(id, specV, sig),
         logWarn: (msg, err) => this.logger?.warn?.(msg, err)

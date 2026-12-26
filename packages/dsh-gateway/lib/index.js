@@ -6307,6 +6307,12 @@ function reportGatewayError(ctx, scope, err) {
   }
   console.error(message, err);
 }
+function isNonOwnerPeer(peer) {
+  if (typeof peer !== "object" || peer === null || !("principal" in peer)) return false;
+  const principal = peer.principal;
+  if (typeof principal !== "object" || principal === null) return true;
+  return principal.kind !== "owner";
+}
 async function admitDshRequest(connection, req, res) {
   if (typeof connection?.admit !== "function") {
     res.writeHead(503, { "Content-Type": "application/json; charset=utf-8" });
@@ -6317,6 +6323,7 @@ async function admitDshRequest(connection, req, res) {
     headers: req.headers,
     method: req.method,
     url: req.url,
+    transport: "http",
     socket: req.socket
   });
   if (admission === false || admission == null || typeof admission === "object" && "rejection" in admission && Boolean(admission.rejection)) {
@@ -6324,6 +6331,11 @@ async function admitDshRequest(connection, req, res) {
     const status = typeof rejectionVal === "number" ? rejectionVal : 403;
     res.writeHead(status, { "Content-Type": "application/json; charset=utf-8" });
     res.end(JSON.stringify({ ok: false, error: status === 401 ? "Unauthorized" : "Forbidden" }));
+    return false;
+  }
+  if (typeof admission === "object" && "peer" in admission && isNonOwnerPeer(admission.peer)) {
+    res.writeHead(403, { "Content-Type": "application/json; charset=utf-8" });
+    res.end(JSON.stringify({ ok: false, error: "Forbidden" }));
     return false;
   }
   return true;
@@ -6372,15 +6384,27 @@ function apply(ctx, config = {}) {
     const dispose = bridge.start();
     subCtx.effect?.(() => dispose);
   });
-  ctx.inject(["webServer"], (subCtx) => {
+  ctx.inject(["webServer", "connection", "connection.authentication"], (subCtx) => {
     if (!subCtx.webServer) return;
     const dispose = subCtx.webServer.register({
       kind: "prefix",
       path: "/api/workbench-gateway/nodes",
       auth: "required",
       handler: async (req, res, peer) => {
-        if (peer === void 0) {
-          const admitted = await admitDshRequest(subCtx.connection, req, res);
+        if (peer !== void 0) {
+          if (isNonOwnerPeer(peer)) {
+            res.writeHead(403, { "Content-Type": "application/json; charset=utf-8" });
+            res.end(JSON.stringify({ ok: false, error: "Forbidden" }));
+            return;
+          }
+        } else {
+          let conn;
+          try {
+            conn = subCtx.get?.("connection") ?? subCtx.connection;
+          } catch {
+            conn = void 0;
+          }
+          const admitted = await admitDshRequest(conn, req, res);
           if (!admitted) return;
         }
         res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });

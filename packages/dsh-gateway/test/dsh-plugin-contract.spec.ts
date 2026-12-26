@@ -170,4 +170,62 @@ describe('@workbench/dsh-gateway DSH 0.3.0 plugin contract', () => {
     expect(toolDisposed).toContain('device__list_capabilities')
     expect(toolDisposed).toContain('device__invoke')
   })
+
+  it('supports DSH 0.4.0-alpha.1 engine range and rejects non-owner principals (403)', async () => {
+    const pkg = JSON.parse(readFileSync(resolve(PKG_ROOT, 'package.json'), 'utf8')) as {
+      engines: { dsh: string }
+    }
+    expect(pkg.engines.dsh).toContain('^0.4.0-alpha.1')
+
+    const builtPath = resolve(PKG_ROOT, 'lib', 'index.js')
+    const mod = (await import(pathToFileURL(builtPath).href)) as {
+      apply: (ctx: DshCordisContext, cfg?: unknown) => void
+    }
+
+    let handler:
+      | ((req: IncomingMessage, res: ServerResponse, peer?: unknown) => Promise<void> | void)
+      | undefined
+    const seenInjectDeps: string[][] = []
+    let capturedTransport: string | undefined
+
+    const mockCtx: DshCordisContext = {
+      inject(deps, cb) {
+        seenInjectDeps.push(deps)
+        if (deps.includes('webServer')) {
+          cb({
+            inject: mockCtx.inject,
+            connection: {
+              admit: async (req) => {
+                capturedTransport = req.transport
+                return { peer: { principal: { kind: 'guest' } } }
+              },
+            },
+            webServer: {
+              register(opts) {
+                handler = opts.handler
+                return () => {}
+              },
+            },
+          })
+        }
+      },
+    }
+
+    mod.apply(mockCtx, { wsEnabled: false })
+    expect(seenInjectDeps.some((d) => d.includes('webServer') && d.includes('connection') && d.includes('connection.authentication'))).toBe(true)
+    expect(handler).toBeDefined()
+
+    const fakeReq = { headers: {} } as IncomingMessage
+
+    // Direct non-owner peer passed by DSH 0.4.x webServer MUST be denied with 403
+    const rGuest = makeMockRes()
+    await handler!(fakeReq, rGuest.res, { principal: { kind: 'guest' } })
+    expect(rGuest.getStatus()).toBe(403)
+
+    // Non-owner peer returned via connection.admit MUST also be denied with 403 and receive transport: 'http'
+    const rAdmitGuest = makeMockRes()
+    await handler!(fakeReq, rAdmitGuest.res)
+    expect(capturedTransport).toBe('http')
+    expect(rAdmitGuest.getStatus()).toBe(403)
+  })
 })
