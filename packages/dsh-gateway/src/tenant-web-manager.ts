@@ -415,7 +415,9 @@ export class TenantWebManager {
       '--port',
       String(requestedPort),
     ]
-    for (const host of cfg.trustedHosts ?? []) {
+    const effectiveTrustedHosts =
+      cfg.trustedHosts !== undefined ? cfg.trustedHosts : ['iroh-tunnel.invalid']
+    for (const host of effectiveTrustedHosts) {
       const trimmed = host.trim()
       if (trimmed) {
         args.push('--trusted-host', trimmed)

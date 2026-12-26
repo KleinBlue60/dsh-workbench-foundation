@@ -2298,7 +2298,7 @@ var require_websocket = __commonJS({
     var net = __require("net");
     var querystring = __require("querystring");
     var tls = __require("tls");
-    var { randomBytes: randomBytes2, createHash: createHash2 } = __require("crypto");
+    var { randomBytes: randomBytes3, createHash: createHash2 } = __require("crypto");
     var { Duplex, Readable } = __require("stream");
     var { URL: URL2 } = __require("url");
     var PerMessageDeflate2 = require_permessage_deflate();
@@ -2852,7 +2852,7 @@ var require_websocket = __commonJS({
         }
       }
       const defaultPort = isSecure ? 443 : 80;
-      const key = randomBytes2(16).toString("base64");
+      const key = randomBytes3(16).toString("base64");
       const request = isSecure ? https.request : http.request;
       const protocolSet = /* @__PURE__ */ new Set();
       let perMessageDeflate;
@@ -5062,7 +5062,7 @@ async function rejectHelloFrame(transport, code, message) {
 function attachTransportWithHandshake(transport, options, host) {
   const timeoutMs = options.handshakeTimeoutMs ?? 1e4;
   const tenantId = normalizeTenantId(options.tenantId);
-  return new Promise((resolve3, reject) => {
+  return new Promise((resolve4, reject) => {
     let settled = false;
     let attachedEntry;
     let attachedNodeKey = "";
@@ -5159,7 +5159,7 @@ function attachTransportWithHandshake(transport, options, host) {
             grantedCapabilities: manifest.provides.map((c) => c.id)
           },
           { priority: "control" }
-        ).then(() => resolve3(cloneReadonlyManifest(manifest))).catch((err) => {
+        ).then(() => resolve4(cloneReadonlyManifest(manifest))).catch((err) => {
           if (attachedEntry) {
             host.removeAttachedNode(nodeKey, attachedEntry, "hello-ack-failed");
           }
@@ -5956,7 +5956,7 @@ var DeviceCapabilityBus = class {
     if (!target.transport) throw new Error(`NODE_UNREACHABLE: ${targetNodeId}`);
     const id = randomUUID();
     let cancelPending;
-    const promise = new Promise((resolve3, reject) => {
+    const promise = new Promise((resolve4, reject) => {
       let finished = false;
       let timer;
       const onAbort = signal ? () => {
@@ -5984,7 +5984,7 @@ var DeviceCapabilityBus = class {
         resolve: (data) => {
           if (finished) return;
           cancel();
-          resolve3(data);
+          resolve4(data);
         },
         reject: (err) => {
           if (finished) return;
@@ -6816,15 +6816,669 @@ function attachDshPreExecuteHooks(host, options) {
   };
 }
 
+// src/iroh-pairing-store.ts
+import { execFileSync } from "node:child_process";
+import { randomBytes, timingSafeEqual } from "node:crypto";
+import {
+  chmodSync,
+  closeSync,
+  constants as fsConstants,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeSync
+} from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+var HEX_64_RE = /^[0-9a-f]{64}$/i;
+var DEFAULT_TICKET_TTL_MS = 6e4;
+var MIN_TICKET_TTL_MS = 1e3;
+var MAX_TICKET_TTL_MS = 3e5;
+var MAX_PENDING_PAIRINGS = 64;
+var MAX_CONSUMED_TOKENS = 256;
+var cachedWinSid;
+function resolvePairingWinSid() {
+  if (process.platform !== "win32") return null;
+  if (cachedWinSid !== void 0) return cachedWinSid;
+  try {
+    const out = execFileSync("whoami", ["/user", "/fo", "csv", "/nh"], {
+      encoding: "utf8",
+      windowsHide: true,
+      timeout: 5e3,
+      stdio: ["ignore", "pipe", "ignore"]
+    }).trim();
+    const match = /"(S-\d-\d+(?:-\d+)+)"/.exec(out) ?? /(S-\d-\d+(?:-\d+)+)/.exec(out);
+    cachedWinSid = match?.[1] ?? null;
+  } catch {
+    cachedWinSid = null;
+  }
+  return cachedWinSid;
+}
+function applyPairingOwnerAcl(targetPath, isDirectory) {
+  if (process.platform === "win32") {
+    const sid = resolvePairingWinSid();
+    if (!sid) return;
+    const grant = isDirectory ? `*${sid}:(OI)(CI)(F)` : `*${sid}:(F)`;
+    try {
+      execFileSync("icacls", [targetPath, "/inheritance:r", "/grant:r", grant], {
+        windowsHide: true,
+        timeout: 5e3,
+        stdio: ["ignore", "ignore", "ignore"]
+      });
+    } catch {
+    }
+    return;
+  }
+  try {
+    chmodSync(targetPath, isDirectory ? 448 : 384);
+  } catch {
+  }
+}
+function writeFileAtomicOwnerOnly(filePath, content) {
+  const dir = dirname(filePath);
+  mkdirSync(dir, { recursive: true, mode: 448 });
+  applyPairingOwnerAcl(dir, true);
+  const tmpPath = `${filePath}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`;
+  const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL;
+  const fd = openSync(tmpPath, flags, 384);
+  try {
+    writeSync(fd, content, 0, "utf8");
+  } finally {
+    closeSync(fd);
+  }
+  applyPairingOwnerAcl(tmpPath, false);
+  renameSync(tmpPath, filePath);
+  applyPairingOwnerAcl(filePath, false);
+}
+function safeTokenEqual(a, b) {
+  const bufA = Buffer.from(a, "utf8");
+  const bufB = Buffer.from(b, "utf8");
+  if (bufA.length !== bufB.length) return false;
+  return timingSafeEqual(bufA, bufB);
+}
+function normalizePairingEndpointId(endpointId) {
+  const norm = endpointId.trim().toLowerCase();
+  if (!HEX_64_RE.test(norm)) {
+    throw new Error("INVALID_ENDPOINT_ID: endpointId must be 64 hex chars (Ed25519 public key)");
+  }
+  return norm;
+}
+var IrohPairingStore = class {
+  storeDir;
+  peersFilePath;
+  ticketFilePath;
+  now;
+  peers = /* @__PURE__ */ new Map();
+  revocations = /* @__PURE__ */ new Map();
+  pending = /* @__PURE__ */ new Map();
+  consumedTokens = /* @__PURE__ */ new Set();
+  consumedOrder = [];
+  activeTicket;
+  constructor(options = {}) {
+    const baseHome = options.dshHome ?? process.env.DSH_HOME ?? join(homedir(), ".dsh");
+    this.storeDir = resolve(options.storeDir ?? join(baseHome, "workbench-gateway"));
+    this.peersFilePath = join(this.storeDir, "peers.json");
+    this.ticketFilePath = join(this.storeDir, "pairing-ticket.json");
+    this.now = options.now ?? (() => Date.now());
+    this.loadFromDisk();
+  }
+  loadFromDisk() {
+    if (!existsSync(this.peersFilePath)) return;
+    let raw;
+    try {
+      raw = JSON.parse(readFileSync(this.peersFilePath, "utf8"));
+    } catch (err) {
+      throw new Error(
+        `PAIRING_STORE_CORRUPT: failed to parse ${this.peersFilePath}: ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+    if (!raw || typeof raw !== "object" || raw.schemaVersion !== 1) {
+      throw new Error(`PAIRING_STORE_CORRUPT: unsupported schema in ${this.peersFilePath}`);
+    }
+    const data = raw;
+    if (data.revocations && typeof data.revocations === "object") {
+      for (const [id, rec] of Object.entries(data.revocations)) {
+        if (!HEX_64_RE.test(id) || !rec || typeof rec !== "object") continue;
+        const norm = id.toLowerCase();
+        this.revocations.set(norm, {
+          endpointId: norm,
+          revokedAtMs: typeof rec.revokedAtMs === "number" ? rec.revokedAtMs : 0,
+          revokedBy: typeof rec.revokedBy === "string" ? rec.revokedBy : void 0,
+          reason: typeof rec.reason === "string" ? rec.reason : void 0
+        });
+      }
+    }
+    if (data.peers && typeof data.peers === "object") {
+      for (const [id, rec] of Object.entries(data.peers)) {
+        if (!HEX_64_RE.test(id) || !rec || typeof rec !== "object") continue;
+        const norm = id.toLowerCase();
+        if (this.revocations.has(norm)) continue;
+        this.peers.set(norm, {
+          endpointId: norm,
+          label: typeof rec.label === "string" ? rec.label : void 0,
+          tenantId: typeof rec.tenantId === "string" ? rec.tenantId : void 0,
+          allowedNodeIds: Array.isArray(rec.allowedNodeIds) ? rec.allowedNodeIds.filter((x) => typeof x === "string") : void 0,
+          tunnelTargetPort: typeof rec.tunnelTargetPort === "number" && Number.isInteger(rec.tunnelTargetPort) ? rec.tunnelTargetPort : void 0,
+          approvedAtMs: typeof rec.approvedAtMs === "number" ? rec.approvedAtMs : 0,
+          approvedBy: typeof rec.approvedBy === "string" ? rec.approvedBy : void 0
+        });
+      }
+    }
+  }
+  persist() {
+    const payload = {
+      schemaVersion: 1,
+      updatedAtMs: this.now(),
+      peers: Object.fromEntries(this.peers.entries()),
+      revocations: Object.fromEntries(this.revocations.entries())
+    };
+    writeFileAtomicOwnerOnly(this.peersFilePath, `${JSON.stringify(payload, null, 2)}
+`);
+  }
+  recordConsumedToken(token) {
+    if (this.consumedTokens.has(token)) return;
+    this.consumedTokens.add(token);
+    this.consumedOrder.push(token);
+    while (this.consumedOrder.length > MAX_CONSUMED_TOKENS) {
+      const oldest = this.consumedOrder.shift();
+      if (oldest) this.consumedTokens.delete(oldest);
+    }
+  }
+  unlinkTicketFileSafe() {
+    try {
+      if (existsSync(this.ticketFilePath)) {
+        unlinkSync(this.ticketFilePath);
+      }
+    } catch {
+    }
+  }
+  listPeers() {
+    return Array.from(this.peers.values()).map((p) => ({ ...p, allowedNodeIds: p.allowedNodeIds ? [...p.allowedNodeIds] : void 0 })).sort((a, b) => a.endpointId.localeCompare(b.endpointId));
+  }
+  listRevocations() {
+    return Array.from(this.revocations.values()).map((r) => ({ ...r })).sort((a, b) => b.revokedAtMs - a.revokedAtMs);
+  }
+  listPendingPairings() {
+    return Array.from(this.pending.values()).map((p) => ({ ...p })).sort((a, b) => b.receivedAtMs - a.receivedAtMs);
+  }
+  getPeer(endpointId) {
+    const norm = endpointId.trim().toLowerCase();
+    if (!HEX_64_RE.test(norm) || this.revocations.has(norm)) return void 0;
+    const found = this.peers.get(norm);
+    return found ? { ...found } : void 0;
+  }
+  isPeerAllowed(endpointId) {
+    const norm = endpointId.trim().toLowerCase();
+    return HEX_64_RE.test(norm) && this.peers.has(norm) && !this.revocations.has(norm);
+  }
+  isPeerRevoked(endpointId) {
+    const norm = endpointId.trim().toLowerCase();
+    return HEX_64_RE.test(norm) && this.revocations.has(norm);
+  }
+  isPairingWindowOpen() {
+    if (!this.activeTicket) return false;
+    if (this.now() >= this.activeTicket.expiresAtMs) {
+      this.closePairingWindow();
+      return false;
+    }
+    return true;
+  }
+  openPairingWindow(opts = {}) {
+    const rawTtl = opts.ttlMs ?? DEFAULT_TICKET_TTL_MS;
+    const ttlMs = Math.min(MAX_TICKET_TTL_MS, Math.max(MIN_TICKET_TTL_MS, Math.trunc(rawTtl)));
+    const createdAtMs = this.now();
+    const expiresAtMs = createdAtMs + ttlMs;
+    const ticketId = randomBytes(12).toString("hex");
+    const token = randomBytes(24).toString("base64url");
+    const fileRecord = {
+      v: 1,
+      ticketId,
+      token,
+      createdAtMs,
+      expiresAtMs
+    };
+    writeFileAtomicOwnerOnly(this.ticketFilePath, `${JSON.stringify(fileRecord)}
+`);
+    const session = {
+      ticketId,
+      token,
+      createdAtMs,
+      expiresAtMs,
+      ttlMs,
+      ticketFilePath: this.ticketFilePath
+    };
+    this.activeTicket = session;
+    return { ...session };
+  }
+  closePairingWindow() {
+    this.activeTicket = void 0;
+    this.unlinkTicketFileSafe();
+  }
+  /**
+   * Reads the persisted single-use pairing ticket file and unlinks it immediately on first read.
+   */
+  readTicketFileOnce() {
+    if (!existsSync(this.ticketFilePath)) return null;
+    let raw;
+    try {
+      raw = readFileSync(this.ticketFilePath, "utf8");
+    } finally {
+      this.unlinkTicketFileSafe();
+    }
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed.v === 1 && typeof parsed.ticketId === "string" && typeof parsed.token === "string" && typeof parsed.createdAtMs === "number" && typeof parsed.expiresAtMs === "number") {
+        return {
+          ticketId: parsed.ticketId,
+          token: parsed.token,
+          createdAtMs: parsed.createdAtMs,
+          expiresAtMs: parsed.expiresAtMs
+        };
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+  consumePairingTicket(providedToken) {
+    const trimmed = providedToken.trim();
+    if (!trimmed) {
+      return { ok: false, code: "INVALID_PAIRING_TOKEN", message: "Pairing token must not be empty" };
+    }
+    if (this.consumedTokens.has(trimmed)) {
+      return { ok: false, code: "TICKET_REPLAYED", message: "Pairing ticket has already been used" };
+    }
+    const diskRecord = this.readTicketFileOnce();
+    const candidate = diskRecord ?? this.activeTicket;
+    if (!candidate) {
+      return { ok: false, code: "TICKET_EXPIRED", message: "No active pairing window" };
+    }
+    const nowMs = this.now();
+    if (nowMs >= candidate.expiresAtMs) {
+      this.activeTicket = void 0;
+      return { ok: false, code: "TICKET_EXPIRED", message: "Pairing ticket has expired" };
+    }
+    if (!safeTokenEqual(candidate.token, trimmed)) {
+      if (diskRecord && this.activeTicket && this.activeTicket.ticketId === diskRecord.ticketId) {
+        writeFileAtomicOwnerOnly(
+          this.ticketFilePath,
+          `${JSON.stringify({ v: 1, ...diskRecord })}
+`
+        );
+      }
+      return { ok: false, code: "INVALID_PAIRING_TOKEN", message: "Invalid pairing token" };
+    }
+    this.activeTicket = void 0;
+    this.unlinkTicketFileSafe();
+    this.recordConsumedToken(trimmed);
+    return { ok: true, ticketId: candidate.ticketId, expiresAtMs: candidate.expiresAtMs };
+  }
+  recordPendingPairing(endpointId, token, label) {
+    let norm;
+    try {
+      norm = normalizePairingEndpointId(endpointId);
+    } catch (err) {
+      return {
+        ok: false,
+        code: "INVALID_ENDPOINT_ID",
+        message: err instanceof Error ? err.message : String(err)
+      };
+    }
+    if (this.revocations.has(norm)) {
+      return {
+        ok: false,
+        code: "PEER_REVOKED",
+        message: "Peer is revoked by tombstone and cannot pair silently"
+      };
+    }
+    const consumed = this.consumePairingTicket(token);
+    if (!consumed.ok) return consumed;
+    const cleanedLabel = label?.trim().slice(0, 64) || void 0;
+    const entry = {
+      endpointId: norm,
+      label: cleanedLabel,
+      receivedAtMs: this.now(),
+      ticketId: consumed.ticketId
+    };
+    if (this.pending.size >= MAX_PENDING_PAIRINGS && !this.pending.has(norm)) {
+      const oldestKey = this.pending.keys().next().value;
+      if (oldestKey) this.pending.delete(oldestKey);
+    }
+    this.pending.set(norm, entry);
+    return { ok: true, pending: { ...entry } };
+  }
+  approvePeer(endpointId, opts = {}) {
+    const norm = normalizePairingEndpointId(endpointId);
+    if (this.revocations.has(norm) && !opts.allowReapproveRevoked) {
+      throw new Error(
+        `PEER_REVOKED: peer ${norm} is blocked by revocation tombstone (pass allowReapproveRevoked: true to override explicitly)`
+      );
+    }
+    if (opts.tunnelTargetPort !== void 0 && (!Number.isInteger(opts.tunnelTargetPort) || opts.tunnelTargetPort < 1 || opts.tunnelTargetPort > 65535)) {
+      throw new Error(`INVALID_TUNNEL_PORT: invalid port ${String(opts.tunnelTargetPort)}`);
+    }
+    const pendingEntry = this.pending.get(norm);
+    this.revocations.delete(norm);
+    this.pending.delete(norm);
+    const record = {
+      endpointId: norm,
+      label: opts.label?.trim().slice(0, 64) || pendingEntry?.label,
+      tenantId: opts.tenantId?.trim() || void 0,
+      allowedNodeIds: opts.allowedNodeIds ? [...opts.allowedNodeIds] : void 0,
+      tunnelTargetPort: opts.tunnelTargetPort,
+      approvedAtMs: this.now(),
+      approvedBy: opts.approvedBy ?? "owner"
+    };
+    this.peers.set(norm, record);
+    this.persist();
+    return { ...record };
+  }
+  revokePeer(endpointId, opts = {}) {
+    const norm = normalizePairingEndpointId(endpointId);
+    this.peers.delete(norm);
+    this.pending.delete(norm);
+    const tombstone = {
+      endpointId: norm,
+      revokedAtMs: this.now(),
+      revokedBy: opts.revokedBy ?? "owner",
+      reason: opts.reason?.trim().slice(0, 120) || "revoked-by-owner"
+    };
+    this.revocations.set(norm, tombstone);
+    this.persist();
+    return { ...tombstone };
+  }
+};
+
+// src/http-pairing-routes.ts
+var MAX_JSON_BODY_BYTES = 16 * 1024;
+var PAIRING_ALPN = "workbench/pair/v1";
+function writeJson(res, status, body) {
+  res.writeHead(status, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store"
+  });
+  res.end(JSON.stringify(body));
+}
+async function readJsonBody(req) {
+  if (req.readableEnded || typeof req.on !== "function") {
+    return { ok: true, data: {} };
+  }
+  const chunks = [];
+  let total = 0;
+  return new Promise((resolve4) => {
+    let settled = false;
+    const finish = (val) => {
+      if (settled) return;
+      settled = true;
+      resolve4(val);
+    };
+    req.on("data", (chunk) => {
+      const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
+      total += buf.length;
+      if (total > MAX_JSON_BODY_BYTES) {
+        finish({
+          ok: false,
+          status: 413,
+          code: "BODY_TOO_LARGE",
+          message: `Request body exceeds ${MAX_JSON_BODY_BYTES} bytes`
+        });
+        return;
+      }
+      chunks.push(buf);
+    });
+    req.on("end", () => {
+      if (chunks.length === 0) {
+        finish({ ok: true, data: {} });
+        return;
+      }
+      try {
+        const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          finish({
+            ok: false,
+            status: 400,
+            code: "INVALID_BODY",
+            message: "JSON body must be an object"
+          });
+          return;
+        }
+        finish({ ok: true, data: parsed });
+      } catch {
+        finish({
+          ok: false,
+          status: 400,
+          code: "INVALID_JSON",
+          message: "Malformed JSON body"
+        });
+      }
+    });
+    req.on("error", () => {
+      finish({
+        ok: false,
+        status: 400,
+        code: "READ_ERROR",
+        message: "Failed to read request body"
+      });
+    });
+  });
+}
+function resolveConn(connection) {
+  return typeof connection === "function" ? connection() : connection;
+}
+function registerIrohPairingRoutes(options) {
+  const { webServer, store, irohController } = options;
+  const admit = options.admitOwner ?? admitOwnerRequest;
+  const disposePeers = webServer.register({
+    kind: "exact",
+    path: "/api/workbench-gateway/iroh/peers",
+    auth: "required",
+    handler: async (req, res, peer) => {
+      if (!await admit(resolveConn(options.connection), req, res, peer)) return;
+      if (req.method && req.method.toUpperCase() !== "GET") {
+        writeJson(res, 405, { ok: false, code: "METHOD_NOT_ALLOWED", error: "Expected GET" });
+        return;
+      }
+      const pendingMap = /* @__PURE__ */ new Map();
+      for (const item of store.listPendingPairings()) {
+        pendingMap.set(item.endpointId, item);
+      }
+      if (irohController?.listPendingPairings) {
+        const livePending = await irohController.listPendingPairings();
+        for (const item of livePending) {
+          const norm = item.endpointId.trim().toLowerCase();
+          if (!store.isPeerRevoked(norm) && !pendingMap.has(norm)) {
+            pendingMap.set(norm, {
+              endpointId: norm,
+              label: item.label,
+              receivedAtMs: item.receivedAtMs,
+              ticketId: "live-alpn"
+            });
+          }
+        }
+      }
+      const status = irohController?.getStatus?.();
+      writeJson(res, 200, {
+        ok: true,
+        endpointId: status?.endpointId ?? null,
+        pairingWindowOpen: store.isPairingWindowOpen(),
+        peers: store.listPeers(),
+        pendingPairings: Array.from(pendingMap.values()),
+        revocations: store.listRevocations()
+      });
+    }
+  });
+  const disposeOpen = webServer.register({
+    kind: "exact",
+    path: "/api/workbench-gateway/iroh/pairing/open",
+    auth: "required",
+    handler: async (req, res, peer) => {
+      if (!await admit(resolveConn(options.connection), req, res, peer)) return;
+      if (req.method && req.method.toUpperCase() !== "POST") {
+        writeJson(res, 405, { ok: false, code: "METHOD_NOT_ALLOWED", error: "Expected POST" });
+        return;
+      }
+      const parsed = await readJsonBody(req);
+      if (!parsed.ok) {
+        writeJson(res, parsed.status, { ok: false, code: parsed.code, error: parsed.message });
+        return;
+      }
+      const ttlMs = typeof parsed.data.ttlMs === "number" && Number.isFinite(parsed.data.ttlMs) ? parsed.data.ttlMs : void 0;
+      const session = store.openPairingWindow({ ttlMs });
+      let pairingTicket;
+      if (irohController?.openPairingWindow) {
+        try {
+          pairingTicket = await irohController.openPairingWindow(session.token, session.ttlMs);
+        } catch (err) {
+          store.closePairingWindow();
+          writeJson(res, 503, {
+            ok: false,
+            code: "IROH_UNAVAILABLE",
+            error: err instanceof Error ? err.message : String(err)
+          });
+          return;
+        }
+      }
+      writeJson(res, 200, {
+        ok: true,
+        alpn: PAIRING_ALPN,
+        ticketId: session.ticketId,
+        token: session.token,
+        pairingTicket: pairingTicket ?? null,
+        createdAtMs: session.createdAtMs,
+        expiresAtMs: session.expiresAtMs,
+        ttlMs: session.ttlMs
+      });
+    }
+  });
+  const disposeApprove = webServer.register({
+    kind: "exact",
+    path: "/api/workbench-gateway/iroh/peers/approve",
+    auth: "required",
+    handler: async (req, res, peer) => {
+      if (!await admit(resolveConn(options.connection), req, res, peer)) return;
+      if (req.method && req.method.toUpperCase() !== "POST") {
+        writeJson(res, 405, { ok: false, code: "METHOD_NOT_ALLOWED", error: "Expected POST" });
+        return;
+      }
+      const parsed = await readJsonBody(req);
+      if (!parsed.ok) {
+        writeJson(res, parsed.status, { ok: false, code: parsed.code, error: parsed.message });
+        return;
+      }
+      const rawId = typeof parsed.data.endpointId === "string" ? parsed.data.endpointId : "";
+      let normId;
+      try {
+        normId = normalizePairingEndpointId(rawId);
+      } catch (err) {
+        writeJson(res, 400, {
+          ok: false,
+          code: "INVALID_ENDPOINT_ID",
+          error: err instanceof Error ? err.message : String(err)
+        });
+        return;
+      }
+      const allowReapproveRevoked = parsed.data.allowReapproveRevoked === true;
+      if (store.isPeerRevoked(normId) && !allowReapproveRevoked) {
+        writeJson(res, 403, {
+          ok: false,
+          code: "PEER_REVOKED",
+          error: "Peer is blocked by a persisted revocation tombstone"
+        });
+        return;
+      }
+      const label = typeof parsed.data.label === "string" ? parsed.data.label : void 0;
+      const tenantId = typeof parsed.data.tenantId === "string" ? parsed.data.tenantId : void 0;
+      const allowedNodeIds = Array.isArray(parsed.data.allowedNodeIds) ? parsed.data.allowedNodeIds.filter((x) => typeof x === "string") : void 0;
+      const tunnelTargetPort = typeof parsed.data.tunnelTargetPort === "number" ? parsed.data.tunnelTargetPort : void 0;
+      if (irohController) {
+        try {
+          await irohController.allowPeer(
+            normId,
+            tenantId ? { tenantId, allowedNodeIds, tunnelTargetPort } : void 0
+          );
+        } catch (err) {
+          writeJson(res, 502, {
+            ok: false,
+            code: "IROH_ALLOW_FAILED",
+            error: err instanceof Error ? err.message : String(err)
+          });
+          return;
+        }
+      }
+      try {
+        const record = store.approvePeer(normId, {
+          label,
+          tenantId,
+          allowedNodeIds,
+          tunnelTargetPort,
+          allowReapproveRevoked
+        });
+        writeJson(res, 200, { ok: true, peer: record });
+      } catch (err) {
+        writeJson(res, 400, {
+          ok: false,
+          code: "APPROVE_FAILED",
+          error: err instanceof Error ? err.message : String(err)
+        });
+      }
+    }
+  });
+  const disposeRevoke = webServer.register({
+    kind: "exact",
+    path: "/api/workbench-gateway/iroh/peers/revoke",
+    auth: "required",
+    handler: async (req, res, peer) => {
+      if (!await admit(resolveConn(options.connection), req, res, peer)) return;
+      if (req.method && req.method.toUpperCase() !== "POST") {
+        writeJson(res, 405, { ok: false, code: "METHOD_NOT_ALLOWED", error: "Expected POST" });
+        return;
+      }
+      const parsed = await readJsonBody(req);
+      if (!parsed.ok) {
+        writeJson(res, parsed.status, { ok: false, code: parsed.code, error: parsed.message });
+        return;
+      }
+      const rawId = typeof parsed.data.endpointId === "string" ? parsed.data.endpointId : "";
+      let normId;
+      try {
+        normId = normalizePairingEndpointId(rawId);
+      } catch (err) {
+        writeJson(res, 400, {
+          ok: false,
+          code: "INVALID_ENDPOINT_ID",
+          error: err instanceof Error ? err.message : String(err)
+        });
+        return;
+      }
+      const reason = typeof parsed.data.reason === "string" ? parsed.data.reason : void 0;
+      const revocation = store.revokePeer(normId, { reason });
+      if (irohController) {
+        await irohController.revokePeer(normId).catch(() => {
+        });
+      }
+      writeJson(res, 200, { ok: true, revocation });
+    }
+  });
+  return () => {
+    disposePeers();
+    disposeOpen();
+    disposeApprove();
+    disposeRevoke();
+  };
+}
+
 // src/iroh-gateway.ts
-import { existsSync as existsSync2, readFileSync as readFileSync2, realpathSync as realpathSync2 } from "node:fs";
-import { dirname as dirname2, parse, resolve as resolve2 } from "node:path";
+import { existsSync as existsSync3, readFileSync as readFileSync3, realpathSync as realpathSync2 } from "node:fs";
+import { dirname as dirname3, parse, resolve as resolve3 } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 // src/tenant-web-manager.ts
 import { execFile, spawn } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, unlinkSync } from "node:fs";
-import { delimiter, dirname, isAbsolute, resolve, sep } from "node:path";
+import { existsSync as existsSync2, lstatSync, mkdirSync as mkdirSync2, readdirSync, readFileSync as readFileSync2, realpathSync, rmSync, unlinkSync as unlinkSync2 } from "node:fs";
+import { delimiter, dirname as dirname2, isAbsolute, resolve as resolve2, sep } from "node:path";
 var TENANT_SEGMENT_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 var READY_URL_RE = /https?:\/\/(?:127\.0\.0\.1|localhost):(\d{1,5})(\/[^\s"'<>]*)?/i;
 var READY_URL_COMPLETE_PARTIAL_RE = /(https?:\/\/(?:127\.0\.0\.1|localhost):(\d{1,5})(\/[^\s"'<>]*)?)(?=\s)/i;
@@ -6893,7 +7547,7 @@ function assertSafeExtraArgs(extraArgs) {
 }
 function parseDshCmdShim(cmdContent, cmdDir) {
   const normalizedDir = cmdDir.endsWith(sep) ? cmdDir : `${cmdDir}${sep}`;
-  const expandDp0 = (raw) => resolve(raw.replace(/%~dp0/gi, normalizedDir));
+  const expandDp0 = (raw) => resolve2(raw.replace(/%~dp0/gi, normalizedDir));
   const exposeMatch = cmdContent.match(
     /"([^"]+\.exe)"\s+--expose-internals\s+"([^"]+\.js)"/i
   );
@@ -6928,11 +7582,11 @@ function resolveDshCommand() {
   const candidates = process.platform === "win32" ? ["dsh.cmd", "dsh.bat", "dsh"] : ["dsh"];
   for (const dir of dirs) {
     for (const file of candidates) {
-      const full = resolve(dir, file);
-      if (!existsSync(full)) continue;
+      const full = resolve2(dir, file);
+      if (!existsSync2(full)) continue;
       if (process.platform === "win32" && /\.(cmd|bat)$/i.test(file)) {
-        const content = readFileSync(full, "utf8");
-        return parseDshCmdShim(content, dirname(full));
+        const content = readFileSync2(full, "utf8");
+        return parseDshCmdShim(content, dirname2(full));
       }
       return { command: full, argsPrefix: [] };
     }
@@ -7001,7 +7655,7 @@ async function killProcessTree(pid, child) {
   });
 }
 function cleanupDirectorySafe(dirPath) {
-  if (!existsSync(dirPath)) return;
+  if (!existsSync2(dirPath)) return;
   let stat;
   try {
     stat = lstatSync(dirPath);
@@ -7009,7 +7663,7 @@ function cleanupDirectorySafe(dirPath) {
     return;
   }
   if (stat.isSymbolicLink()) {
-    unlinkSync(dirPath);
+    unlinkSync2(dirPath);
     return;
   }
   if (!stat.isDirectory()) {
@@ -7017,11 +7671,11 @@ function cleanupDirectorySafe(dirPath) {
     return;
   }
   for (const entry of readdirSync(dirPath)) {
-    const childPath = resolve(dirPath, entry);
+    const childPath = resolve2(dirPath, entry);
     try {
       const childStat = lstatSync(childPath);
       if (childStat.isSymbolicLink()) {
-        unlinkSync(childPath);
+        unlinkSync2(childPath);
       } else if (childStat.isDirectory()) {
         cleanupDirectorySafe(childPath);
       } else {
@@ -7085,22 +7739,22 @@ var TenantWebManager = class {
     if (!options.baseHomeDir?.trim()) {
       throw new Error("INVALID_BASE_HOME_DIR: baseHomeDir must be non-empty");
     }
-    this.baseHomeDir = resolve(options.baseHomeDir);
+    this.baseHomeDir = resolve2(options.baseHomeDir);
     this.dshCommand = options.dshCommand;
     this.startupTimeoutMs = options.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS;
   }
   resolveTenantHome(tenantId, explicitHome) {
     if (explicitHome !== void 0) {
-      const absHome = resolve(explicitHome);
-      mkdirSync(absHome, { recursive: true });
+      const absHome = resolve2(explicitHome);
+      mkdirSync2(absHome, { recursive: true });
       const realHome = realpathSync(absHome);
       this.assertUniqueHome(tenantId, realHome);
       return realHome;
     }
-    mkdirSync(this.baseHomeDir, { recursive: true });
+    mkdirSync2(this.baseHomeDir, { recursive: true });
     const realBase = realpathSync(this.baseHomeDir);
-    const candidate = resolve(realBase, tenantId);
-    mkdirSync(candidate, { recursive: true });
+    const candidate = resolve2(realBase, tenantId);
+    mkdirSync2(candidate, { recursive: true });
     const realCandidate = realpathSync(candidate);
     if (!isSubPath(realBase, realCandidate)) {
       throw new Error(
@@ -7145,7 +7799,8 @@ var TenantWebManager = class {
       "--port",
       String(requestedPort)
     ];
-    for (const host of cfg.trustedHosts ?? []) {
+    const effectiveTrustedHosts = cfg.trustedHosts !== void 0 ? cfg.trustedHosts : ["iroh-tunnel.invalid"];
+    for (const host of effectiveTrustedHosts) {
       const trimmed = host.trim();
       if (trimmed) {
         args.push("--trusted-host", trimmed);
@@ -7375,10 +8030,10 @@ function extractExportTarget(val) {
   return void 0;
 }
 function resolvePackageEsmEntry(pkgDir) {
-  const pkgJsonPath = resolve2(pkgDir, "package.json");
-  if (!existsSync2(pkgJsonPath)) return void 0;
+  const pkgJsonPath = resolve3(pkgDir, "package.json");
+  if (!existsSync3(pkgJsonPath)) return void 0;
   try {
-    const pkg = JSON.parse(readFileSync2(pkgJsonPath, "utf8"));
+    const pkg = JSON.parse(readFileSync3(pkgJsonPath, "utf8"));
     let rel;
     if (typeof pkg.exports === "string") {
       rel = pkg.exports;
@@ -7388,8 +8043,8 @@ function resolvePackageEsmEntry(pkgDir) {
     if (!rel && typeof pkg.main === "string") {
       rel = pkg.main;
     }
-    const candidate = resolve2(pkgDir, rel ?? "./dist/index.js");
-    return existsSync2(candidate) ? candidate : void 0;
+    const candidate = resolve3(pkgDir, rel ?? "./dist/index.js");
+    return existsSync3(candidate) ? candidate : void 0;
   } catch {
     return void 0;
   }
@@ -7401,18 +8056,18 @@ function findRealpathFallbackEntry() {
   } catch {
     return void 0;
   }
-  let dir = dirname2(realEntry);
+  let dir = dirname3(realEntry);
   const root = parse(dir).root;
   while (true) {
-    const nmPkgDir = resolve2(dir, "node_modules", "@workbench", "transport-iroh");
+    const nmPkgDir = resolve3(dir, "node_modules", "@workbench", "transport-iroh");
     const entry = resolvePackageEsmEntry(nmPkgDir);
     if (entry) return entry;
     if (dir === root) break;
-    const parent = dirname2(dir);
+    const parent = dirname3(dir);
     if (parent === dir) break;
     dir = parent;
   }
-  const siblingPkgDir = resolve2(dirname2(realEntry), "..", "..", "transport-iroh");
+  const siblingPkgDir = resolve3(dirname3(realEntry), "..", "..", "transport-iroh");
   return resolvePackageEsmEntry(siblingPkgDir);
 }
 async function loadIrohTransportModule() {
@@ -7881,12 +8536,12 @@ var StdioTransport = class {
     if (Buffer.byteLength(line, "utf8") > this.maxLineBytes) {
       throw new Error(`Outgoing frame exceeds maxLineBytes (${this.maxLineBytes})`);
     }
-    await new Promise((resolve3, reject) => {
+    await new Promise((resolve4, reject) => {
       this.output.write(line, "utf8", (err) => {
         if (err)
           reject(err);
         else
-          resolve3();
+          resolve4();
       });
     });
   }
@@ -7957,12 +8612,12 @@ async function killProcessTreeAsync(child) {
   const pid = child.pid;
   if (!pid || pid <= 0) return;
   if (process.platform === "win32") {
-    const failed = await new Promise((resolve3) => {
+    const failed = await new Promise((resolve4) => {
       execFile2(
         "taskkill",
         ["/PID", String(pid), "/T", "/F"],
         { windowsHide: true, timeout: 5e3 },
-        (err) => resolve3(Boolean(err))
+        (err) => resolve4(Boolean(err))
       );
     });
     if (failed && child.exitCode === null && child.signalCode === null) {
@@ -8058,12 +8713,12 @@ var StdioNodeHost = class {
     if (record.child.exitCode !== null || record.child.killed) {
       return;
     }
-    const exited = await new Promise((resolve3) => {
-      const timer = setTimeout(() => resolve3(false), 600);
+    const exited = await new Promise((resolve4) => {
+      const timer = setTimeout(() => resolve4(false), 600);
       timer.unref?.();
       record.child.once("exit", () => {
         clearTimeout(timer);
-        resolve3(true);
+        resolve4(true);
       });
     });
     if (!exited) {
@@ -8077,7 +8732,7 @@ var StdioNodeHost = class {
 };
 
 // src/ws-gateway.ts
-import { randomBytes, timingSafeEqual } from "node:crypto";
+import { randomBytes as randomBytes2, timingSafeEqual as timingSafeEqual2 } from "node:crypto";
 import { createServer } from "node:http";
 var WORKBENCH_WS_SUBPROTOCOL = "workbench.v2";
 var DEFAULT_MAX_PAYLOAD2 = 4 * 1024 * 1024;
@@ -8171,7 +8826,7 @@ function safeTokenEquals(a, b) {
   const bufA = Buffer.from(a, "utf8");
   const bufB = Buffer.from(b, "utf8");
   if (bufA.length !== bufB.length) return false;
-  return timingSafeEqual(bufA, bufB);
+  return timingSafeEqual2(bufA, bufB);
 }
 function isAllowedOrigin(origin, extraAllowed) {
   if (extraAllowed.includes(origin)) return true;
@@ -8309,14 +8964,14 @@ var WsServerTransport = class {
       throw new Error("WsServerTransport is closed");
     }
     const payload = JSON.stringify(frame);
-    await new Promise((resolve3, reject) => {
+    await new Promise((resolve4, reject) => {
       this.ws.send(payload, (err) => {
         if (err) reject(err);
         else {
           if (frame.type === "hello:ack" && frame.ok === true) {
             this.handshakeCompleted = true;
           }
-          resolve3();
+          resolve4();
         }
       });
     });
@@ -8350,7 +9005,7 @@ Content-Length: 0\r
     socket.destroy();
   }
 }
-function writeJson(res, status, body) {
+function writeJson2(res, status, body) {
   res.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store"
@@ -8375,7 +9030,7 @@ var WsGatewayServer = class {
     this.bus = bus;
     this.host = options.host ?? "127.0.0.1";
     this.requestedPort = options.port ?? 0;
-    this.adminToken = options.adminToken ?? options.authToken ?? randomBytes(32).toString("hex");
+    this.adminToken = options.adminToken ?? options.authToken ?? randomBytes2(32).toString("hex");
     this.authToken = this.adminToken;
     this.nodeTokens = normalizeNodeTokens(options.nodeTokens);
     this.allowedOrigins = options.allowedOrigins ?? [];
@@ -8427,13 +9082,13 @@ var WsGatewayServer = class {
     server.on("upgrade", (req, socket, head) => {
       this.handleUpgrade(req, socket, head, wss);
     });
-    await new Promise((resolve3, reject) => {
+    await new Promise((resolve4, reject) => {
       server.once("error", reject);
       server.listen(this.requestedPort, this.host, () => {
         server.off("error", reject);
         const addr = server.address();
         this.actualPort = typeof addr === "object" && addr ? addr.port : this.requestedPort;
-        resolve3();
+        resolve4();
       });
     });
   }
@@ -8445,7 +9100,7 @@ var WsGatewayServer = class {
       this.allowedHosts
     );
     if (!hostCheck.ok) {
-      writeJson(res, hostCheck.missing ? 400 : 403, {
+      writeJson2(res, hostCheck.missing ? 400 : 403, {
         ok: false,
         code: hostCheck.missing ? "INVALID_HOST" : "FORBIDDEN_HOST"
       });
@@ -8453,32 +9108,32 @@ var WsGatewayServer = class {
     }
     const url = parseRequestUrl(req.url, this.host, this.actualPort);
     if (!url) {
-      writeJson(res, 400, { ok: false, code: "INVALID_URL" });
+      writeJson2(res, 400, { ok: false, code: "INVALID_URL" });
       return;
     }
     if (url.searchParams.has("token")) {
-      writeJson(res, 400, { ok: false, code: "TOKEN_IN_QUERY_FORBIDDEN" });
+      writeJson2(res, 400, { ok: false, code: "TOKEN_IN_QUERY_FORBIDDEN" });
       return;
     }
     const origin = req.headers.origin;
     if (typeof origin === "string" && !isAllowedOrigin(origin, this.allowedOrigins)) {
-      writeJson(res, 403, { ok: false, code: "FORBIDDEN_ORIGIN" });
+      writeJson2(res, 403, { ok: false, code: "FORBIDDEN_ORIGIN" });
       return;
     }
     if (url.pathname === "/health" && req.method === "GET") {
-      writeJson(res, 200, { ok: true });
+      writeJson2(res, 200, { ok: true });
       return;
     }
     const { token } = extractRequestToken(req);
     if (!token || !safeTokenEquals(token, this.adminToken)) {
-      writeJson(res, 401, { ok: false, code: "UNAUTHORIZED" });
+      writeJson2(res, 401, { ok: false, code: "UNAUTHORIZED" });
       return;
     }
     if (url.pathname === "/nodes" && req.method === "GET") {
-      writeJson(res, 200, { ok: true, nodes: this.bus.listNodes() });
+      writeJson2(res, 200, { ok: true, nodes: this.bus.listNodes() });
       return;
     }
-    writeJson(res, 404, { ok: false, code: "NOT_FOUND" });
+    writeJson2(res, 404, { ok: false, code: "NOT_FOUND" });
   }
   handleUpgrade(req, socket, head, wss) {
     const hostCheck = isAllowedHostHeader(
@@ -8538,12 +9193,12 @@ var WsGatewayServer = class {
         } catch {
         }
       }
-      await new Promise((resolve3) => this.wss?.close(() => resolve3()));
+      await new Promise((resolve4) => this.wss?.close(() => resolve4()));
       this.wss = void 0;
     }
     if (this.httpServer) {
       this.httpServer.closeAllConnections?.();
-      await new Promise((resolve3) => this.httpServer?.close(() => resolve3()));
+      await new Promise((resolve4) => this.httpServer?.close(() => resolve4()));
       this.httpServer = void 0;
     }
   }
@@ -8552,7 +9207,7 @@ var WsGatewayServer = class {
 // src/index.ts
 var name = "workbench-device-gateway";
 var VALID_QUERY_TENANT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
-function writeJson2(res, status, body, extraHeaders) {
+function writeJson3(res, status, body, extraHeaders) {
   res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", ...extraHeaders });
   res.end(JSON.stringify(body));
 }
@@ -8590,25 +9245,25 @@ function isAllowedOwnerPeer(peer) {
 }
 async function admitOwnerRequest(connection, req, res, preVerifiedPeer) {
   if (hasTokenInQuery(req.url)) {
-    writeJson2(res, 400, { ok: false, code: "TOKEN_IN_QUERY_FORBIDDEN", error: "Token in URL query string is forbidden" });
+    writeJson3(res, 400, { ok: false, code: "TOKEN_IN_QUERY_FORBIDDEN", error: "Token in URL query string is forbidden" });
     return false;
   }
   if (preVerifiedPeer !== void 0) {
     if (!isAllowedOwnerPeer(preVerifiedPeer)) {
-      writeJson2(res, 403, { ok: false, code: "FORBIDDEN_NON_OWNER", error: "Forbidden" });
+      writeJson3(res, 403, { ok: false, code: "FORBIDDEN_NON_OWNER", error: "Forbidden" });
       return false;
     }
     return true;
   }
   if (typeof connection?.admit !== "function") {
-    writeJson2(res, 503, { ok: false, code: "ADMIT_UNAVAILABLE", error: "admit unavailable (fail-closed)" });
+    writeJson3(res, 503, { ok: false, code: "ADMIT_UNAVAILABLE", error: "admit unavailable (fail-closed)" });
     return false;
   }
   let normalizedUrl;
   try {
     normalizedUrl = new URL(req.url ?? "/", "http://dsh.invalid").href;
   } catch {
-    writeJson2(res, 400, { ok: false, code: "INVALID_URL", error: "Invalid request URL" });
+    writeJson3(res, 400, { ok: false, code: "INVALID_URL", error: "Invalid request URL" });
     return false;
   }
   const admission = await connection.admit({
@@ -8621,7 +9276,7 @@ async function admitOwnerRequest(connection, req, res, preVerifiedPeer) {
   if (admission === false || admission == null || typeof admission !== "object" || "rejection" in admission && Boolean(admission.rejection)) {
     const rej = typeof admission === "object" && admission !== null ? admission.rejection : void 0;
     const status = typeof rej === "number" ? rej : 403;
-    writeJson2(res, status, {
+    writeJson3(res, status, {
       ok: false,
       code: status === 401 ? "UNAUTHORIZED" : "FORBIDDEN_NON_OWNER",
       error: status === 401 ? "Unauthorized" : "Forbidden"
@@ -8629,7 +9284,7 @@ async function admitOwnerRequest(connection, req, res, preVerifiedPeer) {
     return false;
   }
   if (!("peer" in admission) || !isAllowedOwnerPeer(admission.peer)) {
-    writeJson2(res, 403, { ok: false, code: "FORBIDDEN_NON_OWNER", error: "Forbidden" });
+    writeJson3(res, 403, { ok: false, code: "FORBIDDEN_NON_OWNER", error: "Forbidden" });
     return false;
   }
   return true;
@@ -8766,7 +9421,7 @@ function apply(ctx, config = {}) {
         for (const node of connectedNodes) byTransport[node.transportKind] = (byTransport[node.transportKind] ?? 0) + 1;
         const irohStatus = irohBridge?.getStatus();
         const irohError = irohStatus?.error ?? transportErrors.iroh;
-        writeJson2(res, 200, {
+        writeJson3(res, 200, {
           ok: true,
           uptimeMs: Math.max(0, Date.now() - startedAt),
           registryVersion: bus.registryVersion,
@@ -8779,6 +9434,12 @@ function apply(ctx, config = {}) {
         });
       }
     });
+    const disposePairing = irohBridge ? registerIrohPairingRoutes({
+      webServer: subCtx.webServer,
+      connection: () => resolveService(subCtx, "connection"),
+      store: new IrohPairingStore({ dshHome: config.irohPairingDshHome }),
+      irohController: irohBridge
+    }) : void 0;
     const disposeNodes = subCtx.webServer.register({
       kind: "prefix",
       path: "/api/workbench-gateway/nodes",
@@ -8787,7 +9448,7 @@ function apply(ctx, config = {}) {
         if (!await admitOwnerRequest(resolveService(subCtx, "connection"), req, res, peer)) return;
         const tenantQuery = parseOptionalTenantQuery(req.url);
         if (!tenantQuery.ok) {
-          return writeJson2(res, 400, { ok: false, code: "INVALID_TENANT_ID", error: "Invalid tenantId query parameter" });
+          return writeJson3(res, 400, { ok: false, code: "INVALID_TENANT_ID", error: "Invalid tenantId query parameter" });
         }
         const etag = `"v${bus.registryVersion}"`;
         if (req.headers?.["if-none-match"] === etag && !irohBridge) {
@@ -8796,10 +9457,11 @@ function apply(ctx, config = {}) {
         }
         const body = { ok: true, nodes: bus.listNodes(tenantQuery.tenantId) };
         if (irohBridge) body.iroh = irohBridge.getStatus();
-        writeJson2(res, 200, body, { ETag: etag });
+        writeJson3(res, 200, body, { ETag: etag });
       }
     });
     subCtx.effect?.(() => () => {
+      disposePairing?.();
       disposeHealth();
       disposeNodes();
     });
@@ -8821,6 +9483,7 @@ export {
   DeviceCapabilityBus,
   DshToolBridge,
   IrohGatewayBridge,
+  IrohPairingStore,
   MAX_PHYSICAL_WATCHDOG_TIMEOUT_MS,
   MAX_SANITIZED_DESCRIPTION_LENGTH,
   MAX_TOOL_OUTPUT_BYTES,
@@ -8831,6 +9494,7 @@ export {
   admitDshRequest,
   admitOwnerRequest,
   apply,
+  applyPairingOwnerAcl,
   attachDshPreExecuteHooks,
   buildMinimalEnvWhitelist,
   buildSanitizedChildEnv,
@@ -8847,9 +9511,12 @@ export {
   makeScopedNodeKey,
   makeScopedStateKey,
   name,
+  normalizePairingEndpointId,
   parseDshCmdShim,
+  registerIrohPairingRoutes,
   renderBoundedToolOutput,
   resolveDshCommand,
+  resolvePairingWinSid,
   sanitizeUntrustedDescription,
   validateArgsAgainstSchema,
   validateTenantIdSegment

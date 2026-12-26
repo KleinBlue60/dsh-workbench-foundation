@@ -13,7 +13,11 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
-const BUNDLE_GLOBS = ['packages/dsh-gateway/lib/*.js', 'plugins/dsh-task-board/lib/*.js']
+const BUNDLE_GLOBS = [
+  'packages/dsh-gateway/lib/*.js',
+  'plugins/dsh-task-board/lib/*.js',
+  'plugins/dsh-cua-mobile-view/lib/*.js',
+]
 
 function runGit(args) {
   return execFileSync('git', args, {

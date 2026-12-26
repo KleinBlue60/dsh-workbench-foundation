@@ -18,6 +18,7 @@
     "typecheck:scripts": "tsc -p tsconfig.scripts.json --noEmit",
     "typecheck": "pnpm -r typecheck && pnpm run typecheck:scripts",
     "bench:perf": "node scripts/bench/run-perf-gate.mjs",
+    "test:py": "node scripts/run-python-tests.mjs",
     "test": "vitest run"
   },
   "devDependencies": {

@@ -38,6 +38,8 @@ function walkFiles(relDir, out = []) {
       ent.name === 'node_modules' ||
       ent.name === 'dist' ||
       ent.name === 'lib' ||
+      ent.name === 'target' ||
+      ent.name === '__pycache__' ||
       ent.name === '.git' ||
       ent.name === '.vite'
     ) {
@@ -46,7 +48,7 @@ function walkFiles(relDir, out = []) {
     const relPath = path.posix.join(relDir.replace(/\\/g, '/'), ent.name)
     if (ent.isDirectory()) {
       walkFiles(relPath, out)
-    } else if (/\.(ts|tsx|js|mjs|vue)$/.test(ent.name)) {
+    } else if (/\.(ts|tsx|js|mjs|vue|css|py|rs)$/.test(ent.name)) {
       out.push(relPath)
     }
   }
@@ -113,7 +115,8 @@ for (const relFile of allFiles) {
     )
   }
 
-  if (!isTest) {
+  const isJsTs = /\.(ts|tsx|js|mjs|vue)$/.test(relFile)
+  if (!isTest && isJsTs) {
     lines.forEach((line, idx) => {
       if (TS_SUPPRESS_RE.test(line)) {
         errors.push(
@@ -123,6 +126,7 @@ for (const relFile of allFiles) {
     })
   }
 
+  if (!isJsTs) continue
   const specs = extractImports(raw)
   for (const rule of cfg.archRules || []) {
     if (!globToRegex(rule.from).test(relFile)) continue

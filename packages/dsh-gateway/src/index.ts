@@ -13,7 +13,9 @@ import type { BusStreamRouterOptions } from './bus-stream-router.js'
 import type { BusLivenessMonitorOptions } from './bus-watchdog.js'
 import { attachDshPreExecuteHooks, type DshPreExecuteListener } from './dsh-pre-execute.js'
 import { DshToolBridge, type AgentToolExposureMode, type DshToolRegistryLike } from './dsh-tool-bridge.js'
+import { registerIrohPairingRoutes } from './http-pairing-routes.js'
 import { IrohGatewayBridge, type IrohGatewayConfig } from './iroh-gateway.js'
+import { IrohPairingStore } from './iroh-pairing-store.js'
 import { StdioNodeHost, type StdioNodeSpec } from './stdio-host.js'
 import { WsGatewayServer, type WsNodeTokenEntry } from './ws-gateway.js'
 
@@ -30,6 +32,7 @@ export interface GatewayPluginConfig {
   accessRules?: AccessRule[]
   stdioNodes?: StdioNodeSpec[]
   iroh?: IrohGatewayConfig
+  irohPairingDshHome?: string
   physicalSafety?: PhysicalSafetyConfig | PhysicalSafetyController
   requireDurableLedger?: boolean
   streamBackpressure?: BusStreamRouterOptions
@@ -324,6 +327,15 @@ export function apply(ctx: DshCordisContext, config: GatewayPluginConfig = {}): 
       },
     })
 
+    const disposePairing = irohBridge
+      ? registerIrohPairingRoutes({
+          webServer: subCtx.webServer,
+          connection: () => resolveService<DshConnectionLike>(subCtx, 'connection'),
+          store: new IrohPairingStore({ dshHome: config.irohPairingDshHome }),
+          irohController: irohBridge,
+        })
+      : undefined
+
     const disposeNodes = subCtx.webServer.register({
       kind: 'prefix',
       path: '/api/workbench-gateway/nodes',
@@ -346,6 +358,7 @@ export function apply(ctx: DshCordisContext, config: GatewayPluginConfig = {}): 
     })
 
     subCtx.effect?.(() => () => {
+      disposePairing?.()
       disposeHealth()
       disposeNodes()
     })
@@ -357,6 +370,8 @@ export * from './bus-state-events.js'
 export * from './bus-stream-router.js'
 export * from './bus-watchdog.js'
 export * from './dsh-pre-execute.js'
+export * from './http-pairing-routes.js'
+export * from './iroh-pairing-store.js'
 export * from './tenant-scope.js'
 export * from './tenant-web-manager.js'
 export * from './stdio-host.js'

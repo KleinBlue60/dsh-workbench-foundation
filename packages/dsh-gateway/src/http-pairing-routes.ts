@@ -60,7 +60,7 @@ function writeJson(
 async function readJsonBody(
   req: IncomingMessage,
 ): Promise<{ ok: true; data: Record<string, unknown> } | { ok: false; status: number; code: string; message: string }> {
-  if ((req as { readableEnded?: boolean }).readableEnded) {
+  if ((req as { readableEnded?: boolean }).readableEnded || typeof (req as { on?: unknown }).on !== 'function') {
     return { ok: true, data: {} }
   }
   const chunks: Buffer[] = []

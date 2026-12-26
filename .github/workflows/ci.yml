@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+      - 'feat/**'
   pull_request:
     branches:
       - main
@@ -52,10 +53,13 @@ jobs:
         uses: actions/cache@v4
         with:
           path: packages/transport-iroh/dist/workbench-transport-iroh.linux-x64.node
-          key: iroh-native-${{ runner.os }}-x64-${{ hashFiles('packages/transport-iroh/native/Cargo.toml', 'packages/transport-iroh/native/Cargo.lock', 'packages/transport-iroh/native/src/**') }}
+          key: iroh-native-${{ runner.os }}-x64-${{ hashFiles('packages/transport-iroh/Cargo.toml', 'packages/transport-iroh/Cargo.lock', 'packages/transport-iroh/core/**', 'packages/transport-iroh/native/Cargo.toml', 'packages/transport-iroh/native/src/**') }}
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
+
+      - name: Rust core unit & async tests (workbench-iroh-core)
+        run: cargo test --manifest-path packages/transport-iroh/Cargo.toml -p workbench-iroh-core
 
       - name: Build workspace
         run: pnpm run build
@@ -69,11 +73,17 @@ jobs:
       - name: Typecheck
         run: pnpm run typecheck
 
+      - name: Python asyncio SDK tests
+        run: pnpm run test:py
+
       - name: Test suite
         run: pnpm run test
 
       - name: R0 performance gate
         run: node scripts/bench/run-perf-gate.mjs --suite=r0 --json
+
+      - name: Isolated shadow DSH E2E gate
+        run: node scripts/e2e/shadow-dsh-e2e.mjs
 
   verify-windows:
     name: Fast Arch, Typecheck & Scripts/Contracts Gate (Windows)
@@ -116,12 +126,19 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           pnpm --filter @workbench/node-android-adb build
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm --filter @workbench/node-wifi-robot-arm build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm --filter @workbench/dsh-cua-mobile-view build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Architecture & boundary gate
         run: pnpm run check:arch
 
       - name: Typecheck
         run: pnpm run typecheck
+
+      - name: Python asyncio SDK tests
+        run: pnpm run test:py
 
       - name: Scripts & frozen contract tests
         run: pnpm vitest run scripts/test tests/contracts
