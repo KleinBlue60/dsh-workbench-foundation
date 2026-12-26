@@ -12,10 +12,30 @@ export interface AdbRunner {
 export interface AdbDeviceInfo {
   serial: string
   state: string
+  usb?: string
   product?: string
   model?: string
   device?: string
   transportId?: string
+}
+
+export interface EffectiveScreenSize {
+  width: number
+  height: number
+  baseWidth: number
+  baseHeight: number
+  orientation: number
+  source: 'override' | 'physical'
+}
+
+export interface DeviceLockState {
+  unlocked: boolean
+  wakefulness: string | null
+  dreamingLockscreen: boolean | null
+  isStatusBarKeyguard: boolean | null
+  keyguardDelegateShowing: boolean | null
+  mKeyguardShowing: boolean | null
+  reason?: string
 }
 
 export interface BatteryInfo {
@@ -77,6 +97,53 @@ export function resolveAdbBinary(explicitPath?: string): string {
   return exeName
 }
 
+const ALLOWED_ADB_ENV_KEYS = new Set([
+  'PATH',
+  'PATHEXT',
+  'SYSTEMROOT',
+  'WINDIR',
+  'COMSPEC',
+  'TEMP',
+  'TMP',
+  'TMPDIR',
+  'USERPROFILE',
+  'HOMEDRIVE',
+  'HOMEPATH',
+  'HOME',
+  'LOCALAPPDATA',
+  'APPDATA',
+  'PROGRAMFILES',
+  'PROGRAMFILES(X86)',
+  'COMMONPROGRAMFILES',
+  'SYSTEMDRIVE',
+  'ANDROID_HOME',
+  'ANDROID_SDK_ROOT',
+  'ANDROID_ADB_SERVER_PORT',
+  'ANDROID_ADB_SERVER_ADDRESS',
+  'ADB_VENDOR_KEYS',
+  'ADB_TRACE',
+  'LANG',
+  'LC_ALL',
+  'TZ',
+])
+
+/**
+ * Builds a minimal, credential-stripped environment for spawning `adb`.
+ * Prevents leaking DSH_*, model API keys, or NODE_OPTIONS across process boundaries.
+ */
+export function buildSafeAdbEnv(
+  sourceEnv: NodeJS.ProcessEnv = process.env,
+): Record<string, string> {
+  const out: Record<string, string> = {}
+  for (const [key, value] of Object.entries(sourceEnv)) {
+    if (typeof value !== 'string') continue
+    if (ALLOWED_ADB_ENV_KEYS.has(key.toUpperCase())) {
+      out[key] = value
+    }
+  }
+  return out
+}
+
 export function createRealAdbRunner(adbPath: string): AdbRunner {
   return {
     adbPath,
@@ -90,6 +157,7 @@ export function createRealAdbRunner(adbPath: string): AdbRunner {
             maxBuffer: 16 * 1024 * 1024,
             timeout: timeoutMs,
             windowsHide: true,
+            env: buildSafeAdbEnv(),
           },
           (err, stdout, stderr) => {
             if (err) {
@@ -112,6 +180,7 @@ export function createRealAdbRunner(adbPath: string): AdbRunner {
             maxBuffer: 32 * 1024 * 1024,
             timeout: timeoutMs,
             windowsHide: true,
+            env: buildSafeAdbEnv(),
           },
           (err, stdout, stderr) => {
             if (err) {
@@ -184,7 +253,8 @@ export function parseAdbDevices(output: string): AdbDeviceInfo[] {
       if (idx <= 0) continue
       const k = token.slice(0, idx)
       const v = token.slice(idx + 1)
-      if (k === 'product') info.product = v
+      if (k === 'usb') info.usb = v
+      else if (k === 'product') info.product = v
       else if (k === 'model') info.model = v
       else if (k === 'device') info.device = v
       else if (k === 'transport_id') info.transportId = v
@@ -328,4 +398,146 @@ export function parsePngDimensions(buf: Buffer): { width: number; height: number
   const width = buf.readUInt32BE(16)
   const height = buf.readUInt32BE(20)
   return { width, height }
+}
+
+const DIM_PAIR_RE = /^\s*(\d+)\s*x\s*(\d+)\s*$/i
+
+function parseDimPair(raw?: string): { width: number; height: number } | null {
+  if (!raw) return null
+  const m = DIM_PAIR_RE.exec(raw)
+  if (!m) return null
+  const width = Number(m[1])
+  const height = Number(m[2])
+  if (!Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0) {
+    return null
+  }
+  return { width, height }
+}
+
+/**
+ * Resolves effective display dimensions, always preferring `Override size` over `Physical size`,
+ * and swapping width/height when orientation is landscape (1 or 3).
+ */
+export function resolveEffectiveScreenSize(
+  wmSize: WmSizeInfo,
+  orientation = 0,
+): EffectiveScreenSize {
+  const overrideDims = parseDimPair(wmSize.override)
+  const physicalDims = parseDimPair(wmSize.physical)
+  const chosen = overrideDims ?? physicalDims
+  if (!chosen) {
+    throw new Error('ADB_SCREEN_SIZE_UNAVAILABLE: could not parse wm size dimensions')
+  }
+  const normOrientation =
+    Number.isInteger(orientation) && orientation >= 0 && orientation <= 3 ? orientation : 0
+  const rotated = normOrientation === 1 || normOrientation === 3
+  return {
+    width: rotated ? chosen.height : chosen.width,
+    height: rotated ? chosen.width : chosen.height,
+    baseWidth: chosen.width,
+    baseHeight: chosen.height,
+    orientation: normOrientation,
+    source: overrideDims ? 'override' : 'physical',
+  }
+}
+
+const ROTATION_NAME_MAP: Record<string, number> = {
+  '0': 0,
+  '90': 1,
+  '180': 2,
+  '270': 3,
+}
+
+export function parseScreenOrientation(output: string): number {
+  const mOrient = /\bmCurrentOrientation\s*=\s*([0-3])\b/.exec(output)
+  if (mOrient) return Number(mOrient[1])
+
+  const mSurf = /\bSurfaceOrientation\s*:\s*([0-3])\b/.exec(output)
+  if (mSurf) return Number(mSurf[1])
+
+  const mCurRotName = /\bmCurrentRotation\s*=\s*ROTATION_(0|90|180|270)\b/.exec(output)
+  if (mCurRotName) return ROTATION_NAME_MAP[mCurRotName[1]] ?? 0
+
+  const mCurRotNum = /\bmCurrentRotation\s*=\s*([0-3])\b/.exec(output)
+  if (mCurRotNum) return Number(mCurRotNum[1])
+
+  const mRotName = /\bmRotation\s*=\s*ROTATION_(0|90|180|270)\b/.exec(output)
+  if (mRotName) return ROTATION_NAME_MAP[mRotName[1]] ?? 0
+
+  const mRotNum = /\bmRotation\s*=\s*([0-3])\b/.exec(output)
+  if (mRotNum) return Number(mRotNum[1])
+
+  return 0
+}
+
+function parseBoolFlag(output: string, re: RegExp): boolean | null {
+  const m = re.exec(output)
+  if (!m) return null
+  return m[1].toLowerCase() === 'true'
+}
+
+function parseKeyguardDelegateShowing(output: string): boolean | null {
+  const lines = output.split(/\r?\n/)
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]
+    if (!/\bKeyguardServiceDelegate\b/.test(line)) continue
+    const inline = /\bshowing=(true|false)\b/i.exec(line)
+    if (inline) return inline[1].toLowerCase() === 'true'
+
+    const headerIndent = line.search(/\S/)
+    for (let j = i + 1; j < Math.min(lines.length, i + 15); j++) {
+      const sub = lines[j]
+      if (!sub.trim()) break
+      const subIndent = sub.search(/\S/)
+      if (headerIndent >= 0 && subIndent <= headerIndent) break
+      const m = /^\s*showing=(true|false)\b/i.exec(sub)
+      if (m) return m[1].toLowerCase() === 'true'
+    }
+  }
+  return null
+}
+
+/**
+ * Multi-source Fail-Closed lockscreen check (calibrated for Android <=16 and Android 17):
+ * Unlocked ONLY when `mWakefulness === 'Awake'` AND `mDreamingLockscreen === false` AND
+ * no keyguard indicator reports `true` AND at least one of
+ * (`isStatusBarKeyguard`, `KeyguardServiceDelegate showing`, `mKeyguardShowing`) is explicitly `false`.
+ */
+export function parseLockState(combinedDump: string): DeviceLockState {
+  const wakeMatch = /\bmWakefulness=([A-Za-z]+)/.exec(combinedDump)
+  const wakefulness = wakeMatch ? wakeMatch[1] : null
+  const dreamingLockscreen = parseBoolFlag(combinedDump, /\bmDreamingLockscreen=(true|false)\b/i)
+  const isStatusBarKeyguard = parseBoolFlag(combinedDump, /\bisStatusBarKeyguard=(true|false)\b/i)
+  const mKeyguardShowing = parseBoolFlag(combinedDump, /\bmKeyguardShowing=(true|false)\b/i)
+  const keyguardDelegateShowing = parseKeyguardDelegateShowing(combinedDump)
+
+  const base: Omit<DeviceLockState, 'unlocked' | 'reason'> = {
+    wakefulness,
+    dreamingLockscreen,
+    isStatusBarKeyguard,
+    keyguardDelegateShowing,
+    mKeyguardShowing,
+  }
+
+  if (wakefulness !== 'Awake') {
+    return { ...base, unlocked: false, reason: `wakefulness=${wakefulness ?? 'unknown'}` }
+  }
+  if (dreamingLockscreen !== false) {
+    return {
+      ...base,
+      unlocked: false,
+      reason: `mDreamingLockscreen=${dreamingLockscreen === null ? 'missing' : 'true'}`,
+    }
+  }
+  if (isStatusBarKeyguard === true || keyguardDelegateShowing === true || mKeyguardShowing === true) {
+    return { ...base, unlocked: false, reason: 'keyguard_showing' }
+  }
+  const hasExplicitUnlockedSignal =
+    isStatusBarKeyguard === false ||
+    keyguardDelegateShowing === false ||
+    mKeyguardShowing === false
+  if (!hasExplicitUnlockedSignal) {
+    return { ...base, unlocked: false, reason: 'no_keyguard_unlocked_signal' }
+  }
+  return { ...base, unlocked: true }
 }
