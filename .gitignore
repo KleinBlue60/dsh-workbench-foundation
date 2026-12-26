@@ -17,6 +17,8 @@ Thumbs.db
 .devflow/.runtime/
 .soak-runs/
 packages/transport-iroh/target/
+**/__pycache__/
+*.pyc
 packages/transport-iroh/uniffi/target/
 apps/android-iroh-shell/.gradle/
 apps/android-iroh-shell/build/

@@ -148,7 +148,7 @@ describe('@workbench/transport-iroh R3 core hardening via native addon', () => {
     const BYTES = 256 * 1024
     let serverReadBytes = 0
 
-    const fullDuplexBackend = createServer((sock) => {
+    const fullDuplexBackend = createServer({ allowHalfOpen: true }, (sock) => {
       sock.on('data', (chunk) => {
         serverReadBytes += chunk.length
       })
@@ -204,7 +204,7 @@ describe('@workbench/transport-iroh R3 core hardening via native addon', () => {
 
     const clientReadBytes = await new Promise<number>((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error('full-duplex timeout')), 8000)
-      const sock = connect({ host: '127.0.0.1', port: tunnel.localPort })
+      const sock = connect({ host: '127.0.0.1', port: tunnel.localPort, allowHalfOpen: true })
       let readTotal = 0
       sock.once('error', (err) => {
         clearTimeout(timer)
