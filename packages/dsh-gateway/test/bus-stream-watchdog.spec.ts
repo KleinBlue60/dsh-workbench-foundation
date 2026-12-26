@@ -439,12 +439,15 @@ describe('@workbench/dsh-gateway Channel 4 Stream Router & Liveness/Watchdog Mon
       )
       await new Promise((r) => setTimeout(r, 30))
 
-      // Pause client TCP reads and queue real bytes on serverWs so real ws.bufferedAmount exceeds 1024
+      // Pause client TCP reads and cork server TCP writes so real ws.bufferedAmount
+      // deterministically exceeds 1024 across both Windows and large-buffer Linux loopbacks
       const clientNetSocket = (clientWs as unknown as { _socket?: { pause?: () => void; resume?: () => void } })._socket
+      const serverNetSocket = (serverWs as unknown as { _socket?: { cork?: () => void; uncork?: () => void } })._socket
       clientNetSocket?.pause?.()
+      serverNetSocket?.cork?.()
 
       const bigChunk = 'X'.repeat(64 * 1024)
-      for (let i = 0; i < 16 && serverWs.bufferedAmount <= 1024; i += 1) {
+      for (let i = 0; i < 64 && serverWs.bufferedAmount <= 1024; i += 1) {
         serverWs.send(JSON.stringify({ type: 'pong', ts: i, pad: bigChunk }))
       }
       expect(serverWs.bufferedAmount).toBeGreaterThan(1024)
@@ -468,7 +471,8 @@ describe('@workbench/dsh-gateway Channel 4 Stream Router & Liveness/Watchdog Mon
       expect(metricsUnderPressure.highWaterDrops).toBeGreaterThanOrEqual(1)
       expect(metricsUnderPressure.droppedFrames).toBeGreaterThanOrEqual(8)
 
-      // Resume client reads -> newest buffered frames drain over real WS
+      // Uncork server writes and resume client reads -> newest buffered frames drain over real WS
+      serverNetSocket?.uncork?.()
       clientNetSocket?.resume?.()
       const deadline = Date.now() + 3000
       while (
